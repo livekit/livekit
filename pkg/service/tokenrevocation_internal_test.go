@@ -178,6 +178,7 @@ func newRevocationRoomServiceTest(t *testing.T, ttl time.Duration, enabled bool)
 	svc, err := NewRoomService(
 		limitConf,
 		config.DefaultAPIConfig(),
+		nil,
 		&routingfakes.FakeRouter{},
 		nil,
 		tt.roomStore,

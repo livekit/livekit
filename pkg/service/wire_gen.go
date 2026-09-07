@@ -98,7 +98,7 @@ func InitializeServer(conf *config.Config, currentNode routing.LocalNode) (*Live
 	}
 	tokenRevocationStore := getTokenRevocationStore(conf, objectStore)
 	revokeTokenClient := getRevokeTokenClient(conf, tokenRevocationStore)
-	roomService, err := NewRoomService(limitConfig, apiConfig, router, roomAllocator, objectStore, rtcEgressLauncher, topicFormatter, v2, v3, revokeTokenClient)
+	roomService, err := NewRoomService(limitConfig, apiConfig, keyProvider, router, roomAllocator, objectStore, rtcEgressLauncher, topicFormatter, v2, v3, revokeTokenClient)
 	if err != nil {
 		return nil, err
 	}
