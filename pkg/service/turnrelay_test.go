@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"syscall"
 	"testing"
 	"time"
 
@@ -153,6 +154,46 @@ func TestRejectTCPRelayAddressGenerator(t *testing.T) {
 	conn, _, err := g.AllocatePacketConn(turn.AllocateListenerConfig{})
 	require.NoError(t, err)
 	require.Same(t, relay, conn)
+}
+
+func TestNoBroadcastRelayAddressGenerator(t *testing.T) {
+	base := &turn.RelayAddressGeneratorPortRange{
+		RelayAddress: net.ParseIP("127.0.0.1"),
+		Address:      "127.0.0.1",
+		MinPort:      40000,
+		MaxPort:      40100,
+	}
+	require.NoError(t, base.Validate())
+	conn, _, err := newNoBroadcastRelayAddressGenerator(base).AllocatePacketConn(turn.AllocateListenerConfig{Network: "udp4"})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	// the kernel refuses broadcasts, without sending them
+	_, err = conn.WriteTo([]byte("x"), &net.UDPAddr{IP: net.IPv4bcast, Port: 9})
+	require.ErrorIs(t, err, syscall.EACCES)
+
+	// unicast is unchanged
+	peer := listenUDP(t)
+	_, err = conn.WriteTo([]byte("unicast"), peer.LocalAddr())
+	require.NoError(t, err)
+	buf := make([]byte, 64)
+	require.NoError(t, peer.SetReadDeadline(time.Now().Add(2*time.Second)))
+	n, _, err := peer.ReadFrom(buf)
+	require.NoError(t, err)
+	require.Equal(t, "unicast", string(buf[:n]))
+}
+
+type opaquePacketConn struct{ net.PacketConn }
+
+func TestNoBroadcastRelayAddressGenerator_FailsClosed(t *testing.T) {
+	relay := listenUDP(t)
+	g := newNoBroadcastRelayAddressGenerator(&fakeRelayAddressGenerator{conn: opaquePacketConn{relay}})
+	_, _, err := g.AllocatePacketConn(turn.AllocateListenerConfig{})
+	require.Error(t, err)
+
+	// the relay socket is closed
+	_, err = relay.WriteTo([]byte("x"), relay.LocalAddr())
+	require.ErrorIs(t, err, net.ErrClosed)
 }
 
 // allocateTestTurnRelay starts a TURN server on loopback, with the RTC media

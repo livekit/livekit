@@ -183,6 +183,7 @@ func NewTurnServer(conf *config.Config, authHandler turn.AuthHandler, standalone
 			return true
 		}
 
+		relayAddrGen = newNoBroadcastRelayAddressGenerator(relayAddrGen)
 		relayAddrGen = newRejectTCPRelayAddressGenerator(relayAddrGen)
 		if standalone {
 			relayAddrGen = telemetry.NewRelayAddressGenerator(relayAddrGen)
