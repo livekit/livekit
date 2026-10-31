@@ -103,6 +103,29 @@ func AcceptAgentControlStream(sess *webtransport.Session, maxStreams uint32) (ag
 	if maxStreams == 0 {
 		maxStreams = endpoint.DefaultMaxStreams
 	}
+	// Workers initiate only the control stream. Drain unexpected streams so finished
+	// QUIC streams cannot accumulate in WebTransport's accept queues. Reset them
+	// with a protocol code so the worker can tell why they were dropped.
+	reset := wire.StreamCode(livekit.AgentHttp_HSR_PROTOCOL)
+	go func() {
+		for {
+			stream, err := sess.AcceptStream(sess.Context())
+			if err != nil {
+				return
+			}
+			stream.CancelRead(reset)
+			stream.CancelWrite(reset)
+		}
+	}()
+	go func() {
+		for {
+			stream, err := sess.AcceptUniStream(sess.Context())
+			if err != nil {
+				return
+			}
+			stream.CancelRead(reset)
+		}
+	}()
 	return NewWTSignalConn(sess, control), endpoint.NewWebTransportSession(sess, int(maxStreams)), true
 }
 
