@@ -65,8 +65,7 @@ func UpgradeAgentWebTransport(w http.ResponseWriter, r *http.Request, l logger.L
 	registration agent.WorkerRegistration,
 	ok bool,
 ) {
-	claims := GetGrants(r.Context())
-	if claims == nil || claims.Video == nil || !claims.Video.Agent {
+	if EnsureAgentWorkerPermission(r.Context()) != nil {
 		HandleError(w, r, http.StatusUnauthorized, rtc.ErrPermissionDenied)
 		return
 	}

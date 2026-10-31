@@ -205,6 +205,15 @@ func SetAuthorizationToken(r *http.Request, token string) {
 	r.Header.Set(authorizationHeader, bearerPrefix+token)
 }
 
+// EnsureAgentWorkerPermission excludes room-bound participant and job credentials.
+func EnsureAgentWorkerPermission(ctx context.Context) error {
+	claims := GetGrants(ctx)
+	if claims == nil || claims.Video == nil || !claims.Video.Agent || claims.Video.Room != "" || claims.Video.RoomJoin {
+		return ErrPermissionDenied
+	}
+	return nil
+}
+
 func EnsureJoinPermission(ctx context.Context) (name livekit.RoomName, err error) {
 	claims := GetGrants(ctx)
 	if claims == nil || claims.Video == nil {
