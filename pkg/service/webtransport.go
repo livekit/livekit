@@ -94,7 +94,7 @@ func NewWebTransportServer(tlsConf *tls.Config) *WebTransportServer {
 	if len(tlsConf.NextProtos) == 0 {
 		tlsConf.NextProtos = []string{http3.NextProtoH3}
 	}
-	return &WebTransportServer{Server: &webtransport.Server{H3: &http3.Server{TLSConfig: tlsConf}}}
+	return &WebTransportServer{Server: &webtransport.Server{H3: &http3.Server{TLSConfig: tlsConf, MaxHeaderBytes: 16 << 10}}}
 }
 
 // NewWebTransportHandler builds the listener's handler: mux behind api-key auth,
