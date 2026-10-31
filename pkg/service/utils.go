@@ -314,7 +314,11 @@ func AugmentClientInfo(ci *livekit.ClientInfo, req *http.Request) {
 		ci.Sdk == livekit.ClientInfo_FLUTTER ||
 		ci.Sdk == livekit.ClientInfo_UNITY ||
 		ci.Sdk == livekit.ClientInfo_UNKNOWN {
-		client := getUserAgentParser().Parse(req.UserAgent())
+		ua := req.UserAgent()
+		if len(ua) > 1024 {
+			ua = ua[:1024]
+		}
+		client := getUserAgentParser().Parse(ua)
 		if ci.Browser == "" {
 			ci.Browser = client.UserAgent.Family
 			ci.BrowserVersion = client.UserAgent.ToVersionString()

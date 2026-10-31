@@ -20,6 +20,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -215,4 +216,15 @@ func TestAugmentClientInfo_ParsesUserAgent(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUserAgentInputIsBounded(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("User-Agent", strings.Repeat("x", 100000))
+	got := &livekit.ClientInfo{}
+	service.AugmentClientInfo(got, req)
+	req.Header.Set("User-Agent", strings.Repeat("x", 1024))
+	want := &livekit.ClientInfo{}
+	service.AugmentClientInfo(want, req)
+	require.Equal(t, want, got)
 }
