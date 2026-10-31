@@ -317,12 +317,12 @@ func recordPubSubStreamStartTime(
 ) {
 	promPubSubTime.WithLabelValues(
 		direction,
-		source.String(),
-		trackType.String(),
+		enumLabel(livekit.TrackSource_name, int32(source)),
+		enumLabel(livekit.TrackType_name, int32(trackType)),
 		country,
-		sdk.String(),
-		kind.String(),
-		strconv.Itoa(count),
+		enumLabel(livekit.ClientInfo_SDK_name, int32(sdk)),
+		enumLabel(livekit.ParticipantInfo_Kind_name, int32(kind)),
+		strconv.Itoa(min(max(count, 0), 100)),
 	).Observe(float64(d.Milliseconds()))
 }
 
@@ -369,17 +369,30 @@ func RecordTrackSubscribeCancels(numCancels int32) {
 }
 
 func RecordSessionJoinLatency(protocolVersion int, d time.Duration) {
-	promSessionJoinLatency.WithLabelValues(strconv.Itoa(protocolVersion)).Observe(float64(d.Milliseconds()))
+	promSessionJoinLatency.WithLabelValues(protocolVersionLabel(protocolVersion)).Observe(float64(d.Milliseconds()))
 }
 
 func RecordSessionStartTime(protocolVersion int, warp bool, sdk livekit.ClientInfo_SDK, d time.Duration) {
-	promSessionStartTime.WithLabelValues(strconv.Itoa(protocolVersion), strconv.FormatBool(warp), sdk.String()).Observe(float64(d.Milliseconds()))
+	promSessionStartTime.WithLabelValues(protocolVersionLabel(protocolVersion), strconv.FormatBool(warp), enumLabel(livekit.ClientInfo_SDK_name, int32(sdk))).Observe(float64(d.Milliseconds()))
 }
 
 func RecordSessionDuration(protocolVersion int, d time.Duration) {
-	promSessionDuration.WithLabelValues(strconv.Itoa(protocolVersion)).Observe(float64(d.Milliseconds()))
+	promSessionDuration.WithLabelValues(protocolVersionLabel(protocolVersion)).Observe(float64(d.Milliseconds()))
 }
 
 func RecordPeerConnectionState(transport livekit.SignalTarget, state string) {
 	promPeerConnection.WithLabelValues(transport.String(), state).Inc()
+}
+
+func protocolVersionLabel(version int) string {
+	if version < 0 || version > 32 {
+		return "unknown"
+	}
+	return strconv.Itoa(version)
+}
+func enumLabel(names map[int32]string, value int32) string {
+	if name, ok := names[value]; ok {
+		return name
+	}
+	return "unknown"
 }

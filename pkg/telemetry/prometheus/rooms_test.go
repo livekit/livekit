@@ -78,3 +78,12 @@ func gaugeValue(t *testing.T, gauge promclient.Gauge) float64 {
 	require.NoError(t, gauge.Write(metric))
 	return metric.GetGauge().GetValue()
 }
+
+func TestClientMetricLabelDomains(t *testing.T) {
+	for _, v := range []int{-1, 33, 1 << 30} {
+		require.Equal(t, "unknown", protocolVersionLabel(v))
+	}
+	require.Equal(t, "32", protocolVersionLabel(32))
+	require.Equal(t, "unknown", enumLabel(livekit.ClientInfo_SDK_name, 1<<30))
+	require.NotEqual(t, "unknown", enumLabel(livekit.ClientInfo_SDK_name, 0))
+}
