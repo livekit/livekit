@@ -119,7 +119,15 @@ func NewWTSignalConn(sess *webtransport.Session, control *webtransport.Stream) a
 func (c *wtSignalConn) WriteServerMessage(msg *livekit.ServerMessage) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	return 0, wire.WriteControlMessage(c.control, msg)
+	if err := c.control.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		_ = c.Close()
+		return 0, err
+	}
+	err := wire.WriteControlMessage(c.control, msg)
+	if err != nil {
+		_ = c.Close()
+	}
+	return 0, err
 }
 
 func (c *wtSignalConn) ReadWorkerMessage() (*livekit.WorkerMessage, int, error) {

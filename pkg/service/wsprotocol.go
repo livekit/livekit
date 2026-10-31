@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -191,7 +192,7 @@ func (c *WSSignalConnection) WriteResponse(msg *livekit.SignalResponse) (int, er
 		return 0, err
 	}
 
-	return len(payload), c.conn.WriteMessage(msgType, payload)
+	return len(payload), c.writeMessage(msgType, payload)
 }
 
 func (c *WSSignalConnection) WriteServerMessage(msg *livekit.ServerMessage) (int, error) {
@@ -213,7 +214,19 @@ func (c *WSSignalConnection) WriteServerMessage(msg *livekit.ServerMessage) (int
 		return 0, err
 	}
 
-	return len(payload), c.conn.WriteMessage(msgType, payload)
+	return len(payload), c.writeMessage(msgType, payload)
+}
+
+func (c *WSSignalConnection) writeMessage(kind int, payload []byte) error {
+	if err := c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		_ = c.Close()
+		return err
+	}
+	if err := c.conn.WriteMessage(kind, payload); err != nil {
+		_ = c.Close()
+		return err
+	}
+	return nil
 }
 
 func (c *WSSignalConnection) pingWorker() {
@@ -228,6 +241,14 @@ func (c *WSSignalConnection) pingWorker() {
 		case <-ticker.C:
 			err := c.conn.WriteControl(websocket.PingMessage, []byte(""), time.Now().Add(pingTimeout))
 			if err != nil {
+				// A ping can time out waiting behind a slow data write, which leaves the
+				// connection usable. A real network timeout poisons the connection, so the
+				// next data write fails and closes it.
+				var netErr net.Error
+				if errors.As(err, &netErr) && netErr.Timeout() {
+					continue
+				}
+				_ = c.Close()
 				return
 			}
 		}
