@@ -142,6 +142,19 @@ func TestTURNRelayPolicy_PacketConn(t *testing.T) {
 	require.Equal(t, "allowed", string(buf[:n]))
 }
 
+func TestTURNRelayPolicy_LocalAliases(t *testing.T) {
+	// localIPs lists only 127.0.0.1, as from the interface addresses
+	local := map[netip.Addr]struct{}{netip.MustParseAddr("127.0.0.1"): {}}
+	policy := newTURNRelayPolicy(nil, local, []portRange{{7882, 7882}})
+	for _, ip := range []string{"127.0.0.1", "127.0.0.2", "127.255.255.254", "::ffff:127.0.0.2", "::1", "0.0.0.0", "::ffff:0.0.0.0", "::"} {
+		require.False(t, policy.allows(&net.UDPAddr{IP: net.ParseIP(ip), Port: 443}), "%s non-media port", ip)
+		require.True(t, policy.allows(&net.UDPAddr{IP: net.ParseIP(ip), Port: 7882}), "%s media port", ip)
+	}
+	for _, ip := range []string{"126.255.255.254", "128.0.0.1", "198.51.100.7", "2001:db8::7"} {
+		require.True(t, policy.allows(&net.UDPAddr{IP: net.ParseIP(ip), Port: 443}), "%s is not local", ip)
+	}
+}
+
 func TestRejectTCPRelayAddressGenerator(t *testing.T) {
 	relay := listenUDP(t)
 	g := newRejectTCPRelayAddressGenerator(&fakeRelayAddressGenerator{conn: relay})

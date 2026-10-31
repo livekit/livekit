@@ -149,7 +149,10 @@ func (g *turnRelayPolicy) allows(addr net.Addr) bool {
 		return false
 	}
 	ap := udpAddr.AddrPort()
-	if _, ok := g.localIPs[ap.Addr().Unmap().WithZone("")]; !ok {
+	peer := ap.Addr().Unmap().WithZone("")
+	// every loopback address and the unspecified address are delivered to
+	// this host too, not only the interface addresses in localIPs
+	if _, ok := g.localIPs[peer]; !ok && !peer.IsLoopback() && !peer.IsUnspecified() {
 		return true
 	}
 	for _, r := range g.mediaPorts {
