@@ -15,9 +15,13 @@
 package service
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/livekit/protocol/auth"
+	"github.com/livekit/protocol/logger"
 
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/negroni/v3"
@@ -44,4 +48,32 @@ func TestUnwrapResponseWriterReachesTheOriginal(t *testing.T) {
 func TestUnwrapResponseWriterPassesThroughUnwrapped(t *testing.T) {
 	original := httptest.NewRecorder()
 	require.Same(t, original, unwrapResponseWriter(original))
+}
+
+type unreadBody struct{ reads int }
+
+func (b *unreadBody) Read([]byte) (int, error) { b.reads++; return 0, io.EOF }
+func (*unreadBody) Close() error               { return nil }
+func TestAgentWTDoesNotParseMultipartBodies(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		code   int
+	}{
+		{http.MethodPost, http.StatusMethodNotAllowed},
+		// CONNECT passes the method check and fails the upgrade without an HTTP/3 server.
+		{http.MethodConnect, http.StatusOK},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			body := &unreadBody{}
+			req := httptest.NewRequest(tc.method, "/agent?protocol=1", nil)
+			req.Body = body
+			req.Header.Set("Content-Type", "multipart/form-data; boundary=x")
+			req = req.WithContext(WithGrants(req.Context(), &auth.ClaimGrants{Video: &auth.VideoGrant{Agent: true}}, "key"))
+			response := httptest.NewRecorder()
+			_, _, ok := UpgradeAgentWebTransport(response, req, logger.GetLogger())
+			require.False(t, ok)
+			require.Equal(t, tc.code, response.Code)
+			require.Zero(t, body.reads)
+		})
+	}
 }

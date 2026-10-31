@@ -70,9 +70,13 @@ func UpgradeAgentWebTransport(w http.ResponseWriter, r *http.Request, l logger.L
 		return
 	}
 
+	if r.Method != http.MethodConnect {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
 	registration = agent.MakeWorkerRegistration()
 	registration.ClientIP = GetClientIP(r)
-	if pv, err := strconv.Atoi(r.FormValue("protocol")); err == nil {
+	if pv, err := strconv.Atoi(r.URL.Query().Get("protocol")); err == nil {
 		registration.Protocol = agent.WorkerProtocolVersion(pv)
 	}
 

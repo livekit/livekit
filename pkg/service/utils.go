@@ -196,7 +196,7 @@ func SetRoomConfiguration(createRequest *livekit.CreateRoomRequest, conf *liveki
 }
 
 func ParseClientInfo(r *http.Request) *livekit.ClientInfo {
-	values := r.Form
+	values := r.URL.Query()
 	ci := &livekit.ClientInfo{}
 	if pv, err := strconv.ParseInt(values.Get("protocol"), 10, 32); err == nil {
 		ci.Protocol = int32(pv)

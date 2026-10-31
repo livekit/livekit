@@ -65,7 +65,7 @@ func (u AgentSocketUpgrader) Upgrade(
 		return
 	}
 
-	if pv, err := strconv.Atoi(r.FormValue("protocol")); err == nil {
+	if pv, err := strconv.Atoi(r.URL.Query().Get("protocol")); err == nil {
 		registration.Protocol = agent.WorkerProtocolVersion(pv)
 	}
 
