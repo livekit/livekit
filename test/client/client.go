@@ -119,13 +119,9 @@ type RTCClient struct {
 
 var (
 	// minimal settings only with stun server
-	rtcConf = webrtc.Configuration{
-		ICEServers: []webrtc.ICEServer{
-			{
-				URLs: []string{"stun:stun.l.google.com:19302"},
-			},
-		},
-	}
+	// Integration peers run locally; they must not contact public STUN servers.
+	rtcConf = webrtc.Configuration{}
+
 	extMimeMapping = map[string]string{
 		".ivf":  mime.MimeTypeVP8.String(),
 		".h264": mime.MimeTypeH264.String(),

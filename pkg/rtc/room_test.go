@@ -45,10 +45,6 @@ import (
 	"github.com/livekit/livekit-server/pkg/testutils"
 )
 
-func init() {
-	prometheus.Init("test", livekit.NodeType_SERVER)
-}
-
 const (
 	numParticipants     = 3
 	defaultDelay        = 10 * time.Millisecond
@@ -61,6 +57,8 @@ func init() {
 	// global from the goroutines these tests spin up.
 	loggingConf := config.LoggingConfig{PionLevel: config.DefaultConfig.Logging.PionLevel}
 	config.InitLoggerFromConfig(&loggingConf)
+	// Initialize logging before metrics start their background workers.
+	prometheus.Init("test", livekit.NodeType_SERVER)
 	roomUpdateInterval = defaultDelay
 }
 
