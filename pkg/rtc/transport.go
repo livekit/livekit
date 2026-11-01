@@ -1670,7 +1670,15 @@ func (t *PCTransport) clearConnTimer() {
 }
 
 func (t *PCTransport) HandleRemoteDescription(sd webrtc.SessionDescription, remoteId uint32) error {
+	if len(sd.SDP) > maxRemoteSDPSize {
+		return ErrRemoteDescriptionLimit
+	}
 	parsed, parseErr := sd.Unmarshal()
+	if parseErr == nil {
+		if err := validateRemoteSDP(parsed); err != nil {
+			return err
+		}
+	}
 	if t.params.UseOneShotSignallingMode {
 		if sd.Type == webrtc.SDPTypeOffer {
 			remoteOfferId := t.remoteOfferId.Load()
@@ -1821,10 +1829,18 @@ func (t *PCTransport) HandleICETrickleSDPFragment(sdpFragment string) error {
 		return ErrNotSynchronousLocalCandidatesMode
 	}
 
+	if len(sdpFragment) > maxRemoteSDPSize {
+		return ErrInvalidSDPFragment
+	}
+
 	parsedFragment := &lksdp.SDPFragment{}
 	if err := parsedFragment.Unmarshal(sdpFragment); err != nil {
 		t.params.Logger.Warnw("could not parse SDP fragment", err, "sdpFragment", sdpFragment)
 		return ErrInvalidSDPFragment
+	}
+
+	if err := validateICEFragment(parsedFragment); err != nil {
+		return err
 	}
 
 	crd := t.pc.CurrentRemoteDescription()
@@ -1909,10 +1925,18 @@ func (t *PCTransport) HandleICERestartSDPFragment(sdpFragment string) (string, e
 		return "", ErrNotSynchronousLocalCandidatesMode
 	}
 
+	if len(sdpFragment) > maxRemoteSDPSize {
+		return "", ErrInvalidSDPFragment
+	}
+
 	parsedFragment := &lksdp.SDPFragment{}
 	if err := parsedFragment.Unmarshal(sdpFragment); err != nil {
 		t.params.Logger.Warnw("could not parse SDP fragment", err, "sdpFragment", sdpFragment)
 		return "", ErrInvalidSDPFragment
+	}
+
+	if err := validateICEFragment(parsedFragment); err != nil {
+		return "", err
 	}
 
 	crd := t.pc.CurrentRemoteDescription()
@@ -1927,9 +1951,21 @@ func (t *PCTransport) HandleICERestartSDPFragment(sdpFragment string) (string, e
 		return "", err
 	}
 
+	// The current description was validated on receipt. Restarts copy candidates
+	// into every media section, so its candidate count can exceed the input limit.
+	// Bound the repeated candidate and credential copies before the protocol helper allocates them.
+	if len(crd.SDP)+len(parsedRemote.MediaDescriptions)*len(sdpFragment) > maxRemoteSDPSize {
+		return "", ErrRemoteDescriptionLimit
+	}
 	if err := parsedFragment.PatchICECredentialAndCandidatesIntoSDP(parsedRemote); err != nil {
 		t.params.Logger.Warnw("could not patch SDP fragment into remote description", err, "offer", crd, "sdpFragment", sdpFragment)
 		return "", err
+	}
+
+	// Duplicate credential attributes can expand more than the estimate above.
+	// Check the exact size before Marshal allocates the serialized description.
+	if parsedRemote.MarshalSize() > maxRemoteSDPSize {
+		return "", ErrRemoteDescriptionLimit
 	}
 
 	bytes, err := parsedRemote.Marshal()

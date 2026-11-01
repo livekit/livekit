@@ -16,6 +16,7 @@ package rtc
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -26,8 +27,10 @@ import (
 
 	"github.com/livekit/livekit-server/pkg/rtc/transport/transportfakes"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
+	"github.com/livekit/livekit-server/pkg/sfu/buffer"
 	"github.com/livekit/protocol/codecs/mime"
 	"github.com/livekit/protocol/livekit"
+	lksdp "github.com/livekit/protocol/sdp"
 )
 
 type mediaSectionsHarness struct {
@@ -416,4 +419,125 @@ func TestSuppressCodecMismatchedSender(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRemoteDescriptionResourceLimits(t *testing.T) {
+	media := func() *sdp.MediaDescription {
+		return &sdp.MediaDescription{MediaName: sdp.MediaName{Formats: []string{"96"}}}
+	}
+	description := &sdp.SessionDescription{MediaDescriptions: []*sdp.MediaDescription{media()}}
+	require.NoError(t, validateRemoteSDP(description))
+	description.MediaDescriptions[0].MediaName.Formats = make([]string, maxSDPFormats+1)
+	require.ErrorIs(t, validateRemoteSDP(description), ErrRemoteDescriptionLimit)
+	description.MediaDescriptions[0] = media()
+	description.MediaDescriptions[0].Attributes = make([]sdp.Attribute, maxSDPAttributesPerSection+1)
+	require.ErrorIs(t, validateRemoteSDP(description), ErrRemoteDescriptionLimit)
+	description.MediaDescriptions = make([]*sdp.MediaDescription, 1028)
+	for i := range description.MediaDescriptions {
+		description.MediaDescriptions[i] = media()
+	}
+	require.NoError(t, validateRemoteSDP(description))
+	description.MediaDescriptions = make([]*sdp.MediaDescription, maxSDPMediaSections+1)
+	require.ErrorIs(t, validateRemoteSDP(description), ErrRemoteDescriptionLimit)
+	description.MediaDescriptions = []*sdp.MediaDescription{media()}
+	for range maxSDPICECandidates + 1 {
+		description.MediaDescriptions[0].Attributes = append(description.MediaDescriptions[0].Attributes, sdp.Attribute{Key: "candidate", Value: "1 1 udp 1 192.0.2.1 5000 typ host"})
+	}
+	require.ErrorIs(t, validateRemoteSDP(description), ErrRemoteDescriptionLimit)
+}
+
+func newOneShotMediaSectionsOffer(t *testing.T, numMediaSections int) (*PCTransport, webrtc.SessionDescription) {
+	t.Helper()
+	codecs := []*livekit.Codec{{Mime: mime.MimeTypeVP8.String()}}
+	tr, err := NewPCTransport(TransportParams{
+		Config:               &WebRTCConfig{BufferFactory: buffer.NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()},
+		EnabledPublishCodecs: codecs, UseOneShotSignallingMode: true, Handler: &transportfakes.FakeHandler{},
+	})
+	require.NoError(t, err)
+	t.Cleanup(tr.Close)
+	var engine webrtc.MediaEngine
+	require.NoError(t, registerCodecs(&engine, codecs, RTCPFeedbackConfig{}, false))
+	client, err := webrtc.NewAPI(webrtc.WithMediaEngine(&engine)).NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	for range numMediaSections {
+		_, err = client.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
+		require.NoError(t, err)
+	}
+	offer, err := client.CreateOffer(nil)
+	require.NoError(t, err)
+	require.NoError(t, client.SetLocalDescription(offer))
+	return tr, offer
+}
+
+func TestICERestartRejectsFragmentExpansionBeforePatching(t *testing.T) {
+	tr, offer := newOneShotMediaSectionsOffer(t, 32)
+	require.NoError(t, tr.HandleRemoteDescription(offer, 1))
+	_, _, err := tr.GetAnswer()
+	require.NoError(t, err)
+	before := tr.pc.CurrentRemoteDescription().SDP
+	fragment := "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:" + tr.pc.GetTransceivers()[0].Mid() + "\r\na=ice-ufrag:restartUfrag\r\na=ice-pwd:restartPwd0123456789abcdef\r\n"
+	address := strings.Repeat(strings.Repeat("a", 50)+".", 4) + "local"
+	for i := range maxSDPICECandidates {
+		fragment += fmt.Sprintf("a=candidate:%d 1 udp 2122260223 %s 61764 typ host generation 0\r\n", i, address)
+	}
+	// Each input independently fits its limits; only their repeated expansion
+	// exceeds the budget. It must be rejected before mutating the current offer.
+	require.Less(t, len(fragment), maxRemoteSDPSize)
+	parsed := &lksdp.SDPFragment{}
+	require.NoError(t, parsed.Unmarshal(fragment))
+	require.NoError(t, validateICEFragment(parsed))
+	_, err = tr.HandleICERestartSDPFragment(fragment)
+	require.ErrorIs(t, err, ErrRemoteDescriptionLimit)
+	require.Equal(t, before, tr.pc.CurrentRemoteDescription().SDP)
+}
+
+func TestICERestartRepeatedCandidateExpansion(t *testing.T) {
+	tr, offer := newOneShotMediaSectionsOffer(t, 32)
+	require.NoError(t, tr.HandleRemoteDescription(offer, 1))
+	_, _, err := tr.GetAnswer()
+	require.NoError(t, err)
+	fragment := "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:" + tr.pc.GetTransceivers()[0].Mid() + "\r\na=ice-ufrag:restartUfrag\r\na=ice-pwd:restartPwd0123456789abcdef\r\n"
+	const numCandidates = 9
+	for i := range numCandidates {
+		fragment += fmt.Sprintf("a=candidate:%d 1 udp 2122260223 192.0.2.1 %d typ host\r\n", i, 5000+i)
+	}
+	_, err = tr.HandleICERestartSDPFragment(fragment)
+	require.NoError(t, err)
+	// Nine input candidates become 288 attributes across the 32 media sections.
+	// Those internal copies must not prevent another valid restart.
+	_, err = tr.HandleICERestartSDPFragment(strings.ReplaceAll(fragment, "restartUfrag", "secondUfrag"))
+	require.NoError(t, err)
+
+	// Input limits still apply after accepting expanded descriptions.
+	before := tr.pc.CurrentRemoteDescription().SDP
+	oversizedFragment := fragment + strings.Repeat("a=candidate:1 1 udp 1 192.0.2.1 6000 typ host\r\n", maxSDPICECandidates-numCandidates+1)
+	_, err = tr.HandleICERestartSDPFragment(oversizedFragment)
+	require.ErrorIs(t, err, ErrInvalidSDPFragment)
+	require.Equal(t, before, tr.pc.CurrentRemoteDescription().SDP)
+}
+
+func TestICERestartRejectsDuplicateCredentialExpansion(t *testing.T) {
+	tr, offer := newOneShotMediaSectionsOffer(t, 1)
+	parsedOffer, err := offer.Unmarshal()
+	require.NoError(t, err)
+	_, pwd, err := lksdp.ExtractICECredential(parsedOffer)
+	require.NoError(t, err)
+	for range 600 {
+		parsedOffer.MediaDescriptions[0].Attributes = append(parsedOffer.MediaDescriptions[0].Attributes, sdp.Attribute{Key: "ice-pwd", Value: pwd})
+	}
+	encoded, err := parsedOffer.Marshal()
+	require.NoError(t, err)
+	offer.SDP = string(encoded)
+	require.NoError(t, tr.HandleRemoteDescription(offer, 1))
+	_, _, err = tr.GetAnswer()
+	require.NoError(t, err)
+	before := tr.pc.CurrentRemoteDescription().SDP
+	fragment := "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:" + tr.pc.GetTransceivers()[0].Mid() + "\r\na=ice-ufrag:restartUfrag\r\na=ice-pwd:" + strings.Repeat("x", 4096) + "\r\n"
+	// The coarse estimate fits, but replacing every duplicate password would
+	// make the serialized description exceed the limit.
+	require.Less(t, len(before)+len(fragment), maxRemoteSDPSize)
+	_, err = tr.HandleICERestartSDPFragment(fragment)
+	require.ErrorIs(t, err, ErrRemoteDescriptionLimit)
+	require.Equal(t, before, tr.pc.CurrentRemoteDescription().SDP)
 }
