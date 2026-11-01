@@ -418,18 +418,11 @@ func ValidateConnectRequest(
 		}
 	}
 
-	// this is new connection for existing participant -  with publish only permissions
+	// Token identities are authoritative; legacy client suffixes could select another session.
 	if params.publish != "" {
-		// Make sure grant has GetCanPublish set,
-		if !claims.Video.GetCanPublish() {
-			return res, http.StatusUnauthorized, rtc.ErrPermissionDenied
-		}
-		// Make sure by default subscribe is off
-		claims.Video.SetCanSubscribe(false)
-		claims.Identity += "#" + params.publish
+		return res, http.StatusBadRequest, errors.New("publish identity suffix is no longer supported")
 	}
 
-	// after the publish suffix, so the identity checked is the one StartSession sees
 	if err := CheckConnectLimits(lgr, limitConfig, claims.Identity, res.roomName, claims); err != nil {
 		return res, http.StatusBadRequest, err
 	}

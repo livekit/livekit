@@ -162,13 +162,14 @@ func TestConnectLimits(t *testing.T) {
 		})
 	}
 
-	t.Run("signal/identity exceeds after publish suffix", func(t *testing.T) {
+	t.Run("signal/reject identity suffix", func(t *testing.T) {
 		g := baseGrant()
 		g.Video.SetCanPublish(true)
-		// "id" fits a limit of 5, but the final identity "id#abcd" does not
+		// A client may never choose a second token identity.
 		params := ValidateConnectRequestParams{publish: "abcd"}
 		_, code, err := ValidateConnectRequest(logger.GetLogger(), grantRequest(g), config.LimitConfig{MaxParticipantIdentityLength: 5}, params, nil, stubRoomAllocator{})
-		require.ErrorIs(t, err, ErrParticipantIdentityExceedsLimits)
+		require.ErrorContains(t, err, "suffix is no longer supported")
+		require.Equal(t, "id", g.Identity)
 		require.Equal(t, http.StatusBadRequest, code)
 	})
 
