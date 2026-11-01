@@ -1548,3 +1548,39 @@ func TestShutdownICE(t *testing.T) {
 	require.Zero(t, handlerB.OnOfferCallCount())
 	require.Zero(t, handlerB.OnFailedCallCount())
 }
+
+func TestConcurrentOneShotICEFragments(t *testing.T) {
+	codecs := []*livekit.Codec{{Mime: mime.MimeTypeVP8.String()}}
+	tr, err := NewPCTransport(TransportParams{
+		Config:               &WebRTCConfig{BufferFactory: buffer.NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()},
+		EnabledPublishCodecs: codecs, UseOneShotSignallingMode: true, Handler: &transportfakes.FakeHandler{},
+	})
+	require.NoError(t, err)
+	defer tr.Close()
+	var me webrtc.MediaEngine
+	require.NoError(t, registerCodecs(&me, codecs, RTCPFeedbackConfig{}, false))
+	client, err := webrtc.NewAPI(webrtc.WithMediaEngine(&me)).NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	defer client.Close()
+	_, err = client.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
+	require.NoError(t, err)
+	offer, err := client.CreateOffer(nil)
+	require.NoError(t, err)
+	require.NoError(t, client.SetLocalDescription(offer))
+	require.NoError(t, tr.HandleRemoteDescription(offer, 1))
+	_, _, err = tr.GetAnswer()
+	require.NoError(t, err)
+	mid := client.GetTransceivers()[0].Mid()
+	fragment := "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:" + mid + "\r\na=ice-ufrag:restartUfrag\r\na=ice-pwd:restartPwd0123456789abcdef\r\na=candidate:1 1 udp 2122260223 192.0.2.1 61764 typ host\r\n"
+	errs := make(chan error, 12)
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Go(func() { _, err := tr.HandleICERestartSDPFragment(fragment); errs <- err })
+		wg.Go(func() { _ = tr.HandleICETrickleSDPFragment(fragment) })
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+}

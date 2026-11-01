@@ -284,6 +284,7 @@ type PCTransport struct {
 	localAnswerId atomic.Uint32
 
 	eventsQueue *utils.TypedOpsQueue[event]
+	oneShotMu   sync.Mutex
 
 	connectionDetails      *types.ICEConnectionDetails
 	selectedPair           atomic.Pointer[webrtc.ICECandidatePair]
@@ -1680,6 +1681,8 @@ func (t *PCTransport) HandleRemoteDescription(sd webrtc.SessionDescription, remo
 		}
 	}
 	if t.params.UseOneShotSignallingMode {
+		t.oneShotMu.Lock()
+		defer t.oneShotMu.Unlock()
 		if sd.Type == webrtc.SDPTypeOffer {
 			remoteOfferId := t.remoteOfferId.Load()
 			if remoteOfferId != 0 && remoteOfferId != t.localAnswerId.Load() {
@@ -1759,6 +1762,8 @@ func (t *PCTransport) HandleRemoteDescription(sd webrtc.SessionDescription, remo
 }
 
 func (t *PCTransport) GetAnswer() (webrtc.SessionDescription, uint32, error) {
+	t.oneShotMu.Lock()
+	defer t.oneShotMu.Unlock()
 	if !t.params.UseOneShotSignallingMode {
 		return webrtc.SessionDescription{}, 0, ErrNotSynchronousLocalCandidatesMode
 	}
@@ -1805,6 +1810,8 @@ func (t *PCTransport) GetAnswer() (webrtc.SessionDescription, uint32, error) {
 }
 
 func (t *PCTransport) GetICESessionUfrag() (string, error) {
+	t.oneShotMu.Lock()
+	defer t.oneShotMu.Unlock()
 	cld := t.pc.CurrentLocalDescription()
 	if cld == nil {
 		return "", ErrNoLocalDescription
@@ -1832,6 +1839,9 @@ func (t *PCTransport) HandleICETrickleSDPFragment(sdpFragment string) error {
 	if len(sdpFragment) > maxRemoteSDPSize {
 		return ErrInvalidSDPFragment
 	}
+
+	t.oneShotMu.Lock()
+	defer t.oneShotMu.Unlock()
 
 	parsedFragment := &lksdp.SDPFragment{}
 	if err := parsedFragment.Unmarshal(sdpFragment); err != nil {
@@ -1928,6 +1938,9 @@ func (t *PCTransport) HandleICERestartSDPFragment(sdpFragment string) (string, e
 	if len(sdpFragment) > maxRemoteSDPSize {
 		return "", ErrInvalidSDPFragment
 	}
+
+	t.oneShotMu.Lock()
+	defer t.oneShotMu.Unlock()
 
 	parsedFragment := &lksdp.SDPFragment{}
 	if err := parsedFragment.Unmarshal(sdpFragment); err != nil {
