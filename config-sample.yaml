@@ -376,6 +376,9 @@ keys:
 #   # prevents one authenticated participant from exhausting the shared relay-port range for everyone else.
 #   # defaults to 12; a value <= 0 disables the quota.
 #   per_user_relay_allocation_limit: 12
+#   # caps the distinct peer IPs an allocation may grant permissions to over its lifetime.
+#   # defaults to 32; a value <= 0 disables the limit.
+#   per_allocation_permission_limit: 32
 #   # set external_tls to true if using a L4 load balancer to terminate TLS. when enabled,
 #   # LiveKit expects unencrypted traffic on tls_port, and still advertise tls_port as a TURN/TLS candidate.
 #   external_tls: true

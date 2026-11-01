@@ -72,6 +72,8 @@ const (
 	// server. It prevents one authenticated participant from exhausting the
 	// shared relay-port range for everyone else. A value <= 0 disables the quota.
 	DefaultTURNPerUserRelayAllocationLimit = 12
+
+	DefaultTURNPerAllocationPermissionLimit = 32
 )
 
 var (
@@ -348,6 +350,11 @@ type TURNConfig struct {
 	// range and denying TURN relays to others. Defaults to
 	// DefaultTURNPerUserRelayAllocationLimit; a value <= 0 disables the quota.
 	PerUserRelayAllocationLimit int `yaml:"per_user_relay_allocation_limit,omitempty"`
+	// PerAllocationPermissionLimit bounds the distinct peer IPs admitted during
+	// an allocation's lifetime. Allocations sharing a client source address
+	// conservatively share this budget because Pion's permission callback omits
+	// the destination. A value <= 0 disables this limit.
+	PerAllocationPermissionLimit int `yaml:"per_allocation_permission_limit,omitempty"`
 	// TTL of the TURN credentials in seconds - defaults to 300. Values <= 0 fall back to the
 	// 300s (5m) default and large values are capped at TURNMaxTTLSeconds.
 	TTLSeconds int `yaml:"ttl_seconds,omitempty"`
@@ -697,11 +704,12 @@ var DefaultConfig = Config{
 		PionLevel: "error",
 	},
 	TURN: TURNConfig{
-		Enabled:                     false,
-		BindAddresses:               []string{"0.0.0.0"},
-		ProxyProtocolTrustedCIDRs:   []string{"127.0.0.0/8", "::1/128"},
-		TTLSeconds:                  DefaultTURNTTLSeconds,
-		PerUserRelayAllocationLimit: DefaultTURNPerUserRelayAllocationLimit,
+		Enabled:                      false,
+		BindAddresses:                []string{"0.0.0.0"},
+		ProxyProtocolTrustedCIDRs:    []string{"127.0.0.0/8", "::1/128"},
+		TTLSeconds:                   DefaultTURNTTLSeconds,
+		PerUserRelayAllocationLimit:  DefaultTURNPerUserRelayAllocationLimit,
+		PerAllocationPermissionLimit: DefaultTURNPerAllocationPermissionLimit,
 	},
 	NodeSelector: NodeSelectorConfig{
 		Kind:         "any",
