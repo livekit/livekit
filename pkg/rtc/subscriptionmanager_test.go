@@ -1481,14 +1481,17 @@ func TestSubscribedTrackClearedCloseCallback(t *testing.T) {
 }
 
 func TestSubscriptionInputBudgets(t *testing.T) {
-	// settings-only entries are kept for notFoundTimeout, which init() shortens to 200ms;
-	// keep them for the whole test so a slow (-race) run does not reconcile them away
-	saved := notFoundTimeout
-	notFoundTimeout = time.Minute
-	defer func() { notFoundTimeout = saved }()
-
-	sm := newTestSubscriptionManager()
-	defer sm.Close(false)
+	// Test admission without the reconciliation worker expiring settings while
+	// the budget is being filled. Expiry is covered by TestSettingsKeptForSubscribe.
+	sm := &SubscriptionManager{
+		params: SubscriptionManagerParams{
+			Participant: &typesfakes.FakeLocalParticipant{},
+			Logger:      logger.GetLogger(),
+		},
+		subscriptions:          make(map[livekit.TrackID]*mediaTrackSubscription),
+		dataTrackSubscriptions: make(map[livekit.TrackID]*dataTrackSubscription),
+		closeCh:                make(chan struct{}),
+	}
 	oversized := livekit.TrackID(strings.Repeat("x", maxSubscriptionTrackIDLength+1))
 	sm.SubscribeToTrack(oversized, false)
 	sm.SubscribeToDataTrack(oversized)
