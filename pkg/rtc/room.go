@@ -143,6 +143,7 @@ type Room struct {
 	onClose              func(types.RoomCloseReason)
 
 	simulationLock                                 sync.Mutex
+	simulatedSpeakerUpdates                        map[livekit.ParticipantID]struct{}
 	disconnectSignalOnResumeParticipants           map[livekit.ParticipantIdentity]time.Time
 	disconnectSignalOnResumeNoMessagesParticipants map[livekit.ParticipantIdentity]*disconnectSignalOnResumeNoMessages
 
@@ -957,15 +958,36 @@ func (r *Room) OnRoomUpdated(f func()) {
 func (r *Room) onSimulateScenario(participant types.LocalParticipant, simulateScenario *livekit.SimulateScenario) error {
 	switch scenario := simulateScenario.Scenario.(type) {
 	case *livekit.SimulateScenario_SpeakerUpdate:
+		if scenario.SpeakerUpdate < 1 || scenario.SpeakerUpdate > 60 {
+			return fmt.Errorf("speaker update duration must be between 1 and 60 seconds")
+		}
+		// at most one pending simulated speaker update per participant
+		r.simulationLock.Lock()
+		if _, ok := r.simulatedSpeakerUpdates[participant.ID()]; ok {
+			r.simulationLock.Unlock()
+			return nil
+		}
+		if r.simulatedSpeakerUpdates == nil {
+			r.simulatedSpeakerUpdates = make(map[livekit.ParticipantID]struct{})
+		}
+		r.simulatedSpeakerUpdates[participant.ID()] = struct{}{}
+		r.simulationLock.Unlock()
+
 		r.logger.Infow("simulating speaker update", "participant", participant.Identity(), "duration", scenario.SpeakerUpdate)
-		go func() {
-			<-time.After(time.Duration(scenario.SpeakerUpdate) * time.Second)
+		time.AfterFunc(time.Duration(scenario.SpeakerUpdate)*time.Second, func() {
+			r.simulationLock.Lock()
+			delete(r.simulatedSpeakerUpdates, participant.ID())
+			r.simulationLock.Unlock()
+
+			if participant.IsClosed() || r.IsClosed() {
+				return
+			}
 			r.sendSpeakerChanges([]*livekit.SpeakerInfo{{
 				Sid:    string(participant.ID()),
 				Active: false,
 				Level:  0,
 			}})
-		}()
+		})
 		r.sendSpeakerChanges([]*livekit.SpeakerInfo{{
 			Sid:    string(participant.ID()),
 			Active: true,

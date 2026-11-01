@@ -1265,3 +1265,20 @@ func TestResumeUsesFallbackLearnedOnReconnect(t *testing.T) {
 		})
 	}
 }
+
+func TestSimulatedSpeakerUpdateBound(t *testing.T) {
+	room := newRoomWithParticipants(t, testRoomOpts{num: 1})
+	p := room.GetParticipants()[0]
+	pending := func() int {
+		room.simulationLock.Lock()
+		defer room.simulationLock.Unlock()
+		return len(room.simulatedSpeakerUpdates)
+	}
+
+	require.Error(t, room.onSimulateScenario(p, &livekit.SimulateScenario{Scenario: &livekit.SimulateScenario_SpeakerUpdate{SpeakerUpdate: 2147483647}}))
+	for i := 0; i < 100; i++ {
+		require.NoError(t, room.onSimulateScenario(p, &livekit.SimulateScenario{Scenario: &livekit.SimulateScenario_SpeakerUpdate{SpeakerUpdate: 1}}))
+	}
+	require.Equal(t, 1, pending())
+	require.Eventually(t, func() bool { return pending() == 0 }, 3*time.Second, 50*time.Millisecond)
+}
