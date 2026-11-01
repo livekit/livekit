@@ -1546,3 +1546,22 @@ func TestSynchronousSubscriptionInputBudgets(t *testing.T) {
 	require.ErrorIs(t, sm.subscribeSynchronous("track"), ErrSubscriptionLimitExceeded)
 	require.Zero(t, track.AddSubscriberCallCount())
 }
+
+func TestSynchronousSubscriptionPermissionAndCapacity(t *testing.T) {
+	sm := newTestSubscriptionManager()
+	defer sm.Close(false)
+	track := &typesfakes.FakeMediaTrack{}
+	track.IDReturns("track")
+	track.KindReturns(livekit.TrackType_AUDIO)
+	allowed := atomic.NewBool(false)
+	sm.params.TrackResolver = func(types.LocalParticipant, livekit.TrackID) types.MediaResolverResult {
+		return types.MediaResolverResult{Track: track, HasPermission: allowed.Load()}
+	}
+	require.ErrorIs(t, sm.subscribeSynchronous("track"), ErrNoTrackPermission)
+	require.Zero(t, track.AddSubscriberCallCount())
+	allowed.Store(true)
+	sm.params.SubscriptionLimitAudio = 1
+	sm.subscribedAudioCount.Store(1)
+	require.ErrorIs(t, sm.subscribeSynchronous("track"), ErrSubscriptionLimitExceeded)
+	require.Zero(t, track.AddSubscriberCallCount())
+}

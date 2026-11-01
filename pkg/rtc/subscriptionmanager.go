@@ -900,6 +900,12 @@ func (m *SubscriptionManager) subscribeSynchronous(trackID livekit.TrackID) erro
 	if track == nil {
 		return ErrTrackNotFound
 	}
+	if !res.HasPermission {
+		return ErrNoTrackPermission
+	}
+	if !m.hasCapacityForSubscription(track.Kind()) {
+		return ErrSubscriptionLimitExceeded
+	}
 
 	m.lock.Lock()
 	sub, ok := m.subscriptions[trackID]
@@ -915,6 +921,9 @@ func (m *SubscriptionManager) subscribeSynchronous(trackID livekit.TrackID) erro
 		m.subscriptions[trackID] = sub
 	}
 	m.lock.Unlock()
+	sub.setPublisher(res.PublisherIdentity, res.PublisherID)
+	sub.setHasPermission(true)
+	sub.trySetKind(track.Kind())
 	sub.setDesired(true)
 
 	return m.addSubscriber(sub, track, true)
