@@ -14,9 +14,22 @@
 
 package types
 
+import "strconv"
+
 type ProtocolVersion int
 
 const CurrentProtocol = 19
+
+// MaxProtocolVersion bounds client-sent protocol versions in metric labels.
+// Versions below it pass through, including ones newer than this server.
+const MaxProtocolVersion = CurrentProtocol + 32
+
+func (v ProtocolVersion) MetricLabel() string {
+	if v < 0 || v >= MaxProtocolVersion {
+		return "unknown"
+	}
+	return strconv.Itoa(int(v))
+}
 
 func (v ProtocolVersion) SupportsPackedStreamId() bool {
 	return v > 0

@@ -299,9 +299,19 @@ func getUserAgentParser() *uaparser.Parser {
 	return userAgentParserCache
 }
 
+// MaxClientSDK bounds client-sent SDK values. SDKs below it pass through,
+// including ones that this server does not know.
+var MaxClientSDK = utils.EnumBound[livekit.ClientInfo_SDK](livekit.ClientInfo_SDK_name)
+
 func AugmentClientInfo(ci *livekit.ClientInfo, req *http.Request) {
 	if ci == nil {
 		return
+	}
+
+	// a client can send any SDK value in a join request. Keep values from newer
+	// SDKs, but bound them for metric labels
+	if ci.Sdk < 0 || ci.Sdk >= MaxClientSDK {
+		ci.Sdk = livekit.ClientInfo_UNKNOWN
 	}
 
 	// get real address (forwarded http header) - check Cloudflare headers first, fall back to X-Forwarded-For

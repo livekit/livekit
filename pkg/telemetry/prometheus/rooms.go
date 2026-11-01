@@ -317,12 +317,12 @@ func recordPubSubStreamStartTime(
 ) {
 	promPubSubTime.WithLabelValues(
 		direction,
-		enumLabel(livekit.TrackSource_name, int32(source)),
-		enumLabel(livekit.TrackType_name, int32(trackType)),
+		source.String(),
+		trackType.String(),
 		country,
-		enumLabel(livekit.ClientInfo_SDK_name, int32(sdk)),
-		enumLabel(livekit.ParticipantInfo_Kind_name, int32(kind)),
-		strconv.Itoa(min(max(count, 0), 100)),
+		sdk.String(),
+		kind.String(),
+		subscribeCountLabel(count),
 	).Observe(float64(d.Milliseconds()))
 }
 
@@ -368,31 +368,27 @@ func RecordTrackSubscribeCancels(numCancels int32) {
 	promTrackSubscribeCounter.WithLabelValues("cancel", "").Add(float64(numCancels))
 }
 
-func RecordSessionJoinLatency(protocolVersion int, d time.Duration) {
-	promSessionJoinLatency.WithLabelValues(protocolVersionLabel(protocolVersion)).Observe(float64(d.Milliseconds()))
+func RecordSessionJoinLatency(protocolVersion string, d time.Duration) {
+	promSessionJoinLatency.WithLabelValues(protocolVersion).Observe(float64(d.Milliseconds()))
 }
 
-func RecordSessionStartTime(protocolVersion int, warp bool, sdk livekit.ClientInfo_SDK, d time.Duration) {
-	promSessionStartTime.WithLabelValues(protocolVersionLabel(protocolVersion), strconv.FormatBool(warp), enumLabel(livekit.ClientInfo_SDK_name, int32(sdk))).Observe(float64(d.Milliseconds()))
+func RecordSessionStartTime(protocolVersion string, warp bool, sdk livekit.ClientInfo_SDK, d time.Duration) {
+	promSessionStartTime.WithLabelValues(protocolVersion, strconv.FormatBool(warp), sdk.String()).Observe(float64(d.Milliseconds()))
 }
 
-func RecordSessionDuration(protocolVersion int, d time.Duration) {
-	promSessionDuration.WithLabelValues(protocolVersionLabel(protocolVersion)).Observe(float64(d.Milliseconds()))
+func RecordSessionDuration(protocolVersion string, d time.Duration) {
+	promSessionDuration.WithLabelValues(protocolVersion).Observe(float64(d.Milliseconds()))
 }
 
 func RecordPeerConnectionState(transport livekit.SignalTarget, state string) {
 	promPeerConnection.WithLabelValues(transport.String(), state).Inc()
 }
 
-func protocolVersionLabel(version int) string {
-	if version < 0 || version > 32 {
-		return "unknown"
+const maxSubscribeCountLabel = 100
+
+func subscribeCountLabel(count int) string {
+	if count >= maxSubscribeCountLabel {
+		return strconv.Itoa(maxSubscribeCountLabel) + "+"
 	}
-	return strconv.Itoa(version)
-}
-func enumLabel(names map[int32]string, value int32) string {
-	if name, ok := names[value]; ok {
-		return name
-	}
-	return "unknown"
+	return strconv.Itoa(max(count, 0))
 }

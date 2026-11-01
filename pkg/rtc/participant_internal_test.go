@@ -200,6 +200,29 @@ func TestTrackPublishing(t *testing.T) {
 		require.Equal(t, uint32(768), published.Track.Height)
 	})
 
+	t.Run("bounds track source", func(t *testing.T) {
+		for source, want := range map[livekit.TrackSource]livekit.TrackSource{
+			livekit.TrackSource_CAMERA:   livekit.TrackSource_CAMERA,
+			MaxTrackSource - 1:           MaxTrackSource - 1, // newer source, passes through
+			MaxTrackSource:               livekit.TrackSource_UNKNOWN,
+			livekit.TrackSource(-1):      livekit.TrackSource_UNKNOWN,
+			livekit.TrackSource(1 << 30): livekit.TrackSource_UNKNOWN,
+		} {
+			p := newParticipantForTest("test")
+			sink := p.params.Sink.(*routingfakes.FakeMessageSink)
+			p.AddTrack(&livekit.AddTrackRequest{
+				Cid:    "cid",
+				Name:   "webcam",
+				Type:   livekit.TrackType_VIDEO,
+				Source: source,
+			})
+			require.Equal(t, 1, sink.WriteMessageCallCount())
+			res := sink.WriteMessageArgsForCall(0).(*livekit.SignalResponse)
+			published := res.Message.(*livekit.SignalResponse_TrackPublished).TrackPublished
+			require.Equal(t, want, published.Track.Source, "source %d", source)
+		}
+	})
+
 	t.Run("should not allow adding of duplicate tracks", func(t *testing.T) {
 		p := newParticipantForTest("test")
 		sink := p.params.Sink.(*routingfakes.FakeMessageSink)

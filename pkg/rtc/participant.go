@@ -1444,10 +1444,18 @@ func (p *ParticipantImpl) handleMigrateTracks() []*MediaTrack {
 	return addedTracks
 }
 
+// MaxTrackSource bounds client-sent track sources. Sources below it pass
+// through, so subscribers can see values that this server does not know.
+var MaxTrackSource = sutils.EnumBound[livekit.TrackSource](livekit.TrackSource_name)
+
 // AddTrack is called when client intends to publish track.
 // records track details and lets client know it's ok to proceed
 func (p *ParticipantImpl) AddTrack(req *livekit.AddTrackRequest) {
 	p.params.Logger.Debugw("add track request", "trackID", req.Cid, "request", logger.Proto(req))
+	// keep sources from newer clients, but bound them for metric labels
+	if req.Source < 0 || req.Source >= MaxTrackSource {
+		req.Source = livekit.TrackSource_UNKNOWN
+	}
 	if !p.CanPublishSource(req.Source) {
 		p.pubLogger.Warnw("no permission to publish track", nil, "trackID", req.Sid, "kind", req.Type)
 		p.sendRequestResponse(&livekit.RequestResponse{
@@ -2435,7 +2443,7 @@ func (p *ParticipantImpl) updateState(state livekit.ParticipantInfo_State) {
 
 	if state == livekit.ParticipantInfo_DISCONNECTED && oldState == livekit.ParticipantInfo_ACTIVE {
 		p.disconnectedAt.Store(pointer.To(time.Now()))
-		prometheus.RecordSessionDuration(int(p.ProtocolVersion()), time.Since(*p.lastActiveAt.Load()))
+		prometheus.RecordSessionDuration(p.ProtocolVersion().MetricLabel(), time.Since(*p.lastActiveAt.Load()))
 	}
 }
 
@@ -2865,7 +2873,7 @@ func (p *ParticipantImpl) onPrimaryTransportInitialConnected() {
 	}
 
 	if !p.sessionStartRecorded.Swap(true) {
-		prometheus.RecordSessionStartTime(int(p.ProtocolVersion()), p.params.EnableWarp, p.GetClientInfo().GetSdk(), time.Since(p.params.SessionStartTime))
+		prometheus.RecordSessionStartTime(p.ProtocolVersion().MetricLabel(), p.params.EnableWarp, p.GetClientInfo().GetSdk(), time.Since(p.params.SessionStartTime))
 		prometheus.IncrementParticipantRtcSuccess(1, p.params.EnableWarp, p.GetClientInfo().GetSdk())
 	}
 	p.updateState(livekit.ParticipantInfo_ACTIVE)

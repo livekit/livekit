@@ -228,3 +228,19 @@ func TestUserAgentInputIsBounded(t *testing.T) {
 	service.AugmentClientInfo(want, req)
 	require.Equal(t, want, got)
 }
+
+func TestAugmentClientInfoBoundsSDK(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "/rtc", nil)
+
+	for sdk, want := range map[livekit.ClientInfo_SDK]livekit.ClientInfo_SDK{
+		livekit.ClientInfo_GO:           livekit.ClientInfo_GO,
+		service.MaxClientSDK - 1:        service.MaxClientSDK - 1, // newer SDK, passes through
+		service.MaxClientSDK:            livekit.ClientInfo_UNKNOWN,
+		livekit.ClientInfo_SDK(-1):      livekit.ClientInfo_UNKNOWN,
+		livekit.ClientInfo_SDK(1 << 30): livekit.ClientInfo_UNKNOWN,
+	} {
+		ci := &livekit.ClientInfo{Sdk: sdk}
+		service.AugmentClientInfo(ci, r)
+		require.Equal(t, want, ci.Sdk, "sdk %d", sdk)
+	}
+}
