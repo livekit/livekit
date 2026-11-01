@@ -49,6 +49,35 @@ jobs:
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
           go-version: ${{ steps.go-version.outputs.version }}
+          cache: false
+
+      - name: Resolve Go cache paths
+        id: go-cache-paths
+        env:
+          CACHE_GO_VERSION: ${{ steps.go-version.outputs.version }}
+          CACHE_GO_DEPENDENCIES: ${{ hashFiles('go.mod') }}
+        run: |
+          set -euo pipefail
+          cache_modules=$(go env GOMODCACHE)
+          cache_build=$(go env GOCACHE)
+          # Preserve setup-go v7's namespace so existing warm archives remain usable.
+          cache_prefix="setup-go-${RUNNER_OS}-${RUNNER_ARCH,,}-${ImageOS:-unknown}-go-${CACHE_GO_VERSION}-"
+          {
+            echo "modules=$cache_modules"
+            echo "build=$cache_build"
+            echo "key=${cache_prefix}${CACHE_GO_DEPENDENCIES}"
+            echo "prefix=$cache_prefix"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore Go cache
+        id: go-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.go-cache-paths.outputs.modules }}
+            ${{ steps.go-cache-paths.outputs.build }}
+          key: ${{ steps.go-cache-paths.outputs.key }}
+          restore-keys: ${{ steps.go-cache-paths.outputs.prefix }}
 
       - name: Replace mutexes
         run: |
@@ -71,6 +100,7 @@ jobs:
           version: v2.15.0
 
       - name: Test
+        id: test
         run: |
           set -euo pipefail
           # stderr stays out of the pipe: tparse rejects the whole stream if a
@@ -96,3 +126,16 @@ jobs:
           path: /tmp/gotest.log
           # no log when an earlier step such as Lint fails; that failure is already reported
           if-no-files-found: warn
+
+      # Failed tests are not cached by Go. Keep their compiled dependencies so a
+      # test failure on the review root does not make every sibling PR compile cold.
+      - name: Save Go cache
+        if: >-
+          always() && steps.go-cache.outputs.cache-hit != 'true' &&
+          (steps.test.outcome == 'success' || steps.test.outcome == 'failure')
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.go-cache-paths.outputs.modules }}
+            ${{ steps.go-cache-paths.outputs.build }}
+          key: ${{ steps.go-cache-paths.outputs.key }}

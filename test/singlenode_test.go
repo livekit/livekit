@@ -115,7 +115,7 @@ func TestClientConnectDuplicate(t *testing.T) {
 			waitUntilConnected(t, c1, c2)
 
 			opts := &testclient.Options{
-				Publish: "duplicate_connection",
+				AutoSubscribe: false,
 			}
 			testutils.WithTimeout(t, func() string {
 				if len(c2.SubscribedTracks()) == 0 {
@@ -126,7 +126,7 @@ func TestClientConnectDuplicate(t *testing.T) {
 					return "c2 didn't subscribe to both tracks from c1"
 				}
 
-				// participant ID can be appended with '#..' . but should contain orig id as prefix
+				// Stream IDs retain the publishing participant's ID.
 				tr1 := c2.SubscribedTracks()[c1.ID()][0]
 				participantId1, _ := rtc.UnpackStreamID(tr1.StreamID())
 				require.Equal(t, c1.ID(), participantId1)
@@ -136,7 +136,8 @@ func TestClientConnectDuplicate(t *testing.T) {
 				return ""
 			})
 
-			c1Dup := createRTCClientWithToken(token, defaultServerPort, testRTCServicePath, opts)
+			duplicateToken := joinTokenWithGrant("c1#duplicate_connection", grant)
+			c1Dup := createRTCClientWithToken(duplicateToken, defaultServerPort, testRTCServicePath, opts)
 
 			waitUntilConnected(t, c1Dup)
 
