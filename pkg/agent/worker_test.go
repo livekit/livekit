@@ -127,3 +127,11 @@ func TestParseJobAttempt(t *testing.T) {
 		require.False(t, ok, s)
 	}
 }
+
+func TestWorkerRegistrationStringBounds(t *testing.T) {
+	worker := &agent.WorkerRegisterer{}
+	for _, req := range []*livekit.RegisterWorkerRequest{{AgentName: strings.Repeat("a", agent.MaxAgentNameLength+1)}, {Version: strings.Repeat("v", agent.MaxAgentNameLength+1)}} {
+		require.Error(t, worker.HandleRegister(req))
+		require.False(t, worker.Registered())
+	}
+}

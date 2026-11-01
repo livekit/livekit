@@ -24,6 +24,7 @@ import (
 
 	"github.com/twitchtv/twirp"
 
+	"github.com/livekit/livekit-server/pkg/agent"
 	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/routing"
 	"github.com/livekit/livekit-server/pkg/rtc"
@@ -97,6 +98,9 @@ func (s *RoomService) CreateRoom(ctx context.Context, req *livekit.CreateRoomReq
 	}
 
 	for _, ad := range req.Agents {
+		if len(ad.AgentName) > agent.MaxAgentNameLength {
+			return nil, twirp.InvalidArgumentError("agent_name", "agent name exceeds limit")
+		}
 		if !s.limitConf.CheckMetadataSize(ad.Metadata) {
 			return nil, twirp.InvalidArgumentError(ErrMetadataExceedsLimits.Error(), strconv.Itoa(int(s.limitConf.MaxMetadataSize)))
 		}

@@ -51,6 +51,10 @@ var (
 
 const AgentNameAttributeKey = "lk.agent_name"
 
+// MaxAgentNameLength bounds agent names in worker registrations and dispatches.
+// The other free-form registration strings share the same bound.
+const MaxAgentNameLength = 256
+
 // JobAttemptAttributeKey names the job attempt an agent's token was issued for,
 // so the room can turn away the agent of an attempt it has already ended. See
 // FormatJobAttempt.
@@ -290,6 +294,11 @@ func (h *WorkerRegisterer) Registered() bool {
 }
 
 func (h *WorkerRegisterer) HandleRegister(req *livekit.RegisterWorkerRequest) error {
+	if len(req.AgentName) > MaxAgentNameLength || len(req.GetNamespace()) > MaxAgentNameLength ||
+		len(req.Version) > MaxAgentNameLength || len(req.GetInstanceId()) > MaxAgentNameLength {
+		return errors.New("worker registration strings exceed limits")
+	}
+
 	if !livekit.IsJobType(req.GetType()) {
 		return ErrUnknownJobType
 	}
