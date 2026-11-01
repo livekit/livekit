@@ -1802,7 +1802,7 @@ func (b *BufferBase) GetTemporalLayerFpsForSpatial(layer int32) []float32 {
 	b.RLock()
 	defer b.RUnlock()
 
-	if int(layer) >= len(b.frameRateCalculator) {
+	if layer < 0 || int(layer) >= len(b.frameRateCalculator) {
 		return nil
 	}
 

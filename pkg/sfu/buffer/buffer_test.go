@@ -1099,3 +1099,9 @@ func TestHandleIncomingPacketStreamGeneration(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, raw, buf[:n])
 }
+
+func TestTemporalLayerFpsRejectsNegativeSpatial(t *testing.T) {
+	b := NewBuffer(123, 1, 1)
+	require.Nil(t, b.GetTemporalLayerFpsForSpatial(-1))
+	require.Nil(t, b.GetTemporalLayerFpsForSpatial(DefaultMaxLayerSpatial+1))
+}
