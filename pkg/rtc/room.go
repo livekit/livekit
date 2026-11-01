@@ -1329,6 +1329,7 @@ func (r *Room) onDataMessage(source types.LocalParticipant, kind livekit.DataPac
 			Seq:            dp.GetSequence(),
 			Data:           data,
 			DestIdentities: livekit.StringsAsIDs[livekit.ParticipantIdentity](dp.DestinationIdentities),
+			DestSIDs:       livekit.StringsAsIDs[livekit.ParticipantID](dp.GetUser().GetDestinationSids()),
 		}, len(data))
 	}
 	BroadcastDataPacketForRoom(r, source, kind, dp, r.logger)

@@ -4564,7 +4564,10 @@ func (p *ParticipantImpl) setupEnabledCodecs(publishEnabledCodecs []*livekit.Cod
 func (p *ParticipantImpl) replayJoiningReliableMessages() {
 	p.reliableDataInfo.joiningMessageLock.Lock()
 	for _, msgCache := range p.helper().GetCachedReliableDataMessage(p.reliableDataInfo.joiningMessageFirstSeqs) {
-		if len(msgCache.DestIdentities) != 0 && !slices.Contains(msgCache.DestIdentities, p.Identity()) {
+		// same destination match as BroadcastDataPacketForRoom: identity or SID
+		if (len(msgCache.DestIdentities) != 0 || len(msgCache.DestSIDs) != 0) &&
+			!slices.Contains(msgCache.DestIdentities, p.Identity()) &&
+			!slices.Contains(msgCache.DestSIDs, p.ID()) {
 			continue
 		}
 		if p.params.ReceiveFilter != nil {

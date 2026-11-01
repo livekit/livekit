@@ -460,6 +460,7 @@ type DataMessageCache struct {
 	SenderID       livekit.ParticipantID
 	Seq            uint32
 	DestIdentities []livekit.ParticipantIdentity
+	DestSIDs       []livekit.ParticipantID
 }
 
 //counterfeiter:generate . LocalParticipantHelper

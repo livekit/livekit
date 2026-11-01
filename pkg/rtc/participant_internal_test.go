@@ -2315,6 +2315,23 @@ func TestICEConfigChangedReportsOnlyLearned(t *testing.T) {
 	require.Len(t, reported, 4)
 }
 
+func TestJoiningReliablePacketsRespectDestinationSIDs(t *testing.T) {
+	p := newParticipantForTest("joiner")
+	defer p.Close(false, types.ParticipantCloseReasonNone, false)
+	helper := p.params.ParticipantHelper.(*typesfakes.FakeLocalParticipantHelper)
+	helper.GetCachedReliableDataMessageReturns([]*types.DataMessageCache{
+		{SenderID: "private", Seq: 1, DestSIDs: []livekit.ParticipantID{"someone-else"}},
+		{SenderID: "broadcast", Seq: 2},
+		{SenderID: "sid-match", Seq: 3, DestSIDs: []livekit.ParticipantID{p.ID()}},
+		{SenderID: "identity-match", Seq: 4, DestSIDs: []livekit.ParticipantID{"someone-else"}, DestIdentities: []livekit.ParticipantIdentity{p.Identity()}},
+	})
+	p.replayJoiningReliableMessages()
+	require.NotContains(t, p.reliableDataInfo.joiningMessageLastWrittenSeqs, livekit.ParticipantID("private"))
+	require.EqualValues(t, 2, p.reliableDataInfo.joiningMessageLastWrittenSeqs["broadcast"])
+	require.EqualValues(t, 3, p.reliableDataInfo.joiningMessageLastWrittenSeqs["sid-match"])
+	require.EqualValues(t, 4, p.reliableDataInfo.joiningMessageLastWrittenSeqs["identity-match"])
+}
+
 func TestDisconnectTimerWaitsForMigrationOut(t *testing.T) {
 	const cleanupDuration = 20 * time.Millisecond
 
