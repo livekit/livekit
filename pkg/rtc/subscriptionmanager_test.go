@@ -1462,3 +1462,15 @@ func setTestDataDownTrackClosed(t *testing.T, ddt types.DataDownTrack) {
 	}, subSettleTimeout, subCheckInterval, "close callback not registered")
 	fddt.OnCloseArgsForCall(0)()
 }
+
+func TestSubscribedTrackClearedCloseCallback(t *testing.T) {
+	tr := &SubscribedTrack{}
+	require.NotPanics(t, func() { tr.Close(false) })
+	calls := 0
+	// registration delivers the earlier close, the next close is the second call
+	tr.OnClose(func(bool) { calls++ })
+	tr.Close(false)
+	tr.OnClose(nil)
+	require.NotPanics(t, func() { tr.Close(false) })
+	require.Equal(t, 2, calls)
+}
