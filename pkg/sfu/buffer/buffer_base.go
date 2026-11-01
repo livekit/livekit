@@ -1414,6 +1414,9 @@ func (b *BufferBase) processVideoPacket(ep *ExtPacket) error {
 				b.logger.Warnw("could not unmarshal VP9 packet", err)
 				return err
 			}
+			if len(vp9Packet.Payload) == 0 {
+				return errors.New("VP9 packet has no frame payload")
+			}
 			ep.VideoLayer = VideoLayer{
 				Spatial:  int32(vp9Packet.SID),
 				Temporal: int32(vp9Packet.TID),

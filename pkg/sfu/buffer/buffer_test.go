@@ -37,6 +37,7 @@ import (
 	act "github.com/livekit/livekit-server/pkg/sfu/rtpextension/abscapturetime"
 	dd "github.com/livekit/livekit-server/pkg/sfu/rtpextension/dependencydescriptor"
 	"github.com/livekit/livekit-server/pkg/sfu/utils"
+	"github.com/livekit/protocol/codecs/mime"
 )
 
 var h265Codec = webrtc.RTPCodecParameters{
@@ -1104,4 +1105,11 @@ func TestTemporalLayerFpsRejectsNegativeSpatial(t *testing.T) {
 	b := NewBuffer(123, 1, 1)
 	require.Nil(t, b.GetTemporalLayerFpsForSpatial(-1))
 	require.Nil(t, b.GetTemporalLayerFpsForSpatial(DefaultMaxLayerSpatial+1))
+}
+
+func TestVP9PacketRejectsEmptyFramePayload(t *testing.T) {
+	b := NewBuffer(123, 1, 1)
+	b.codecType = webrtc.RTPCodecTypeVideo
+	b.mime = mime.MimeTypeVP9
+	require.Error(t, b.processVideoPacket(&ExtPacket{Packet: &rtp.Packet{Payload: []byte{0x08}}}))
 }
