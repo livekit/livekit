@@ -448,6 +448,36 @@ func compareIngressInfo(t *testing.T, expected, v *livekit.IngressInfo) {
 	require.Equal(t, expected.RoomName, v.RoomName)
 }
 
+func TestRedisListRoomsRequestedNamesAreUnique(t *testing.T) {
+	ctx := context.Background()
+	store := service.NewRedisStore(redisClient(t))
+	for _, name := range []string{"alpha", "beta"} {
+		require.NoError(t, store.StoreRoom(ctx, &livekit.Room{Name: name, Sid: "RM_" + name}, nil))
+	}
+	cases := []struct {
+		name      string
+		requested []livekit.RoomName
+		expected  []string
+	}{
+		{"duplicate names", []livekit.RoomName{"alpha", "beta", "alpha", "missing", "beta"}, []string{"alpha", "beta"}},
+		{"explicit empty selection", []livekit.RoomName{}, nil},
+		{"unknown rooms", []livekit.RoomName{"missing", "missing"}, nil},
+		{"nil selects every room", nil, []string{"alpha", "beta"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rooms, err := store.ListRooms(ctx, tc.requested)
+			require.NoError(t, err)
+			names := make([]string, 0, len(rooms))
+			for _, room := range rooms {
+				names = append(names, room.Name)
+				require.Equal(t, "RM_"+room.Name, room.Sid)
+			}
+			require.ElementsMatch(t, tc.expected, names)
+		})
+	}
+}
+
 func TestLocalListRoomsSelectionSemantics(t *testing.T) {
 	ctx := context.Background()
 	store := service.NewLocalStore()

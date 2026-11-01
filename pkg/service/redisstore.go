@@ -216,7 +216,17 @@ func (s *RedisStore) ListRooms(_ context.Context, roomNames []livekit.RoomName) 
 			return nil, errors.Wrap(err, "could not get rooms")
 		}
 	} else {
-		names := livekit.IDsAsStrings(roomNames)
+		names := make([]string, 0, len(roomNames))
+		seen := make(map[livekit.RoomName]struct{}, len(roomNames))
+		for _, name := range roomNames {
+			if _, ok := seen[name]; !ok {
+				seen[name] = struct{}{}
+				names = append(names, string(name))
+			}
+		}
+		if len(names) == 0 {
+			return []*livekit.Room{}, nil
+		}
 		var results []any
 		results, err = s.rc.HMGet(s.ctx, RoomsKey, names...).Result()
 		if err != nil && err != redis.Nil {
