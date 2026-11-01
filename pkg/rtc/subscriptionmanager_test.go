@@ -703,9 +703,11 @@ func TestSettingsKeptForSubscribe(t *testing.T) {
 			return s.getDataDownTrack() != nil
 		}, subSettleTimeout, subCheckInterval, "data track should be subscribed")
 		ddt := s.getDataDownTrack().(*typesfakes.FakeDataDownTrack)
-		n := ddt.UpdateSubscriptionOptionsCallCount()
-		require.NotZero(t, n)
-		applied := ddt.UpdateSubscriptionOptionsArgsForCall(n - 1)
+		// options are applied after the down track is published, so wait for them
+		require.Eventually(t, func() bool {
+			return ddt.UpdateSubscriptionOptionsCallCount() > 0
+		}, subSettleTimeout, subCheckInterval, "the data down track should get the options")
+		applied := ddt.UpdateSubscriptionOptionsArgsForCall(ddt.UpdateSubscriptionOptionsCallCount() - 1)
 		require.NotSame(t, options, applied, "subscriber must own a copy of the settings")
 		require.True(t, proto.Equal(options, applied), "all subscription options must be retained")
 	})
@@ -1479,6 +1481,12 @@ func TestSubscribedTrackClearedCloseCallback(t *testing.T) {
 }
 
 func TestSubscriptionInputBudgets(t *testing.T) {
+	// settings-only entries are kept for notFoundTimeout, which init() shortens to 200ms;
+	// keep them for the whole test so a slow (-race) run does not reconcile them away
+	saved := notFoundTimeout
+	notFoundTimeout = time.Minute
+	defer func() { notFoundTimeout = saved }()
+
 	sm := newTestSubscriptionManager()
 	defer sm.Close(false)
 	oversized := livekit.TrackID(strings.Repeat("x", maxSubscriptionTrackIDLength+1))
@@ -1506,6 +1514,11 @@ func TestSubscriptionInputBudgets(t *testing.T) {
 }
 
 func TestSubscriptionSettingsRetainOnlyOwnedFields(t *testing.T) {
+	// the settings-only entries read below must not be reconciled away on a slow run
+	saved := notFoundTimeout
+	notFoundTimeout = time.Minute
+	defer func() { notFoundTimeout = saved }()
+
 	sm := newTestSubscriptionManager()
 	defer sm.Close(false)
 	settings := &livekit.UpdateTrackSettings{TrackSids: []string{strings.Repeat("x", 1<<20)}, Quality: livekit.VideoQuality_HIGH, Fps: 30}
@@ -1526,6 +1539,12 @@ func TestSubscriptionSettingsRetainOnlyOwnedFields(t *testing.T) {
 }
 
 func TestSynchronousSubscriptionInputBudgets(t *testing.T) {
+	// the entries filled in below are eligible for cleanup at once; keep the
+	// reconcile ticker from freeing capacity before the limit is checked
+	saved := reconcileInterval
+	reconcileInterval = time.Hour
+	defer func() { reconcileInterval = saved }()
+
 	sm := newTestSubscriptionManager()
 	defer sm.Close(false)
 	resolved := 0
