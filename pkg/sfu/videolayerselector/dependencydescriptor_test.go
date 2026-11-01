@@ -479,3 +479,22 @@ func TestDependencyDescriptorSelectAllocations(t *testing.T) {
 		}
 	}
 }
+
+func TestDDSelectorAppliesStructureFromPreviouslyDroppedFrame(t *testing.T) {
+	fixture := newDDForwarderTest(t)
+	selector := NewDependencyDescriptor(logger.GetLogger())
+	selector.SetTarget(buffer.VideoLayer{Spatial: 0, Temporal: 0})
+	selector.SetRequestSpatial(0)
+	selector.decisions.AddDropped(10)
+	key := fixture.packet(1, 10, true, 0)
+	key.DependencyDescriptor.ExtKeyFrameNum = 10
+	key.DependencyDescriptor.StructureUpdated = true
+	key.DependencyDescriptor.ActiveDecodeTargetsUpdated = true
+	mask := uint32(7)
+	key.DependencyDescriptor.Descriptor.ActiveDecodeTargetsBitmask = &mask
+	require.False(t, selector.Select(key, 0).IsSelected)
+	next := fixture.packet(1, 11, false, 0)
+	next.DependencyDescriptor.ExtKeyFrameNum = 10
+	next.DependencyDescriptor.Integrity = true
+	require.True(t, selector.Select(next, 0).IsSelected)
+}
