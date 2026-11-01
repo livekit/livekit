@@ -22,6 +22,7 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gammazero/workerpool"
 	"github.com/pion/rtp"
@@ -389,4 +390,34 @@ func writeRTP() {
 		h := fnv.New128()
 		s = h.Sum(s)
 	}
+}
+
+type restartWakeBuffer struct {
+	buffer.BufferProvider
+	marked chan struct{}
+	once   sync.Once
+}
+
+func (b *restartWakeBuffer) MarkForRestartStream(string) { b.once.Do(func() { close(b.marked) }) }
+
+func (b *restartWakeBuffer) ReadExtended([]byte) (*buffer.ExtPacket, error) { return nil, io.EOF }
+
+func TestDetectedReceiverRestartWakesIdleLayer(t *testing.T) {
+	r := NewReceiverBase(ReceiverBaseParams{Kind: webrtc.RTPCodecTypeAudio, Logger: logger.GetLogger()}, &livekit.TrackInfo{Type: livekit.TrackType_AUDIO}, ReceiverCodecStateNormal)
+	defer r.streamTrackerManager.Close()
+	b := &restartWakeBuffer{marked: make(chan struct{})}
+	r.buffers[1] = b
+	r.forwardersWaitGroup.Add(1)
+	oldWG := r.forwardersWaitGroup
+	go func() { <-b.marked; oldWG.Done() }()
+	done := make(chan struct{})
+	go func() { r.restartInternal("detected", true); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		b.MarkForRestartStream("test cleanup")
+		<-done
+		t.Fatal("detected restart did not wake the idle forwarder")
+	}
+	r.waitForForwardersStop()
 }
