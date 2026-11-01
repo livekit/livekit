@@ -48,6 +48,8 @@ var (
 
 const (
 	trackIDForReconcileSubscriptions = livekit.TrackID("subscriptions_reconcile")
+	maxSubscriptionTrackIDLength     = 128
+	maxSubscriptionEntries           = 4096
 )
 
 type SubscriptionManagerParams struct {
@@ -185,6 +187,13 @@ func (m *SubscriptionManager) isClosed() bool {
 	}
 }
 
+// Caller holds m.lock. Bound all retained media/data entries together, including
+// settings received before subscribe. Track SIDs are server-generated short strings.
+func (m *SubscriptionManager) canCreateSubscriptionLocked(trackID livekit.TrackID) bool {
+	return !m.isClosed() && len(trackID) > 0 && len(trackID) <= maxSubscriptionTrackIDLength &&
+		len(m.subscriptions)+len(m.dataTrackSubscriptions) < maxSubscriptionEntries
+}
+
 func (m *SubscriptionManager) SubscribeToTrack(trackID livekit.TrackID, isSync bool) {
 	if m.isClosed() {
 		return
@@ -200,6 +209,10 @@ func (m *SubscriptionManager) SubscribeToTrack(trackID livekit.TrackID, isSync b
 	m.lock.Lock()
 	sub, ok := m.subscriptions[trackID]
 	if !ok {
+		if !m.canCreateSubscriptionLocked(trackID) {
+			m.lock.Unlock()
+			return
+		}
 		sLogger := m.params.Logger.WithValues(
 			"trackID", trackID,
 		)
@@ -244,6 +257,10 @@ func (m *SubscriptionManager) SubscribeToDataTrack(trackID livekit.TrackID) {
 	m.lock.Lock()
 	sub, ok := m.dataTrackSubscriptions[trackID]
 	if !ok {
+		if !m.canCreateSubscriptionLocked(trackID) {
+			m.lock.Unlock()
+			return
+		}
 		sLogger := m.params.Logger.WithValues(
 			"trackID", trackID,
 		)
@@ -405,6 +422,10 @@ func (m *SubscriptionManager) UpdateSubscribedTrackSettings(trackID livekit.Trac
 	m.lock.Lock()
 	sub, ok := m.subscriptions[trackID]
 	if !ok {
+		if !m.canCreateSubscriptionLocked(trackID) {
+			m.lock.Unlock()
+			return
+		}
 		sLogger := m.params.Logger.WithValues(
 			"trackID", trackID,
 		)
@@ -414,6 +435,9 @@ func (m *SubscriptionManager) UpdateSubscribedTrackSettings(trackID livekit.Trac
 	sub.keepForSubscribe()
 	m.lock.Unlock()
 
+	if settings != nil {
+		settings = &livekit.UpdateTrackSettings{Disabled: settings.Disabled, Quality: settings.Quality, Width: settings.Width, Height: settings.Height, Fps: settings.Fps, Priority: settings.Priority}
+	}
 	sub.setSettings(settings)
 }
 
@@ -421,6 +445,10 @@ func (m *SubscriptionManager) UpdateDataTrackSubscriptionOptions(trackID livekit
 	m.lock.Lock()
 	sub, ok := m.dataTrackSubscriptions[trackID]
 	if !ok {
+		if !m.canCreateSubscriptionLocked(trackID) {
+			m.lock.Unlock()
+			return
+		}
 		sLogger := m.params.Logger.WithValues(
 			"trackID", trackID,
 		)
@@ -430,6 +458,14 @@ func (m *SubscriptionManager) UpdateDataTrackSubscriptionOptions(trackID livekit
 	sub.keepForSubscribe()
 	m.lock.Unlock()
 
+	if subscriptionOptions != nil {
+		if subscriptionOptions.TargetFps != nil {
+			target := *subscriptionOptions.TargetFps
+			subscriptionOptions = &livekit.DataTrackSubscriptionOptions{TargetFps: &target}
+		} else {
+			subscriptionOptions = &livekit.DataTrackSubscriptionOptions{}
+		}
+	}
 	sub.setSubscriptionOptions(subscriptionOptions)
 }
 
@@ -848,6 +884,9 @@ func (m *SubscriptionManager) subscribe(sub *mediaTrackSubscription) error {
 }
 
 func (m *SubscriptionManager) subscribeSynchronous(trackID livekit.TrackID) error {
+	if m.isClosed() || len(trackID) == 0 || len(trackID) > maxSubscriptionTrackIDLength {
+		return ErrTrackNotFound
+	}
 	m.params.Logger.Debugw("executing subscribe synchronous", "trackID", trackID)
 
 	if !m.params.Participant.CanSubscribe() {
@@ -865,6 +904,10 @@ func (m *SubscriptionManager) subscribeSynchronous(trackID livekit.TrackID) erro
 	m.lock.Lock()
 	sub, ok := m.subscriptions[trackID]
 	if !ok {
+		if !m.canCreateSubscriptionLocked(trackID) {
+			m.lock.Unlock()
+			return ErrSubscriptionLimitExceeded
+		}
 		sLogger := m.params.Logger.WithValues(
 			"trackID", trackID,
 		)

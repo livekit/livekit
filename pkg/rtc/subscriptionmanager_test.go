@@ -18,6 +18,7 @@ package rtc
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -634,8 +635,8 @@ func TestConcurrentFirstSubscribe(t *testing.T) {
 				return false
 			}
 			applied, _ := st.UpdateSubscriberSettingsArgsForCall(n - 1)
-			// settings are stored as merged snapshots, so compare by value
-			return proto.Equal(applied, settings)
+			// Settings are copied so client routing/unknown fields cannot remain pinned.
+			return applied != settings && proto.Equal(applied, settings)
 		}, subSettleTimeout, subCheckInterval, "the down track should get the settings")
 
 		sm.Close(false)
@@ -668,8 +669,8 @@ func TestSettingsKeptForSubscribe(t *testing.T) {
 				return false
 			}
 			applied, _ := st.UpdateSubscriberSettingsArgsForCall(n - 1)
-			// settings are stored as merged snapshots, so compare by value
-			return proto.Equal(applied, settings)
+			// Settings are copied so client routing/unknown fields cannot remain pinned.
+			return applied != settings && proto.Equal(applied, settings)
 		}, subSettleTimeout, subCheckInterval, "the down track should get the settings")
 
 		// settings for a track that is never subscribed are cleaned up after notFoundTimeout
@@ -704,7 +705,9 @@ func TestSettingsKeptForSubscribe(t *testing.T) {
 		ddt := s.getDataDownTrack().(*typesfakes.FakeDataDownTrack)
 		n := ddt.UpdateSubscriptionOptionsCallCount()
 		require.NotZero(t, n)
-		require.Equal(t, options, ddt.UpdateSubscriptionOptionsArgsForCall(n-1))
+		applied := ddt.UpdateSubscriptionOptionsArgsForCall(n - 1)
+		require.NotSame(t, options, applied, "subscriber must own a copy of the settings")
+		require.True(t, proto.Equal(options, applied), "all subscription options must be retained")
 	})
 }
 
@@ -1473,4 +1476,73 @@ func TestSubscribedTrackClearedCloseCallback(t *testing.T) {
 	tr.OnClose(nil)
 	require.NotPanics(t, func() { tr.Close(false) })
 	require.Equal(t, 2, calls)
+}
+
+func TestSubscriptionInputBudgets(t *testing.T) {
+	sm := newTestSubscriptionManager()
+	defer sm.Close(false)
+	oversized := livekit.TrackID(strings.Repeat("x", maxSubscriptionTrackIDLength+1))
+	sm.SubscribeToTrack(oversized, false)
+	sm.SubscribeToDataTrack(oversized)
+	sm.UpdateSubscribedTrackSettings(oversized, &livekit.UpdateTrackSettings{})
+	sm.UpdateDataTrackSubscriptionOptions(oversized, &livekit.DataTrackSubscriptionOptions{})
+	sm.lock.RLock()
+	count := len(sm.subscriptions) + len(sm.dataTrackSubscriptions)
+	sm.lock.RUnlock()
+	require.Zero(t, count)
+	// Settings can precede subscribe, and media/data must share the same budget.
+	for i := 0; i < maxSubscriptionEntries+10; i++ {
+		id := livekit.TrackID(fmt.Sprintf("track-%d", i))
+		if i%2 == 0 {
+			sm.UpdateSubscribedTrackSettings(id, &livekit.UpdateTrackSettings{})
+		} else {
+			sm.UpdateDataTrackSubscriptionOptions(id, &livekit.DataTrackSubscriptionOptions{})
+		}
+	}
+	sm.lock.RLock()
+	count = len(sm.subscriptions) + len(sm.dataTrackSubscriptions)
+	sm.lock.RUnlock()
+	require.Equal(t, maxSubscriptionEntries, count)
+}
+
+func TestSubscriptionSettingsRetainOnlyOwnedFields(t *testing.T) {
+	sm := newTestSubscriptionManager()
+	defer sm.Close(false)
+	settings := &livekit.UpdateTrackSettings{TrackSids: []string{strings.Repeat("x", 1<<20)}, Quality: livekit.VideoQuality_HIGH, Fps: 30}
+	settings.ProtoReflect().SetUnknown([]byte{0xa0, 0x06, 0x01})
+	sm.UpdateSubscribedTrackSettings("track", settings)
+	settings.Fps = 99
+	retained := sm.subscriptions["track"].settings
+	require.Empty(t, retained.TrackSids)
+	require.Empty(t, retained.ProtoReflect().GetUnknown())
+	require.EqualValues(t, 30, retained.Fps)
+	fps := uint32(10)
+	options := &livekit.DataTrackSubscriptionOptions{TargetFps: &fps}
+	options.ProtoReflect().SetUnknown([]byte{0xa0, 0x06, 0x01})
+	sm.UpdateDataTrackSubscriptionOptions("data", options)
+	fps = 99
+	require.EqualValues(t, 10, sm.dataTrackSubscriptions["data"].subscriptionOptions.GetTargetFps())
+	require.Empty(t, sm.dataTrackSubscriptions["data"].subscriptionOptions.ProtoReflect().GetUnknown())
+}
+
+func TestSynchronousSubscriptionInputBudgets(t *testing.T) {
+	sm := newTestSubscriptionManager()
+	defer sm.Close(false)
+	resolved := 0
+	track := &typesfakes.FakeMediaTrack{}
+	track.IDReturns("track")
+	sm.params.TrackResolver = func(types.LocalParticipant, livekit.TrackID) types.MediaResolverResult {
+		resolved++
+		return types.MediaResolverResult{Track: track, HasPermission: true}
+	}
+	require.ErrorIs(t, sm.subscribeSynchronous(livekit.TrackID(strings.Repeat("x", maxSubscriptionTrackIDLength+1))), ErrTrackNotFound)
+	require.Zero(t, resolved, "invalid IDs must not reach resolver or logging")
+	sm.lock.Lock()
+	for i := 0; i < maxSubscriptionEntries; i++ {
+		id := livekit.TrackID(fmt.Sprint(i))
+		sm.subscriptions[id] = newMediaTrackSubscription("subscriber", id, sm.params.Logger)
+	}
+	sm.lock.Unlock()
+	require.ErrorIs(t, sm.subscribeSynchronous("track"), ErrSubscriptionLimitExceeded)
+	require.Zero(t, track.AddSubscriberCallCount())
 }
