@@ -32,6 +32,7 @@ import (
 	"go.uber.org/atomic"
 
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
+	"github.com/livekit/protocol/codecs/mime"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/utils/mono"
@@ -390,6 +391,20 @@ func writeRTP() {
 		h := fnv.New128()
 		s = h.Sum(s)
 	}
+}
+
+func TestStreamTrackerManagerCloseIsTerminal(t *testing.T) {
+	m := NewStreamTrackerManager(logger.GetLogger(), &livekit.TrackInfo{Type: livekit.TrackType_VIDEO}, mime.MimeTypeVP9, 90000, StreamTrackerManagerConfig{Video: DefaultStreamTrackerConfigVideo})
+	require.NotNil(t, m.AddTracker(1))
+	m.AddDependencyDescriptorTrackers()
+	m.Close()
+	for layer := range m.trackers {
+		require.Nil(t, m.GetTracker(int32(layer)))
+	}
+	require.Nil(t, m.ddTracker)
+	require.Nil(t, m.AddTracker(1))
+	m.AddDependencyDescriptorTrackers()
+	require.Nil(t, m.ddTracker)
 }
 
 type restartWakeBuffer struct {
