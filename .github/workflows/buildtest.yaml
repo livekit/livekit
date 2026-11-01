@@ -20,9 +20,10 @@ permissions:
 on:
   workflow_dispatch:
   push:
-    branches: [master]
+    branches: [master, security-review/oss-fixes]
   pull_request:
-    branches: [master]
+    # Stacked PRs target another review branch rather than the review root.
+    branches: [master, security-review/oss-fixes, 'review/**']
 
 jobs:
   test:
