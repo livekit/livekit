@@ -36,6 +36,7 @@ import (
 
 	act "github.com/livekit/livekit-server/pkg/sfu/rtpextension/abscapturetime"
 	dd "github.com/livekit/livekit-server/pkg/sfu/rtpextension/dependencydescriptor"
+	"github.com/livekit/livekit-server/pkg/sfu/rtpstats"
 	"github.com/livekit/livekit-server/pkg/sfu/utils"
 	"github.com/livekit/protocol/codecs/mime"
 )
@@ -1105,6 +1106,16 @@ func TestTemporalLayerFpsRejectsNegativeSpatial(t *testing.T) {
 	b := NewBuffer(123, 1, 1)
 	require.Nil(t, b.GetTemporalLayerFpsForSpatial(-1))
 	require.Nil(t, b.GetTemporalLayerFpsForSpatial(DefaultMaxLayerSpatial+1))
+}
+
+func TestNACKGapOnlyPushesRetainedPackets(t *testing.T) {
+	for _, gap := range []uint64{0, 1, 50, 100, 32767, 65535, 1 << 40} {
+		b := NewBuffer(123, 1, 1)
+		b.nacker = nack.NewNACKQueue(nack.NackQueueParamsDefault)
+		end := uint64(1 << 50)
+		b.updateNACKState(uint16(end), rtpstats.RTPFlowState{LossStartInclusive: end - gap, LossEndExclusive: end})
+		require.Len(t, b.nacker.Nacks(), int(min(gap, uint64(nack.NackQueueParamsDefault.MaxNacks))))
+	}
 }
 
 func TestVP9PacketRejectsEmptyFramePayload(t *testing.T) {

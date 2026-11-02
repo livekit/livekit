@@ -1222,9 +1222,7 @@ func (b *BufferBase) updateNACKState(sequenceNumber uint16, flowState rtpstats.R
 
 	b.nacker.Remove(sequenceNumber)
 
-	for lost := flowState.LossStartInclusive; lost != flowState.LossEndExclusive; lost++ {
-		b.nacker.Push(uint16(lost))
-	}
+	b.nacker.PushRange(uint16(flowState.LossEndExclusive), flowState.LossEndExclusive-flowState.LossStartInclusive)
 }
 
 func (b *BufferBase) updateOOBNACKState(sequenceNumber uint16, arrivalTime int64, size int) {
@@ -1239,9 +1237,7 @@ func (b *BufferBase) updateOOBNACKState(sequenceNumber uint16, arrivalTime int64
 
 	b.nacker.Remove(sequenceNumber)
 
-	for lost := fsLite.LossStartInclusive; lost != fsLite.LossEndExclusive; lost++ {
-		b.nacker.Push(uint16(lost))
-	}
+	b.nacker.PushRange(uint16(fsLite.LossEndExclusive), fsLite.LossEndExclusive-fsLite.LossStartInclusive)
 }
 
 func (b *BufferBase) processAudioSsrcLevelHeaderExtension(p *rtp.Packet, arrivalTime int64) {
