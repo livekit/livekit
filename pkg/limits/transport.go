@@ -1,0 +1,38 @@
+// Copyright 2026 LiveKit, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package limits
+
+// Bounds on remote session descriptions and ICE fragments. A description or
+// fragment over a bound is rejected.
+const (
+	// MaxRemoteSDPSize bounds a remote SDP, an ICE fragment, and the SDP that
+	// results when a fragment is applied.
+	MaxRemoteSDPSize = 2 * 1024 * 1024
+
+	// MaxSDPMediaSections bounds media sections in a remote description.
+	MaxSDPMediaSections = 1028
+
+	// MaxSDPFormats bounds payload formats in one media section.
+	MaxSDPFormats = 128
+
+	// MaxSDPAttributesPerSection bounds attributes at session level and in each
+	// media section.
+	MaxSDPAttributesPerSection = 1024
+
+	// MaxICECandidates bounds remote ICE candidates. It is one bound for all paths
+	// that accept remote candidates: a remote description, an ICE fragment, and
+	// trickled candidates.
+	MaxICECandidates = 256
+)

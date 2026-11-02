@@ -39,6 +39,7 @@ import (
 
 	"github.com/livekit/livekit-server/pkg/agent"
 	"github.com/livekit/livekit-server/pkg/config"
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/livekit-server/pkg/routing"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/sfu"
@@ -958,8 +959,8 @@ func (r *Room) OnRoomUpdated(f func()) {
 func (r *Room) onSimulateScenario(participant types.LocalParticipant, simulateScenario *livekit.SimulateScenario) error {
 	switch scenario := simulateScenario.Scenario.(type) {
 	case *livekit.SimulateScenario_SpeakerUpdate:
-		if scenario.SpeakerUpdate < 1 || scenario.SpeakerUpdate > 60 {
-			return fmt.Errorf("speaker update duration must be between 1 and 60 seconds")
+		if scenario.SpeakerUpdate < 1 || scenario.SpeakerUpdate > limits.MaxSimulatedSpeakerUpdateSeconds {
+			return fmt.Errorf("speaker update duration must be between 1 and %d seconds", limits.MaxSimulatedSpeakerUpdateSeconds)
 		}
 		// at most one pending simulated speaker update per participant
 		r.simulationLock.Lock()

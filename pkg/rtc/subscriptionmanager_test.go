@@ -28,6 +28,7 @@ import (
 	"go.uber.org/atomic"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/rtc/types/typesfakes"
 	"github.com/livekit/livekit-server/pkg/sfu"
@@ -1492,7 +1493,7 @@ func TestSubscriptionInputBudgets(t *testing.T) {
 		dataTrackSubscriptions: make(map[livekit.TrackID]*dataTrackSubscription),
 		closeCh:                make(chan struct{}),
 	}
-	oversized := livekit.TrackID(strings.Repeat("x", maxSubscriptionTrackIDLength+1))
+	oversized := livekit.TrackID(strings.Repeat("x", limits.MaxIdentifierLength+1))
 	sm.SubscribeToTrack(oversized, false)
 	sm.SubscribeToDataTrack(oversized)
 	sm.UpdateSubscribedTrackSettings(oversized, &livekit.UpdateTrackSettings{})
@@ -1502,7 +1503,7 @@ func TestSubscriptionInputBudgets(t *testing.T) {
 	sm.lock.RUnlock()
 	require.Zero(t, count)
 	// Settings can precede subscribe, and media/data must share the same budget.
-	for i := 0; i < maxSubscriptionEntries+10; i++ {
+	for i := 0; i < limits.MaxSubscriptionEntries+10; i++ {
 		id := livekit.TrackID(fmt.Sprintf("track-%d", i))
 		if i%2 == 0 {
 			sm.UpdateSubscribedTrackSettings(id, &livekit.UpdateTrackSettings{})
@@ -1513,7 +1514,7 @@ func TestSubscriptionInputBudgets(t *testing.T) {
 	sm.lock.RLock()
 	count = len(sm.subscriptions) + len(sm.dataTrackSubscriptions)
 	sm.lock.RUnlock()
-	require.Equal(t, maxSubscriptionEntries, count)
+	require.Equal(t, limits.MaxSubscriptionEntries, count)
 }
 
 func TestSubscriptionSettingsRetainOnlyOwnedFields(t *testing.T) {
@@ -1557,10 +1558,10 @@ func TestSynchronousSubscriptionInputBudgets(t *testing.T) {
 		resolved++
 		return types.MediaResolverResult{Track: track, HasPermission: true}
 	}
-	require.ErrorIs(t, sm.subscribeSynchronous(livekit.TrackID(strings.Repeat("x", maxSubscriptionTrackIDLength+1))), ErrTrackNotFound)
+	require.ErrorIs(t, sm.subscribeSynchronous(livekit.TrackID(strings.Repeat("x", limits.MaxIdentifierLength+1))), ErrTrackNotFound)
 	require.Zero(t, resolved, "invalid IDs must not reach resolver or logging")
 	sm.lock.Lock()
-	for i := 0; i < maxSubscriptionEntries; i++ {
+	for i := 0; i < limits.MaxSubscriptionEntries; i++ {
 		id := livekit.TrackID(fmt.Sprint(i))
 		sm.subscriptions[id] = newMediaTrackSubscription("subscriber", id, sm.params.Logger)
 	}

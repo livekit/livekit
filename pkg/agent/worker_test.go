@@ -11,6 +11,7 @@ import (
 
 	"github.com/livekit/livekit-server/pkg/agent"
 	"github.com/livekit/livekit-server/pkg/agent/endpoint/wire"
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/rpc"
@@ -130,7 +131,7 @@ func TestParseJobAttempt(t *testing.T) {
 
 func TestWorkerRegistrationStringBounds(t *testing.T) {
 	worker := &agent.WorkerRegisterer{}
-	for _, req := range []*livekit.RegisterWorkerRequest{{AgentName: strings.Repeat("a", agent.MaxAgentNameLength+1)}, {Version: strings.Repeat("v", agent.MaxAgentNameLength+1)}} {
+	for _, req := range []*livekit.RegisterWorkerRequest{{AgentName: strings.Repeat("a", limits.MaxIdentifierLength+1)}, {Version: strings.Repeat("v", limits.MaxIdentifierLength+1)}} {
 		require.Error(t, worker.HandleRegister(req))
 		require.False(t, worker.Registered())
 	}

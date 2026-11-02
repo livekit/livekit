@@ -5,28 +5,21 @@ import (
 
 	"github.com/pion/sdp/v3"
 
+	"github.com/livekit/livekit-server/pkg/limits"
 	lksdp "github.com/livekit/protocol/sdp"
-)
-
-const (
-	maxRemoteSDPSize           = 2 * 1024 * 1024
-	maxSDPMediaSections        = 1028
-	maxSDPFormats              = 128
-	maxSDPAttributesPerSection = 1024
-	maxSDPICECandidates        = 256
 )
 
 var ErrRemoteDescriptionLimit = errors.New("remote description exceeds transport limits")
 
 func validateICEFragment(f *lksdp.SDPFragment) error {
-	if len(f.Candidates()) > maxSDPICECandidates {
+	if len(f.Candidates()) > limits.MaxICECandidates {
 		return ErrInvalidSDPFragment
 	}
 	return nil
 }
 
 func validateRemoteSDP(parsed *sdp.SessionDescription) error {
-	if len(parsed.MediaDescriptions) > maxSDPMediaSections || len(parsed.Attributes) > maxSDPAttributesPerSection {
+	if len(parsed.MediaDescriptions) > limits.MaxSDPMediaSections || len(parsed.Attributes) > limits.MaxSDPAttributesPerSection {
 		return ErrRemoteDescriptionLimit
 	}
 	numCandidates := 0
@@ -39,12 +32,12 @@ func validateRemoteSDP(parsed *sdp.SessionDescription) error {
 	}
 	countCandidates(parsed.Attributes)
 	for _, md := range parsed.MediaDescriptions {
-		if len(md.MediaName.Formats) > maxSDPFormats || len(md.Attributes) > maxSDPAttributesPerSection {
+		if len(md.MediaName.Formats) > limits.MaxSDPFormats || len(md.Attributes) > limits.MaxSDPAttributesPerSection {
 			return ErrRemoteDescriptionLimit
 		}
 		countCandidates(md.Attributes)
 	}
-	if numCandidates > maxSDPICECandidates {
+	if numCandidates > limits.MaxICECandidates {
 		return ErrRemoteDescriptionLimit
 	}
 	return nil

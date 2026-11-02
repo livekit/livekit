@@ -27,6 +27,7 @@ import (
 	"github.com/pion/webrtc/v4/pkg/rtcerr"
 	"go.uber.org/atomic"
 
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/sfu"
 	"github.com/livekit/livekit-server/pkg/telemetry/prometheus"
@@ -48,8 +49,6 @@ var (
 
 const (
 	trackIDForReconcileSubscriptions = livekit.TrackID("subscriptions_reconcile")
-	maxSubscriptionTrackIDLength     = 128
-	maxSubscriptionEntries           = 4096
 )
 
 type SubscriptionManagerParams struct {
@@ -190,8 +189,8 @@ func (m *SubscriptionManager) isClosed() bool {
 // Caller holds m.lock. Bound all retained media/data entries together, including
 // settings received before subscribe. Track SIDs are server-generated short strings.
 func (m *SubscriptionManager) canCreateSubscriptionLocked(trackID livekit.TrackID) bool {
-	return !m.isClosed() && len(trackID) > 0 && len(trackID) <= maxSubscriptionTrackIDLength &&
-		len(m.subscriptions)+len(m.dataTrackSubscriptions) < maxSubscriptionEntries
+	return !m.isClosed() && len(trackID) > 0 && len(trackID) <= limits.MaxIdentifierLength &&
+		len(m.subscriptions)+len(m.dataTrackSubscriptions) < limits.MaxSubscriptionEntries
 }
 
 func (m *SubscriptionManager) SubscribeToTrack(trackID livekit.TrackID, isSync bool) {
@@ -884,7 +883,7 @@ func (m *SubscriptionManager) subscribe(sub *mediaTrackSubscription) error {
 }
 
 func (m *SubscriptionManager) subscribeSynchronous(trackID livekit.TrackID) error {
-	if m.isClosed() || len(trackID) == 0 || len(trackID) > maxSubscriptionTrackIDLength {
+	if m.isClosed() || len(trackID) == 0 || len(trackID) > limits.MaxIdentifierLength {
 		return ErrTrackNotFound
 	}
 	m.params.Logger.Debugw("executing subscribe synchronous", "trackID", trackID)

@@ -20,8 +20,8 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	serveragent "github.com/livekit/livekit-server/pkg/agent"
 	"github.com/livekit/livekit-server/pkg/config"
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/livekit-server/pkg/routing"
 	"github.com/livekit/protocol/agent"
 	"github.com/livekit/protocol/livekit"
@@ -31,9 +31,6 @@ import (
 	"github.com/livekit/psrpc"
 	"github.com/twitchtv/twirp"
 )
-
-// maxLoggedProtoBytes bounds how much of a client-sent message is logged.
-const maxLoggedProtoBytes = 1024
 
 type AgentDispatchService struct {
 	limitConf           config.LimitConfig
@@ -60,7 +57,7 @@ func NewAgentDispatchService(
 }
 
 func (ag *AgentDispatchService) CreateDispatch(ctx context.Context, req *livekit.CreateAgentDispatchRequest) (*livekit.AgentDispatch, error) {
-	AppendLogFields(ctx, "room", req.Room, "request", logger.ProtoWithLimit(redactCreateAgentDispatchRequest(req), maxLoggedProtoBytes))
+	AppendLogFields(ctx, "room", req.Room, "request", logger.ProtoWithLimit(redactCreateAgentDispatchRequest(req), limits.MaxLoggedProtoBytes))
 	err := EnsureAdminPermission(ctx, livekit.RoomName(req.Room))
 	if err != nil {
 		return nil, twirpAuthError(err)
@@ -70,7 +67,7 @@ func (ag *AgentDispatchService) CreateDispatch(ctx context.Context, req *livekit
 		return nil, psrpc.NewError(psrpc.InvalidArgument, err)
 	}
 
-	if len(req.AgentName) > serveragent.MaxAgentNameLength {
+	if len(req.AgentName) > limits.MaxIdentifierLength {
 		return nil, psrpc.NewErrorf(psrpc.InvalidArgument, "agent name exceeds limit")
 	}
 	if !ag.limitConf.CheckRoomNameLength(req.Room) {
@@ -115,7 +112,7 @@ func (ag *AgentDispatchService) CreateDispatch(ctx context.Context, req *livekit
 }
 
 func (ag *AgentDispatchService) DeleteDispatch(ctx context.Context, req *livekit.DeleteAgentDispatchRequest) (*livekit.AgentDispatch, error) {
-	AppendLogFields(ctx, "room", req.Room, "request", logger.ProtoWithLimit(req, maxLoggedProtoBytes))
+	AppendLogFields(ctx, "room", req.Room, "request", logger.ProtoWithLimit(req, limits.MaxLoggedProtoBytes))
 	err := EnsureAdminPermission(ctx, livekit.RoomName(req.Room))
 	if err != nil {
 		return nil, twirpAuthError(err)
@@ -125,7 +122,7 @@ func (ag *AgentDispatchService) DeleteDispatch(ctx context.Context, req *livekit
 }
 
 func (ag *AgentDispatchService) ListDispatch(ctx context.Context, req *livekit.ListAgentDispatchRequest) (*livekit.ListAgentDispatchResponse, error) {
-	AppendLogFields(ctx, "room", req.Room, "request", logger.ProtoWithLimit(req, maxLoggedProtoBytes))
+	AppendLogFields(ctx, "room", req.Room, "request", logger.ProtoWithLimit(req, limits.MaxLoggedProtoBytes))
 	err := EnsureAdminPermission(ctx, livekit.RoomName(req.Room))
 	if err != nil {
 		return nil, twirpAuthError(err)

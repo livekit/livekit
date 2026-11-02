@@ -43,6 +43,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/livekit/livekit-server/pkg/config"
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/livekit-server/pkg/rtc/transport"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
@@ -1671,7 +1672,7 @@ func (t *PCTransport) clearConnTimer() {
 }
 
 func (t *PCTransport) HandleRemoteDescription(sd webrtc.SessionDescription, remoteId uint32) error {
-	if len(sd.SDP) > maxRemoteSDPSize {
+	if len(sd.SDP) > limits.MaxRemoteSDPSize {
 		return ErrRemoteDescriptionLimit
 	}
 	parsed, parseErr := sd.Unmarshal()
@@ -1836,7 +1837,7 @@ func (t *PCTransport) HandleICETrickleSDPFragment(sdpFragment string) error {
 		return ErrNotSynchronousLocalCandidatesMode
 	}
 
-	if len(sdpFragment) > maxRemoteSDPSize {
+	if len(sdpFragment) > limits.MaxRemoteSDPSize {
 		return ErrInvalidSDPFragment
 	}
 
@@ -1935,7 +1936,7 @@ func (t *PCTransport) HandleICERestartSDPFragment(sdpFragment string) (string, e
 		return "", ErrNotSynchronousLocalCandidatesMode
 	}
 
-	if len(sdpFragment) > maxRemoteSDPSize {
+	if len(sdpFragment) > limits.MaxRemoteSDPSize {
 		return "", ErrInvalidSDPFragment
 	}
 
@@ -1967,7 +1968,7 @@ func (t *PCTransport) HandleICERestartSDPFragment(sdpFragment string) (string, e
 	// The current description was validated on receipt. Restarts copy candidates
 	// into every media section, so its candidate count can exceed the input limit.
 	// Bound the repeated candidate and credential copies before the protocol helper allocates them.
-	if len(crd.SDP)+len(parsedRemote.MediaDescriptions)*len(sdpFragment) > maxRemoteSDPSize {
+	if len(crd.SDP)+len(parsedRemote.MediaDescriptions)*len(sdpFragment) > limits.MaxRemoteSDPSize {
 		return "", ErrRemoteDescriptionLimit
 	}
 	if err := parsedFragment.PatchICECredentialAndCandidatesIntoSDP(parsedRemote); err != nil {
@@ -1977,7 +1978,7 @@ func (t *PCTransport) HandleICERestartSDPFragment(sdpFragment string) (string, e
 
 	// Duplicate credential attributes can expand more than the estimate above.
 	// Check the exact size before Marshal allocates the serialized description.
-	if parsedRemote.MarshalSize() > maxRemoteSDPSize {
+	if parsedRemote.MarshalSize() > limits.MaxRemoteSDPSize {
 		return "", ErrRemoteDescriptionLimit
 	}
 

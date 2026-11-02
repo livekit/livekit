@@ -25,6 +25,7 @@ import (
 	"github.com/pion/webrtc/v4"
 	"github.com/stretchr/testify/require"
 
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/livekit-server/pkg/rtc/transport/transportfakes"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
@@ -427,20 +428,20 @@ func TestRemoteDescriptionResourceLimits(t *testing.T) {
 	}
 	description := &sdp.SessionDescription{MediaDescriptions: []*sdp.MediaDescription{media()}}
 	require.NoError(t, validateRemoteSDP(description))
-	description.MediaDescriptions[0].MediaName.Formats = make([]string, maxSDPFormats+1)
+	description.MediaDescriptions[0].MediaName.Formats = make([]string, limits.MaxSDPFormats+1)
 	require.ErrorIs(t, validateRemoteSDP(description), ErrRemoteDescriptionLimit)
 	description.MediaDescriptions[0] = media()
-	description.MediaDescriptions[0].Attributes = make([]sdp.Attribute, maxSDPAttributesPerSection+1)
+	description.MediaDescriptions[0].Attributes = make([]sdp.Attribute, limits.MaxSDPAttributesPerSection+1)
 	require.ErrorIs(t, validateRemoteSDP(description), ErrRemoteDescriptionLimit)
 	description.MediaDescriptions = make([]*sdp.MediaDescription, 1028)
 	for i := range description.MediaDescriptions {
 		description.MediaDescriptions[i] = media()
 	}
 	require.NoError(t, validateRemoteSDP(description))
-	description.MediaDescriptions = make([]*sdp.MediaDescription, maxSDPMediaSections+1)
+	description.MediaDescriptions = make([]*sdp.MediaDescription, limits.MaxSDPMediaSections+1)
 	require.ErrorIs(t, validateRemoteSDP(description), ErrRemoteDescriptionLimit)
 	description.MediaDescriptions = []*sdp.MediaDescription{media()}
-	for range maxSDPICECandidates + 1 {
+	for range limits.MaxICECandidates + 1 {
 		description.MediaDescriptions[0].Attributes = append(description.MediaDescriptions[0].Attributes, sdp.Attribute{Key: "candidate", Value: "1 1 udp 1 192.0.2.1 5000 typ host"})
 	}
 	require.ErrorIs(t, validateRemoteSDP(description), ErrRemoteDescriptionLimit)
@@ -478,12 +479,12 @@ func TestICERestartRejectsFragmentExpansionBeforePatching(t *testing.T) {
 	before := tr.pc.CurrentRemoteDescription().SDP
 	fragment := "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:" + tr.pc.GetTransceivers()[0].Mid() + "\r\na=ice-ufrag:restartUfrag\r\na=ice-pwd:restartPwd0123456789abcdef\r\n"
 	address := strings.Repeat(strings.Repeat("a", 50)+".", 4) + "local"
-	for i := range maxSDPICECandidates {
+	for i := range limits.MaxICECandidates {
 		fragment += fmt.Sprintf("a=candidate:%d 1 udp 2122260223 %s 61764 typ host generation 0\r\n", i, address)
 	}
 	// Each input independently fits its limits; only their repeated expansion
 	// exceeds the budget. It must be rejected before mutating the current offer.
-	require.Less(t, len(fragment), maxRemoteSDPSize)
+	require.Less(t, len(fragment), limits.MaxRemoteSDPSize)
 	parsed := &lksdp.SDPFragment{}
 	require.NoError(t, parsed.Unmarshal(fragment))
 	require.NoError(t, validateICEFragment(parsed))
@@ -511,7 +512,7 @@ func TestICERestartRepeatedCandidateExpansion(t *testing.T) {
 
 	// Input limits still apply after accepting expanded descriptions.
 	before := tr.pc.CurrentRemoteDescription().SDP
-	oversizedFragment := fragment + strings.Repeat("a=candidate:1 1 udp 1 192.0.2.1 6000 typ host\r\n", maxSDPICECandidates-numCandidates+1)
+	oversizedFragment := fragment + strings.Repeat("a=candidate:1 1 udp 1 192.0.2.1 6000 typ host\r\n", limits.MaxICECandidates-numCandidates+1)
 	_, err = tr.HandleICERestartSDPFragment(oversizedFragment)
 	require.ErrorIs(t, err, ErrInvalidSDPFragment)
 	require.Equal(t, before, tr.pc.CurrentRemoteDescription().SDP)
@@ -536,7 +537,7 @@ func TestICERestartRejectsDuplicateCredentialExpansion(t *testing.T) {
 	fragment := "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:" + tr.pc.GetTransceivers()[0].Mid() + "\r\na=ice-ufrag:restartUfrag\r\na=ice-pwd:" + strings.Repeat("x", 4096) + "\r\n"
 	// The coarse estimate fits, but replacing every duplicate password would
 	// make the serialized description exceed the limit.
-	require.Less(t, len(before)+len(fragment), maxRemoteSDPSize)
+	require.Less(t, len(before)+len(fragment), limits.MaxRemoteSDPSize)
 	_, err = tr.HandleICERestartSDPFragment(fragment)
 	require.ErrorIs(t, err, ErrRemoteDescriptionLimit)
 	require.Equal(t, before, tr.pc.CurrentRemoteDescription().SDP)

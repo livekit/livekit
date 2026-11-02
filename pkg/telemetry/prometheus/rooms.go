@@ -21,6 +21,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/atomic"
 
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/protocol/livekit"
 )
 
@@ -384,11 +385,9 @@ func RecordPeerConnectionState(transport livekit.SignalTarget, state string) {
 	promPeerConnection.WithLabelValues(transport.String(), state).Inc()
 }
 
-const maxSubscribeCountLabel = 100
-
 func subscribeCountLabel(count int) string {
-	if count >= maxSubscribeCountLabel {
-		return strconv.Itoa(maxSubscribeCountLabel) + "+"
+	if count >= limits.MaxSubscribeCountLabel {
+		return strconv.Itoa(limits.MaxSubscribeCountLabel) + "+"
 	}
 	return strconv.Itoa(max(count, 0))
 }
