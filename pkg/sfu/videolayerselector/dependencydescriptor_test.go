@@ -498,3 +498,20 @@ func TestDDSelectorAppliesStructureFromPreviouslyDroppedFrame(t *testing.T) {
 	next.DependencyDescriptor.Integrity = true
 	require.True(t, selector.Select(next, 0).IsSelected)
 }
+
+func TestFrameChainRepeatedPacketsShareExpectation(t *testing.T) {
+	decisions := NewSelectorDecisionCache(256, 80)
+	decisions.AddForwarded(1)
+	chain := NewFrameChain(decisions, 0, logger.GetLogger())
+	chain.active = true
+	require.True(t, chain.OnFrame(1, &dd.FrameDependencyTemplate{ChainDiffs: []int{0}}))
+	for range 10000 {
+		require.True(t, chain.OnFrame(3, &dd.FrameDependencyTemplate{ChainDiffs: []int{1}}))
+	}
+	require.Len(t, chain.expectFrames, 1)
+	require.Len(t, decisions.onExpectEntityChanged[2], 1)
+	decisions.AddDropped(2)
+	require.True(t, chain.Broken())
+	require.Empty(t, chain.expectFrames)
+	require.Empty(t, decisions.onExpectEntityChanged)
+}

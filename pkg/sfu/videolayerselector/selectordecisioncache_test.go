@@ -82,3 +82,15 @@ func TestSelectorDecisionCacheJumpIsBounded(t *testing.T) {
 	}
 	require.Less(t, time.Since(start), time.Second)
 }
+
+func TestSelectorDecisionCacheBoundsExpectations(t *testing.T) {
+	s := NewSelectorDecisionCache(256, 80)
+	s.AddForwarded(1)
+	callback := func(uint64, selectorDecision) {}
+	require.False(t, s.ExpectDecision(1+s.numEntries, callback))
+	for range 32 {
+		require.True(t, s.ExpectDecision(2, callback))
+	}
+	require.False(t, s.ExpectDecision(2, callback))
+	require.Len(t, s.onExpectEntityChanged[2], 32)
+}

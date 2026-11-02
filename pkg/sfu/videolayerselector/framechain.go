@@ -78,6 +78,13 @@ func (fc *FrameChain) OnFrame(extFrameNum uint64, fd *dd.FrameDependencyTemplate
 	case selectorDecisionUnknown:
 		// If the previous frame is unknown, means it has not arrived but could be recovered by NACK / out-of-order arrival,
 		// set up a expected callback here to determine if the chain is broken or intact
+		// Selection runs per packet, so every packet of a frame can wait on the
+		// same predecessor. Keep a single expectation per chain and predecessor.
+		for _, expected := range fc.expectFrames {
+			if expected == prevFrameInChain {
+				return true
+			}
+		}
 		if fc.decisions.ExpectDecision(prevFrameInChain, fc.OnExpectFrameChanged) {
 			intact = true
 			fc.expectFrames = append(fc.expectFrames, prevFrameInChain)
