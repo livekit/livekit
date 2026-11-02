@@ -144,7 +144,7 @@ func (s *IngressService) CreateIngressWithUrl(ctx context.Context, urlStr string
 		}
 		urlObj, err := url.Parse(req.Url)
 		if err != nil {
-			return nil, psrpc.NewError(psrpc.InvalidArgument, err)
+			return nil, psrpc.NewErrorf(psrpc.InvalidArgument, "invalid source URL")
 		}
 		switch urlObj.Scheme {
 		case "http", "https", "srt":

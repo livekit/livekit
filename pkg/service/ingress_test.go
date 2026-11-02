@@ -281,3 +281,12 @@ func TestIngressAPIWithoutStore(t *testing.T) {
 		require.ErrorIs(t, err, service.ErrIngressNotConnected)
 	})
 }
+
+func TestIngressMalformedURLDoesNotExposeCredentials(t *testing.T) {
+	svc := service.NewIngressServiceWithIngressLauncher(&config.IngressConfig{}, config.LimitConfig{}, "node", nil, nil, &servicefakes.FakeIngressStore{}, nil, nil, nil)
+	ctx := service.WithGrants(context.Background(), &auth.ClaimGrants{Video: &auth.VideoGrant{IngressAdmin: true}}, "")
+	_, err := svc.CreateIngressWithUrl(ctx, "", &livekit.CreateIngressRequest{InputType: livekit.IngressInput_URL_INPUT, Url: "https://fake-user:fake-pass@example.invalid/%zz"})
+	require.ErrorContains(t, err, "invalid source URL")
+	require.NotContains(t, err.Error(), "fake-user")
+	require.NotContains(t, err.Error(), "fake-pass")
+}
