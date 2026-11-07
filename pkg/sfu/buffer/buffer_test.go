@@ -1124,3 +1124,30 @@ func TestVP9PacketRejectsEmptyFramePayload(t *testing.T) {
 	b.mime = mime.MimeTypeVP9
 	require.Error(t, b.processVideoPacket(&ExtPacket{Packet: &rtp.Packet{Payload: []byte{0x08}}}))
 }
+
+func TestVideoPacketRejectsUnsupportedLayers(t *testing.T) {
+	for _, tc := range []struct {
+		name, mime string
+		payload    []byte
+		valid      bool
+	}{
+		{"supported temporal", "video/vp9", []byte{0x28, 3 << 5, 0, 1}, true},
+		{"unsupported temporal", "video/vp9", []byte{0x28, 7 << 5, 0, 1}, false},
+		{"unsupported spatial", "video/vp9", []byte{0x28, 3 << 1, 0, 1}, false},
+		{"invalid h265 temporal", "video/h265", []byte{0, 0}, false},
+		{"unsupported h265 temporal", "video/h265", []byte{0, 7}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := NewBuffer(123, 1, 1)
+			b.codecType = webrtc.RTPCodecTypeVideo
+			b.mime = mime.NormalizeMimeType(tc.mime)
+			ep := &ExtPacket{Packet: &rtp.Packet{Payload: tc.payload}}
+			err := b.processVideoPacket(ep)
+			if tc.valid {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
+}

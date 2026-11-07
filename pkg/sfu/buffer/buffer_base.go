@@ -1466,6 +1466,10 @@ func (b *BufferBase) processVideoPacket(ep *ExtPacket) error {
 		}
 	}
 
+	if ep.Temporal < 0 || ep.Temporal > DefaultMaxLayerTemporal || ep.Spatial > DefaultMaxLayerSpatial {
+		return errors.New("video layer out of range")
+	}
+
 	if ep.IsKeyFrame {
 		if b.rtpStats != nil {
 			b.rtpStats.UpdateKeyFrame(1)
