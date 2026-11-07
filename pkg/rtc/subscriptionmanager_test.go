@@ -1588,3 +1588,38 @@ func TestSynchronousSubscriptionPermissionAndCapacity(t *testing.T) {
 	require.ErrorIs(t, sm.subscribeSynchronous("track"), ErrSubscriptionLimitExceeded)
 	require.Zero(t, track.AddSubscriberCallCount())
 }
+
+func TestPublisherPermissionRevokedDuringSubscription(t *testing.T) {
+	sm := newTestSubscriptionManager()
+	defer sm.Close(false)
+	track := &typesfakes.FakeMediaTrack{}
+	track.IDReturns("track")
+	subscribed := &typesfakes.FakeSubscribedTrack{}
+	subscribed.IDReturns("track")
+	subscribed.MediaTrackReturns(track)
+	allowed := atomic.NewBool(true)
+	track.AddSubscriberCalls(func(types.LocalParticipant) (types.SubscribedTrack, error) {
+		allowed.Store(false)
+		return subscribed, nil
+	})
+	sm.params.TrackResolver = func(types.LocalParticipant, livekit.TrackID) types.MediaResolverResult {
+		return types.MediaResolverResult{Track: track, HasPermission: allowed.Load()}
+	}
+	require.ErrorIs(t, sm.subscribeSynchronous("track"), ErrNoTrackPermission)
+	require.Equal(t, 1, track.RemoveSubscriberCallCount())
+}
+
+func TestDataPublisherPermissionRevokedDuringSubscription(t *testing.T) {
+	sm := newTestSubscriptionManager()
+	defer sm.Close(false)
+	track := &typesfakes.FakeDataTrack{}
+	down := &typesfakes.FakeDataDownTrack{}
+	allowed := atomic.NewBool(true)
+	track.AddSubscriberCalls(func(types.LocalParticipant) (types.DataDownTrack, error) { allowed.Store(false); return down, nil })
+	sm.params.DataTrackResolver = func(types.LocalParticipant, livekit.TrackID) types.DataResolverResult {
+		return types.DataResolverResult{DataTrack: track, HasPermission: allowed.Load()}
+	}
+	sub := newDataTrackSubscription("sub", "data", logger.GetLogger())
+	require.ErrorIs(t, sm.subscribeDataTrack(sub), ErrNoTrackPermission)
+	require.Equal(t, 1, track.RemoveSubscriberCallCount())
+}

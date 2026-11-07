@@ -987,18 +987,16 @@ func (m *SubscriptionManager) addSubscriber(sub *mediaTrackSubscription, track t
 
 		// a canSubscribe revoke only removes recorded subscriptions, so one that landed while
 		// this subscribe was in flight missed it; now that it is recorded, check again
-		if !m.params.Participant.CanSubscribe() {
+		if m.isClosed() || !m.params.Participant.CanSubscribe() {
 			track.RemoveSubscriber(m.params.Participant.ID(), false)
 			return ErrNoSubscribePermission
 		}
 
 		// same for the publisher revoking this track's permission, which only removes
 		// subscribers already recorded on the track
-		if !isSync {
-			if res := m.params.TrackResolver(m.params.Participant, trackID); res.Track == track && !res.HasPermission {
-				track.RemoveSubscriber(m.params.Participant.ID(), false)
-				return ErrNoTrackPermission
-			}
+		if resolved := m.params.TrackResolver(m.params.Participant, trackID); !resolved.HasPermission || resolved.Track == nil {
+			track.RemoveSubscriber(m.params.Participant.ID(), false)
+			return ErrNoTrackPermission
 		}
 
 		if !isSync && subTrack.NeedsNegotiation() {
@@ -1236,13 +1234,13 @@ func (m *SubscriptionManager) subscribeDataTrack(sub *dataTrackSubscription) err
 
 		// a canSubscribe revoke only removes recorded subscriptions, so one that landed while
 		// this subscribe was in flight missed it; now that it is recorded, check again
-		if !m.params.Participant.CanSubscribe() {
+		if m.isClosed() || !m.params.Participant.CanSubscribe() {
 			dataTrack.RemoveSubscriber(m.params.Participant.ID())
 			return ErrNoSubscribePermission
 		}
 		// same for the publisher revoking this track's permission, which only removes
 		// subscribers already recorded on the track
-		if res := m.params.DataTrackResolver(m.params.Participant, trackID); res.DataTrack == dataTrack && !res.HasPermission {
+		if resolved := m.params.DataTrackResolver(m.params.Participant, trackID); !resolved.HasPermission || resolved.DataTrack == nil {
 			dataTrack.RemoveSubscriber(m.params.Participant.ID())
 			return ErrNoTrackPermission
 		}
