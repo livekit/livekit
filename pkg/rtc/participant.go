@@ -3804,6 +3804,10 @@ func (p *ParticipantImpl) mediaTrackReceived(
 	p.pendingTracksLock.Unlock()
 
 	_, isReceiverAdded := mt.AddReceiver(rtpReceiver, track, mid)
+	if isNewTrack && !isReceiverAdded {
+		p.removeUnboundTrack(mt, isMigrated)
+		return nil, false, false, buffer.VideoLayersRid{}
+	}
 
 	if isNewTrack {
 		go func() {
@@ -3994,7 +3998,8 @@ func (p *ParticipantImpl) addMediaTrack(signalCid string, ti *livekit.TrackInfo)
 			p.Identity(),
 			mt.ToProto(),
 			mt.Published(),
-			!isExpectedToResume,
+			// a track that is neither published here nor migrated in was never announced
+			!isExpectedToResume && (mt.Published() || mt.Migrated()),
 		)
 
 		p.pendingTracksLock.Lock()
@@ -4022,6 +4027,33 @@ func (p *ParticipantImpl) addMediaTrack(signalCid string, ti *livekit.TrackInfo)
 	})
 
 	return mt
+}
+
+// removeUnboundTrack removes a new track whose first receiver could not bind. This node did
+// not announce the track, so it is marked unpublished before it closes: the close handler
+// then does not count it as published here, and sends track_unpublished only for a
+// migrated track, which the previous node announced. The publisher was told that the track
+// was published, so it is told that the track is removed.
+func (p *ParticipantImpl) removeUnboundTrack(mt *MediaTrack, isMigrated bool) {
+	p.pubLogger.Warnw(
+		"removing track, receiver could not bind", nil,
+		"trackID", mt.ID(),
+		"isMigrated", isMigrated,
+	)
+
+	p.pendingTracksLock.Lock()
+	mt.SetPublished(false)
+	mt.SetMigrated(isMigrated)
+	delete(p.pendingPublishingTracks, mt.ID())
+	p.pendingTracksLock.Unlock()
+
+	// Notify before closing, which can acknowledge a queued replacement with the same SID.
+	if p.ProtocolVersion().SupportsUnpublish() {
+		p.sendTrackUnpublished(mt.ID())
+	} else {
+		p.sendTrackMuted(mt.ID(), true)
+	}
+	p.RemovePublishedTrack(mt, false)
 }
 
 func (p *ParticipantImpl) handleTrackPublished(track types.MediaTrack, isMigrated bool, isSynthetic bool) {
