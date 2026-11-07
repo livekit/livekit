@@ -5,6 +5,7 @@ package agent_test
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -136,6 +137,27 @@ func TestWorkerRegistrationStringBounds(t *testing.T) {
 		require.Error(t, worker.HandleRegister(req))
 		require.False(t, worker.Registered())
 	}
+}
+
+func TestSimulationsHaveBoundedConcurrency(t *testing.T) {
+	c := &countingSignalConn{}
+	w := agent.NewWorker(agent.MakeWorkerRegistration(), "key", "secret", c, logger.GetLogger())
+	defer w.Close()
+	req := &livekit.SimulateJobRequest{Room: &livekit.Room{Name: "room"}}
+	require.NoError(t, w.HandleSimulateJob(req))
+	require.NoError(t, w.HandleSimulateJob(req), "an overlapping simulation must not disconnect the worker")
+	require.Eventually(t, func() bool { return c.writes.Load() == 1 }, time.Second, time.Millisecond)
+	require.Never(t, func() bool { return c.writes.Load() > 1 }, 50*time.Millisecond, time.Millisecond)
+}
+
+type countingSignalConn struct {
+	nopSignalConn
+	writes atomic.Int32
+}
+
+func (c *countingSignalConn) WriteServerMessage(*livekit.ServerMessage) (int, error) {
+	c.writes.Add(1)
+	return 0, nil
 }
 
 func TestJobWithoutRoomIsRejectedBeforeSignalling(t *testing.T) {

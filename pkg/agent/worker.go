@@ -363,6 +363,7 @@ type Worker struct {
 
 	runningJobs  map[livekit.JobID]*livekit.Job
 	availability map[livekit.JobID]chan *livekit.AvailabilityResponse
+	simulating   bool
 }
 
 func NewWorker(
@@ -706,6 +707,15 @@ func (w *Worker) HandleSimulateJob(simulate *livekit.SimulateJobRequest) error {
 	if simulate.GetRoom() == nil {
 		return ErrInvalidJob
 	}
+	w.mu.Lock()
+	if w.simulating {
+		w.mu.Unlock()
+		// an error here would disconnect the worker; drop the request instead
+		w.logger.Warnw("dropping job simulation, one is already in progress", nil)
+		return nil
+	}
+	w.simulating = true
+	w.mu.Unlock()
 	jobType := livekit.JobType_JT_ROOM
 	if simulate.Participant != nil {
 		jobType = livekit.JobType_JT_PUBLISHER
@@ -721,6 +731,7 @@ func (w *Worker) HandleSimulateJob(simulate *livekit.SimulateJobRequest) error {
 	}
 
 	go func() {
+		defer func() { w.mu.Lock(); w.simulating = false; w.mu.Unlock() }()
 		_, err := w.AssignJob(w.ctx, job, nil)
 		if err != nil {
 			w.logger.Errorw("unable to simulate job", err, "jobID", job.Id)
