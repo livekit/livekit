@@ -196,6 +196,7 @@ func NewLivekitServer(conf *config.Config,
 		wtMux.Handle("/agent", agentWTService)
 
 		s.webtransportServer = NewWebTransportServer(tlsConf)
+		s.webtransportServer.ConfigureReceiveWindows(conf.Agents.Endpoints.MaxStreams)
 		s.webtransportServer.H3.Handler = NewWebTransportHandler(keyProvider, tokenRevocationStore, s.webtransportServer, wtMux)
 	}
 
