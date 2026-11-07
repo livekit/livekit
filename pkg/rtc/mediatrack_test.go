@@ -22,15 +22,16 @@ import (
 	"github.com/pion/webrtc/v4"
 	"github.com/stretchr/testify/require"
 
+	"github.com/livekit/livekit-server/pkg/rtc/types"
+	"github.com/livekit/livekit-server/pkg/sfu"
 	"github.com/livekit/mediatransportutil/pkg/codec"
+	"github.com/livekit/protocol/codecs"
 	"github.com/livekit/protocol/codecs/mime"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 
 	"github.com/livekit/livekit-server/pkg/routing/routingfakes"
-	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/rtc/types/typesfakes"
-	"github.com/livekit/livekit-server/pkg/sfu"
 	"github.com/livekit/livekit-server/pkg/sfu/sfufakes"
 )
 
@@ -603,4 +604,36 @@ func TestFailedMigratedMediaBindClearsPendingTrack(t *testing.T) {
 		require.NotEqual(t, sid, ti.Sid, "closed migrated track still advertised in participant info")
 	}
 	require.False(t, p.hasPendingMigratedTrack())
+}
+
+func TestConcurrentMediaSubscriberDoesNotCreateDuplicateDownTrack(t *testing.T) {
+	publisherTrack := NewMockTrack(livekit.TrackType_AUDIO, "mic")
+	subscriptions := NewMediaTrackSubscriptions(MediaTrackSubscriptionsParams{MediaTrack: publisherTrack, Logger: logger.GetLogger()})
+	subscriber := NewMockParticipant("sub", types.CurrentProtocol, false, false, &types.NullLocalParticipantListener{})
+	subscriber.GetTelemetryListenerReturns(&typesfakes.FakeParticipantTelemetryListener{})
+	wrapper := NewWrappedReceiver(WrappedReceiverParams{TrackID: publisherTrack.ID(), StreamId: "stream", UpstreamCodecs: []webrtc.RTPCodecParameters{codecs.OpusCodecParameters}, Logger: logger.GetLogger(), DisableRed: true})
+	entered, release := make(chan struct{}), make(chan struct{})
+	subscriber.AddTransceiverFromTrackLocalCalls(func(webrtc.TrackLocal, types.AddTrackParams) (*webrtc.RTPSender, *webrtc.RTPTransceiver, error) {
+		close(entered)
+		<-release
+		return nil, nil, nil
+	})
+	done := make(chan types.SubscribedTrack, 1)
+	go func() {
+		st, err := subscriptions.AddSubscriber(subscriber, wrapper)
+		if err != nil {
+			done <- nil
+		} else {
+			done <- st
+		}
+	}()
+	<-entered
+	_, err := subscriptions.AddSubscriber(subscriber, wrapper)
+	require.ErrorIs(t, err, errAlreadySubscribed)
+	close(release)
+	st := <-done
+	require.NotNil(t, st)
+	require.Equal(t, 1, subscriber.AddTransceiverFromTrackLocalCallCount())
+	st.DownTrack().CloseWithFlush(false, true)
+	require.Empty(t, subscriptions.GetAllSubscribers())
 }
