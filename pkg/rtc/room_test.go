@@ -1282,3 +1282,25 @@ func TestSimulatedSpeakerUpdateBound(t *testing.T) {
 	require.Equal(t, 1, pending())
 	require.Eventually(t, func() bool { return pending() == 0 }, 3*time.Second, 50*time.Millisecond)
 }
+
+func TestTrackPublishedSubscribesWithoutRoomLock(t *testing.T) {
+	room := newRoomWithParticipants(t, testRoomOpts{num: 2})
+	ps := room.GetParticipants()
+	publisher := ps[0]
+	subscriber := ps[1].(*typesfakes.FakeLocalParticipant)
+	subscriber.SubscribeToTrackCalls(func(livekit.TrackID, bool) {
+		room.lock.Lock()
+		require.NotNil(t, room.participants)
+		room.lock.Unlock()
+	})
+	track := NewMockTrack(livekit.TrackType_AUDIO, "mic")
+	track.IsOpenReturns(true)
+	done := make(chan struct{})
+	go func() { room.onTrackPublished(publisher, track); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("subscription called while holding room lock")
+	}
+	require.Equal(t, 1, subscriber.SubscribeToTrackCallCount())
+}
