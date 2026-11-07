@@ -2347,6 +2347,36 @@ func TestMediaTrackRequiresNegotiatedCodecAndKind(t *testing.T) {
 	require.False(t, validMediaTrackCodec(webrtc.RTPCodecTypeAudio, params, bad))
 }
 
+func TestCloseCallbackRegistrationDuringClose(t *testing.T) {
+	p := &ParticipantImpl{onClose: make(map[string]func(types.LocalParticipant))}
+	p.lock.Lock()
+	callback := make(chan struct{}, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.AddOnClose("callback", func(types.LocalParticipant) { callback <- struct{}{} })
+	}()
+	require.Eventually(t, func() bool {
+		b := make([]byte, 64*1024)
+		for {
+			n := runtime.Stack(b, true)
+			if n < len(b) {
+				return strings.Contains(string(b[:n]), "ParticipantImpl).AddOnClose(")
+			}
+			b = make([]byte, 2*len(b))
+		}
+	}, time.Second, time.Millisecond)
+	p.isClosed.Store(true)
+	p.lock.Unlock()
+	<-done
+	select {
+	case <-callback:
+	case <-time.After(time.Second):
+		t.Fatal("callback registered during close was lost")
+	}
+	require.Empty(t, p.onClose)
+}
+
 func TestDisconnectTimerWaitsForMigrationOut(t *testing.T) {
 	const cleanupDuration = 20 * time.Millisecond
 

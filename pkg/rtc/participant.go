@@ -1076,14 +1076,14 @@ func (p *ParticipantImpl) TelemetryGuard() *telemetry.ReferenceGuard {
 }
 
 func (p *ParticipantImpl) AddOnClose(key string, callback func(types.LocalParticipant)) {
+	p.lock.Lock()
 	if p.isClosed.Load() {
+		p.lock.Unlock()
 		if callback != nil {
 			go callback(p)
 		}
 		return
 	}
-
-	p.lock.Lock()
 	if callback == nil {
 		delete(p.onClose, key)
 	} else {
