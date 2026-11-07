@@ -28,6 +28,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/livekit/livekit-server/pkg/agent/endpoint/router"
 	"github.com/livekit/livekit-server/pkg/agent/endpoint/wire"
@@ -411,7 +412,7 @@ func splitEndpointPath(u *url.URL) (endpointPath, error) {
 	agentName, err1 := url.PathUnescape(rawAgentName)
 	deployment, err2 := url.PathUnescape(rawDeployment)
 	path, err3 := url.PathUnescape(escPath)
-	if err1 != nil || err2 != nil || err3 != nil {
+	if err1 != nil || err2 != nil || err3 != nil || !utf8.ValidString(agentName) || !utf8.ValidString(deployment) || !utf8.ValidString(path) {
 		return endpointPath{}, errMalformedPath
 	}
 	// "_" and "%5F" both land here; neither is a registrable name

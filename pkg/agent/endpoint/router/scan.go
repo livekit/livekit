@@ -14,7 +14,10 @@
 
 package router
 
-import "strings"
+import (
+	"strings"
+	"unicode/utf8"
+)
 
 // Scanning is byte-wise: every byte a convertor distinguishes ('/', '\n', and
 // [0-9a-fA-F-]) is ASCII, and UTF-8 is self-synchronising, so no multi-byte
@@ -55,12 +58,16 @@ func (k kind) scan(s string) int {
 // last candidate. Candidates descend, so runs are enumerated greedily.
 func (k kind) next(s string, prev int) int {
 	switch k {
-	case kindStr, kindInt:
-		if prev > 1 {
-			return prev - 1
-		}
-	case kindPath:
+	case kindStr, kindPath:
 		if prev > 0 {
+			_, size := utf8.DecodeLastRuneInString(s[:prev])
+			next := prev - size
+			if next > 0 || k == kindPath {
+				return next
+			}
+		}
+	case kindInt:
+		if prev > 1 {
 			return prev - 1
 		}
 	case kindFloat:

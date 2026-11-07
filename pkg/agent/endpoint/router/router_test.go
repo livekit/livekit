@@ -252,3 +252,16 @@ func TestMarshalLogObject(t *testing.T) {
 	var nilRouter *Router[string]
 	require.NoError(t, nilRouter.MarshalLogObject(zapcore.NewMapObjectEncoder()))
 }
+
+func TestAdjacentParamsRequireWholeUnicodeCharacters(t *testing.T) {
+	for _, first := range []string{"str", "path"} {
+		tpl := "/files/{a:" + first + "}{b}"
+		r, o := build(t, get(tpl, "/files/{id}"))
+		for _, path := range []string{"/files/é", "/files/💡", "/files/éa", "/files/aé", "/files/e\u0301"} {
+			got, res := r.Match(path, mGET)
+			want, wres := o.match(path, mGET)
+			require.Equal(t, wres, res, path)
+			require.Equal(t, want, got, path)
+		}
+	}
+}

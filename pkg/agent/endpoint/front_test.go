@@ -411,3 +411,26 @@ func TestMergeWorkerHeaders(t *testing.T) {
 	require.Equal(t, []string{"</a>; rel=preload", "</b>; rel=preload"}, dst.Values("Link"))
 	require.Equal(t, []string{"Origin"}, sharedVary, "a slice the middleware shares must not be written through")
 }
+
+func TestEndpointPathRejectsInvalidUTF8(t *testing.T) {
+	for _, s := range []string{"/agents/a/d/%ff", "/agents/%ff/d/x", "/agents/a/%ff/x"} {
+		u, err := url.Parse(s)
+		require.NoError(t, err)
+		_, err = splitEndpointPath(u)
+		require.ErrorIs(t, err, errMalformedPath)
+	}
+}
+
+func TestAnonymousUnicodePathCannotMatchAdjacentPublicParams(t *testing.T) {
+	scope := NewScope(logger.GetLogger())
+	reg := NewRegistry()
+	manifest, err := ParseManifest([]*livekit.AgentHttp_AgentEndpoint{
+		{Path: "/files/{a}{b}", Methods: []string{"GET"}, Public: true},
+		{Path: "/files/{id}", Methods: []string{"GET"}},
+	})
+	require.NoError(t, err)
+	reg.Register(scope, NewRegistration(RegistrationParams{WorkerID: "w", Manifest: manifest, Session: &fakeSession{}}))
+	f := NewFront(FrontParams{ResolveAccess: resolveTo(Access{Scope: scope, Level: AccessNone}), Logger: logger.GetLogger()})
+	require.Equal(t, http.StatusUnauthorized, serveFront(f, "/files/%C3%A9").Code)
+	require.Equal(t, http.StatusServiceUnavailable, serveFront(f, "/files/ab").Code, "a legitimate public match reaches worker selection")
+}
