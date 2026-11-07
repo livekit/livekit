@@ -2821,6 +2821,9 @@ func (p *ParticipantImpl) handleReceivedDataMessage(kind livekit.DataPacket_Kind
 		if payload.EncryptedPacket == nil {
 			return
 		}
+	case *livekit.DataPacket_Speaker:
+		// speaker updates are sent by the server only
+		return
 	default:
 		p.pubLogger.Warnw("received unsupported data packet", nil, "payloadType", fmt.Sprintf("%T", payload))
 	}

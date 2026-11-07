@@ -2333,6 +2333,21 @@ func TestJoiningReliablePacketsRespectDestinationSIDs(t *testing.T) {
 	require.EqualValues(t, 4, p.reliableDataInfo.joiningMessageLastWrittenSeqs["identity-match"])
 }
 
+func TestClientSpeakerDataPacketIsNotForwarded(t *testing.T) {
+	p := newParticipantForTest("publisher")
+	defer p.Close(false, types.ParticipantCloseReasonNone, false)
+	listener := p.params.ParticipantListener.(*typesfakes.FakeLocalParticipantListener)
+
+	p.handleReceivedDataMessage(livekit.DataPacket_RELIABLE, &livekit.DataPacket{
+		Value: &livekit.DataPacket_Speaker{Speaker: &livekit.ActiveSpeakerUpdate{}},
+	})
+	require.Zero(t, listener.OnDataMessageCallCount())
+
+	// payloads unknown to this server are still forwarded
+	p.handleReceivedDataMessage(livekit.DataPacket_RELIABLE, &livekit.DataPacket{})
+	require.Equal(t, 1, listener.OnDataMessageCallCount())
+}
+
 func TestAddTrackDescriptionLimits(t *testing.T) {
 	good := &livekit.AddTrackRequest{Cid: "cid", Type: livekit.TrackType_VIDEO, Source: livekit.TrackSource_CAMERA, Name: strings.Repeat("a", 256), Stream: "camera", Layers: []*livekit.VideoLayer{{Quality: livekit.VideoQuality_HIGH}}}
 	require.True(t, validAddTrackRequest(good))
