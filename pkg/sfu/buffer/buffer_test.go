@@ -1151,3 +1151,9 @@ func TestVideoPacketRejectsUnsupportedLayers(t *testing.T) {
 		})
 	}
 }
+
+func TestBindRejectsEmptyNegotiatedCodecs(t *testing.T) {
+	b := NewBuffer(123, 1, 1)
+	require.ErrorIs(t, b.Bind(webrtc.RTPParameters{}, vp8Codec.RTPCodecCapability, 0), errInvalidCodec)
+	require.Nil(t, b.rtpStats)
+}

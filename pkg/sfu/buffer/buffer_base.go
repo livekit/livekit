@@ -321,7 +321,7 @@ func (b *BufferBase) Bind(rtpParameters webrtc.RTPParameters, codec webrtc.RTPCo
 
 func (b *BufferBase) BindLocked(rtpParameters webrtc.RTPParameters, codec webrtc.RTPCodecCapability, bitrate int) error {
 	b.logger.Debugw("binding track")
-	if codec.ClockRate == 0 {
+	if codec.ClockRate == 0 || len(rtpParameters.Codecs) == 0 {
 		b.logger.Warnw("invalid codec", nil, "rtpParameters", rtpParameters, "codec", codec, "bitrate", bitrate)
 		return errInvalidCodec
 	}
