@@ -413,6 +413,13 @@ func TestMergeWorkerHeaders(t *testing.T) {
 	require.Equal(t, []string{"Origin"}, sharedVary, "a slice the middleware shares must not be written through")
 }
 
+func TestForwardedForPreservesAllHeaderLines(t *testing.T) {
+	a := &attempt{req: httptest.NewRequest(http.MethodGet, "/", nil)}
+	a.req.RemoteAddr = "192.0.2.3:1234"
+	a.req.Header["X-Forwarded-For"] = []string{"192.0.2.1", "192.0.2.2"}
+	require.Equal(t, "192.0.2.1, 192.0.2.2, 192.0.2.3", a.requestHeader().Get("X-Forwarded-For"))
+}
+
 func TestEndpointPathRejectsInvalidUTF8(t *testing.T) {
 	for _, s := range []string{"/agents/a/d/%ff", "/agents/%ff/d/x", "/agents/a/%ff/x"} {
 		u, err := url.Parse(s)

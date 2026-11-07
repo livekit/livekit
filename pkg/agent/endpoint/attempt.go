@@ -123,7 +123,7 @@ func (a *attempt) requestHeader() http.Header {
 	h.Del("Expect") // the front owns 100-continue semantics client-side
 
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		if prior := h.Get("X-Forwarded-For"); prior != "" {
+		if prior := strings.Join(h.Values("X-Forwarded-For"), ", "); prior != "" {
 			h.Set("X-Forwarded-For", prior+", "+host)
 		} else {
 			h.Set("X-Forwarded-For", host)
