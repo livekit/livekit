@@ -48,6 +48,7 @@ const (
 	// (SSE, long streams) are unbounded; the head never legitimately takes this
 	// long.
 	responseHeadTimeout = 90 * time.Second
+	workerStreamTimeout = 10 * time.Second
 
 	// maxAttempts bounds worker retries per request
 	maxAttempts = 3
@@ -483,7 +484,9 @@ func (f *Front) bridge(w http.ResponseWriter, a *attempt, reg *Registration) bri
 	}
 
 	ctx := a.req.Context()
-	stream, err := reg.OpenStream(ctx)
+	openCtx, cancelOpen := context.WithTimeout(ctx, workerStreamTimeout)
+	stream, err := reg.OpenStream(openCtx)
+	cancelOpen()
 	if err != nil {
 		return bridgeRetry // no session/capacity here; try another worker
 	}

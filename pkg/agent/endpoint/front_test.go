@@ -434,3 +434,26 @@ func TestAnonymousUnicodePathCannotMatchAdjacentPublicParams(t *testing.T) {
 	require.Equal(t, http.StatusUnauthorized, serveFront(f, "/files/%C3%A9").Code)
 	require.Equal(t, http.StatusServiceUnavailable, serveFront(f, "/files/ab").Code, "a legitimate public match reaches worker selection")
 }
+
+type deadlineSession struct {
+	fakeSession
+	remaining time.Duration
+}
+
+func (s *deadlineSession) OpenStream(ctx context.Context) (Stream, error) {
+	d, ok := ctx.Deadline()
+	if ok {
+		s.remaining = time.Until(d)
+	}
+	return nil, ErrNoSession
+}
+
+func TestWorkerStreamAdmissionHasADeadline(t *testing.T) {
+	s := &deadlineSession{}
+	reg := NewRegistration(RegistrationParams{WorkerID: "w", Session: s})
+	f := NewFront(FrontParams{Logger: logger.GetLogger()})
+	a := &attempt{req: httptest.NewRequest(http.MethodPost, "/", strings.NewReader("body"))}
+	require.Equal(t, bridgeRetry, f.bridge(httptest.NewRecorder(), a, reg))
+	require.Greater(t, s.remaining, time.Duration(0))
+	require.LessOrEqual(t, s.remaining, workerStreamTimeout)
+}
