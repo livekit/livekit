@@ -231,10 +231,12 @@ func (p *ParticipantImpl) GetNextSubscribedDataTrackHandle() uint16 {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
-	p.nextSubscribedDataTrackHandle++
-	if p.nextSubscribedDataTrackHandle == 0 {
-		p.nextSubscribedDataTrackHandle++
+	// Handles remain unambiguous for the lifetime of the session. Returning
+	// zero signals exhaustion; zero must never be installed on a downtrack.
+	if p.nextSubscribedDataTrackHandle == 65535 {
+		return 0
 	}
+	p.nextSubscribedDataTrackHandle++
 
 	return p.nextSubscribedDataTrackHandle
 }

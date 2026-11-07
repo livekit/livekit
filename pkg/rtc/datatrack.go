@@ -120,6 +120,10 @@ func (d *DataTrack) AddSubscriber(sub types.LocalParticipant) (types.DataDownTra
 		return nil, errAlreadySubscribed
 	}
 
+	handle := sub.GetNextSubscribedDataTrackHandle()
+	if handle == 0 {
+		return nil, errors.New("data track subscriber handles exhausted")
+	}
 	bytesStats := NewBytesTrackStats(
 		sub.GetCountry(),
 		d.ID(),
@@ -133,7 +137,7 @@ func (d *DataTrack) AddSubscriber(sub types.LocalParticipant) (types.DataDownTra
 		Logger:           sub.GetLogger().WithValues("trackID", d.ID()),
 		SubscriberID:     sub.ID(),
 		PublishDataTrack: d,
-		Handle:           sub.GetNextSubscribedDataTrackHandle(),
+		Handle:           handle,
 		Transport:        sub.GetDataTrackTransport(),
 		BytesTrackStats:  bytesStats,
 	})

@@ -34,6 +34,7 @@ func newTestDataTrackSubscriber(id livekit.ParticipantID, identity livekit.Parti
 	sub.IdentityReturns(identity)
 	sub.IsRecorderReturns(isRecorder)
 	sub.GetLoggerReturns(logger.GetLogger())
+	sub.GetNextSubscribedDataTrackHandleReturns(1)
 	sub.GetReporterReturns(roomobs.NewNoopParticipantSessionReporter())
 	sub.GetTelemetryListenerReturns(&typesfakes.FakeParticipantTelemetryListener{})
 	return sub
@@ -241,6 +242,20 @@ func BenchmarkDataTrackRevokeDisallowedSubscribers(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestDataTrackHandleExhaustion(t *testing.T) {
+	p := &ParticipantImpl{nextSubscribedDataTrackHandle: 65534}
+	require.EqualValues(t, 65535, p.GetNextSubscribedDataTrackHandle())
+	require.Zero(t, p.GetNextSubscribedDataTrackHandle())
+	require.Zero(t, p.GetNextSubscribedDataTrackHandle())
+	dt := NewDataTrack(DataTrackParams{Logger: logger.GetLogger(), ParticipantID: func() livekit.ParticipantID { return "pub" }}, &livekit.DataTrackInfo{Sid: "DTR_test"})
+	defer dt.Close()
+	sub := &typesfakes.FakeLocalParticipant{}
+	sub.IDReturns("sub")
+	_, err := dt.AddSubscriber(sub)
+	require.ErrorContains(t, err, "handles exhausted")
+	require.False(t, dt.IsSubscriber("sub"))
 }
 
 func TestDataTrackManagerAdmissionAndClose(t *testing.T) {
