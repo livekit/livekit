@@ -314,3 +314,49 @@ func TestDataTrackManagerConcurrentDuplicate(t *testing.T) {
 	require.Equal(t, 1, accepted)
 	require.Len(t, manager.GetPublishedDataTracks(), 1)
 }
+
+func TestDataTrackPublicationNotificationRacesClose(t *testing.T) {
+	listener := &typesfakes.FakeLocalParticipantListener{}
+	p := &typesfakes.FakeParticipant{}
+	p.GetParticipantListenerReturns(listener)
+	manager := NewUpDataTrackManager(UpDataTrackManagerParams{Participant: p})
+	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var lock sync.Mutex
+	lastEvent := ""
+	listener.OnDataTrackPublishedCalls(func(types.Participant, types.DataTrack) {
+		close(entered)
+		<-release
+		lock.Lock()
+		lastEvent = "published"
+		lock.Unlock()
+	})
+	listener.OnDataTrackUnpublishedCalls(func(types.Participant, types.DataTrack) { lock.Lock(); lastEvent = "unpublished"; lock.Unlock() })
+	dt := &typesfakes.FakeDataTrack{}
+	dt.PubHandleReturns(1)
+	dt.NameReturns("test")
+	go func() { defer close(done); manager.AddPublishedDataTrack(dt) }()
+	<-entered
+	manager.Close()
+	close(release)
+	<-done
+	require.Empty(t, manager.GetPublishedDataTracks())
+	lock.Lock()
+	defer lock.Unlock()
+	require.Equal(t, "unpublished", lastEvent)
+}
+
+func TestDataTrackCloseNotifiesUnpublish(t *testing.T) {
+	listener := &typesfakes.FakeLocalParticipantListener{}
+	p := &typesfakes.FakeParticipant{}
+	p.GetParticipantListenerReturns(listener)
+	manager := NewUpDataTrackManager(UpDataTrackManagerParams{Participant: p})
+	dt := &typesfakes.FakeDataTrack{}
+	dt.PubHandleReturns(1)
+	dt.NameReturns("track")
+	manager.AddPublishedDataTrack(dt)
+	manager.Close()
+	manager.Close()
+	require.Equal(t, 1, dt.CloseCallCount())
+	require.Equal(t, 1, listener.OnDataTrackUnpublishedCallCount())
+	require.Empty(t, manager.GetPublishedDataTracks())
+}

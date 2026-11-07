@@ -95,6 +95,15 @@ func (u *UpDataTrackManager) AddPublishedDataTrack(dt types.DataTrack) livekit.R
 	u.lock.Unlock()
 
 	u.params.Participant.GetParticipantListener().OnDataTrackPublished(u.params.Participant, dt)
+
+	// Close/remove can race the notification. Ensure the final notification
+	// removes the track even when publication completed after its close.
+	u.lock.RLock()
+	removed := u.dataTracks[dt.PubHandle()] != dt
+	u.lock.RUnlock()
+	if removed {
+		u.params.Participant.GetParticipantListener().OnDataTrackUnpublished(u.params.Participant, dt)
+	}
 	return livekit.RequestResponse_OK
 }
 
