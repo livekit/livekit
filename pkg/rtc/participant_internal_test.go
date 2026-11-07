@@ -2347,6 +2347,39 @@ func TestMediaTrackRequiresNegotiatedCodecAndKind(t *testing.T) {
 	require.False(t, validMediaTrackCodec(webrtc.RTPCodecTypeAudio, params, bad))
 }
 
+func TestTrackSourceKindAndPendingMatch(t *testing.T) {
+	for _, tc := range []struct {
+		source livekit.TrackSource
+		kind   livekit.TrackType
+		valid  bool
+	}{
+		{livekit.TrackSource_MICROPHONE, livekit.TrackType_VIDEO, false},
+		{livekit.TrackSource_CAMERA, livekit.TrackType_AUDIO, false},
+		{livekit.TrackSource_SCREEN_SHARE_AUDIO, livekit.TrackType_AUDIO, true},
+		{livekit.TrackSource_SCREEN_SHARE, livekit.TrackType_VIDEO, true},
+	} {
+		require.Equal(t, tc.valid, validTrackSourceKind(tc.source, tc.kind))
+	}
+
+	mismatched := newParticipantForTest("mismatched")
+	defer mismatched.Close(false, types.ParticipantCloseReasonNone, false)
+	sink := mismatched.params.Sink.(*routingfakes.FakeMessageSink)
+	mismatched.AddTrack(&livekit.AddTrackRequest{Cid: "cid", Type: livekit.TrackType_VIDEO, Source: livekit.TrackSource_MICROPHONE})
+	require.Equal(t, 1, sink.WriteMessageCallCount())
+	res := sink.WriteMessageArgsForCall(0).(*livekit.SignalResponse)
+	require.IsType(t, &livekit.SignalResponse_RequestResponse{}, res.Message)
+	require.Equal(t, livekit.RequestResponse_INVALID_REQUEST, res.Message.(*livekit.SignalResponse_RequestResponse).RequestResponse.Reason)
+	require.Empty(t, mismatched.pendingTracks)
+
+	p := newParticipantForTest("publisher")
+	defer p.Close(false, types.ParticipantCloseReasonNone, false)
+	p.AddTrack(&livekit.AddTrackRequest{Cid: "cid", Type: livekit.TrackType_AUDIO, Source: livekit.TrackSource_MICROPHONE})
+	_, ti, _, _, _ := p.getPendingTrack("cid", livekit.TrackType_VIDEO, false)
+	require.Nil(t, ti, "a matching cid must not override media kind")
+	_, ti, _, _, _ = p.getPendingTrack("cid", livekit.TrackType_AUDIO, false)
+	require.NotNil(t, ti)
+}
+
 func TestCloseCallbackRegistrationDuringClose(t *testing.T) {
 	p := &ParticipantImpl{onClose: make(map[string]func(types.LocalParticipant))}
 	p.lock.Lock()

@@ -1478,6 +1478,18 @@ func (p *ParticipantImpl) AddTrack(req *livekit.AddTrackRequest) {
 		return
 	}
 
+	if !validTrackSourceKind(req.Source, req.Type) {
+		p.pubLogger.Warnw("track source does not match kind", nil, "trackID", req.Sid, "source", req.Source, "kind", req.Type)
+		p.sendRequestResponse(&livekit.RequestResponse{
+			Reason:  livekit.RequestResponse_INVALID_REQUEST,
+			Message: fmt.Sprintf("track source %s does not match kind %s", req.Source, req.Type),
+			Request: &livekit.RequestResponse_AddTrack{
+				AddTrack: proto.CloneOf(req),
+			},
+		})
+		return
+	}
+
 	if !buffer.ValidVideoLayers(req) {
 		p.pubLogger.Warnw("invalid video layer quality", nil, "trackID", req.Sid)
 		p.sendRequestResponse(&livekit.RequestResponse{
@@ -3679,6 +3691,15 @@ func (p *ParticipantImpl) mediaTrackReceived(
 		pubTime     time.Duration
 	)
 	mt, ok := p.getPublishedTrackBySdpCid(track.ID()).(*MediaTrack)
+	if ok && mt.Kind() != ToProtoTrackKind(track.Kind()) {
+		p.pendingTracksLock.Unlock()
+		p.pubLogger.Warnw(
+			"media kind does not match published track", nil,
+			"trackID", mt.ID(),
+			"kind", track.Kind().String(),
+		)
+		return nil, false, false, buffer.VideoLayersRid{}
+	}
 	if !ok {
 		if p.isReleasedTrackCidLocked(track.ID()) {
 			p.pendingTracksLock.Unlock()
@@ -4084,7 +4105,7 @@ func (p *ParticipantImpl) getPendingTrack(clientId string, kind livekit.TrackTyp
 	}
 
 	// if still not found, we are done
-	if pendingInfo == nil || (skipQueued && pendingInfo.queued) {
+	if pendingInfo == nil || pendingInfo.trackInfos[0].Type != kind || (skipQueued && pendingInfo.queued) {
 		return signalCid, nil, buffer.VideoLayersRid{}, false, time.Time{}
 	}
 
@@ -5056,4 +5077,15 @@ func validMediaTrackCodec(kind webrtc.RTPCodecType, params webrtc.RTPParameters,
 		}
 	}
 	return false
+}
+
+func validTrackSourceKind(source livekit.TrackSource, kind livekit.TrackType) bool {
+	switch source {
+	case livekit.TrackSource_MICROPHONE, livekit.TrackSource_SCREEN_SHARE_AUDIO:
+		return kind == livekit.TrackType_AUDIO
+	case livekit.TrackSource_CAMERA, livekit.TrackSource_SCREEN_SHARE:
+		return kind == livekit.TrackType_VIDEO
+	default:
+		return true
+	}
 }
