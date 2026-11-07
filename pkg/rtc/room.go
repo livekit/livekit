@@ -1428,6 +1428,9 @@ func (r *Room) onUpdateDataSubscriptions(participant types.LocalParticipant, req
 
 func (r *Room) onGetDataBlob(participant types.LocalParticipant, req *livekit.GetDataBlobRequest) {
 	publisher := r.GetParticipant(livekit.ParticipantIdentity(req.ParticipantIdentity))
+	if publisher != nil && publisher.Hidden() && publisher.ID() != participant.ID() {
+		publisher = nil
+	}
 	participant.ProcessGetDataBlobRequest(req, publisher)
 }
 

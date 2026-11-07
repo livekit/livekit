@@ -1283,6 +1283,18 @@ func TestSimulatedSpeakerUpdateBound(t *testing.T) {
 	require.Eventually(t, func() bool { return pending() == 0 }, 3*time.Second, 50*time.Millisecond)
 }
 
+func TestHiddenParticipantDataBlobLookup(t *testing.T) {
+	room := newRoomWithParticipants(t, testRoomOpts{num: 1, numHidden: 1})
+	visible := room.GetParticipant("p0").(*typesfakes.FakeLocalParticipant)
+	hidden := room.GetParticipant("p1").(*typesfakes.FakeLocalParticipant)
+	room.onGetDataBlob(visible, &livekit.GetDataBlobRequest{ParticipantIdentity: "p1"})
+	_, publisher := visible.ProcessGetDataBlobRequestArgsForCall(0)
+	require.Nil(t, publisher)
+	room.onGetDataBlob(hidden, &livekit.GetDataBlobRequest{ParticipantIdentity: "p1"})
+	_, publisher = hidden.ProcessGetDataBlobRequestArgsForCall(0)
+	require.Equal(t, hidden, publisher)
+}
+
 func TestTrackPublishedSubscribesWithoutRoomLock(t *testing.T) {
 	room := newRoomWithParticipants(t, testRoomOpts{num: 2})
 	ps := room.GetParticipants()
