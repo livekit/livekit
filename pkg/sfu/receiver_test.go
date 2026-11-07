@@ -436,3 +436,16 @@ func TestDetectedReceiverRestartWakesIdleLayer(t *testing.T) {
 	}
 	r.waitForForwardersStop()
 }
+
+type testRidTrack struct{ TrackRemote }
+
+func (*testRidTrack) RID() string { return "custom" }
+
+func TestReceiverRejectsOutOfRangeSpatialLayer(t *testing.T) {
+	for _, layer := range []int32{-5, 3, 100} {
+		r := NewReceiverBase(ReceiverBaseParams{Kind: webrtc.RTPCodecTypeVideo, Codec: webrtc.RTPCodecParameters{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8}}, Logger: logger.GetLogger()}, &livekit.TrackInfo{Type: livekit.TrackType_VIDEO, Layers: []*livekit.VideoLayer{{Rid: "custom", SpatialLayer: layer}}}, ReceiverCodecStateNormal)
+		w := &WebRTCReceiver{ReceiverBase: r}
+		require.ErrorIs(t, w.AddUpTrack(&testRidTrack{}, nil), ErrInvalidLayer)
+		r.streamTrackerManager.Close()
+	}
+}
