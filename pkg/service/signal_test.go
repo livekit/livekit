@@ -245,7 +245,8 @@ func TestSignalStartSessionAckOrdering(t *testing.T) {
 			require.NoError(t, server.Start())
 
 			_, reqSink, resSource, err := client.StartParticipantSignal(ctx, "room1", routing.ParticipantInit{}, "node1")
-			if !test.failStartPublish {
+			// Cancellation can return before the server attempts its start ACK.
+			if !test.failStartPublish && !test.cancelOnResponse && !test.expireOnResponse {
 				require.True(t, bus.droppedStartAck())
 			}
 			if test.wantStartupError {

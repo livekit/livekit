@@ -303,8 +303,9 @@ func (s SignallingCloseReason) String() string {
 // ---------------------------------------------
 
 const (
-	ParticipantCloseKeyNormal = "normal"
-	ParticipantCloseKeyWHIP   = "whip"
+	ParticipantCloseKeyNormal    = "normal"
+	ParticipantCloseKeyWHIP      = "whip"
+	ParticipantCloseKeyJoinTimer = "joinTimer"
 )
 
 // ---------------------------------------------

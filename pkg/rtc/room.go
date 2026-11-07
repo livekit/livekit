@@ -501,11 +501,13 @@ func (r *Room) Join(
 		r.onParticipantChanged(participant)
 	}
 
-	time.AfterFunc(time.Minute, func() {
+	joinTimer := time.AfterFunc(time.Minute, func() {
 		if !participant.Verify() {
 			r.RemoveParticipant(participant.Identity(), participant.ID(), types.ParticipantCloseReasonJoinTimeout)
 		}
 	})
+
+	participant.AddOnClose(types.ParticipantCloseKeyJoinTimer, func(types.LocalParticipant) { joinTimer.Stop() })
 
 	joinResponse := r.createJoinResponseLocked(participant, iceServers)
 	if err := participant.SendJoinResponse(joinResponse); err != nil {

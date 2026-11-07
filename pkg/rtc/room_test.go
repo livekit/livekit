@@ -1327,3 +1327,17 @@ func TestTrackPublishedSubscribesWithoutRoomLock(t *testing.T) {
 	}
 	require.Equal(t, 1, subscriber.SubscribeToTrackCallCount())
 }
+
+func TestJoinWatchdogRegistersCloseCleanup(t *testing.T) {
+	room := newRoomWithParticipants(t, testRoomOpts{num: 1})
+	participant := room.GetParticipant("p0").(*typesfakes.FakeLocalParticipant)
+	found := false
+	for i := 0; i < participant.AddOnCloseCallCount(); i++ {
+		key, callback := participant.AddOnCloseArgsForCall(i)
+		if key == types.ParticipantCloseKeyJoinTimer {
+			found = true
+			callback(participant)
+		}
+	}
+	require.True(t, found, "join watchdog must register participant close cleanup")
+}
