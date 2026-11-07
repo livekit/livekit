@@ -69,6 +69,9 @@ type RTCClient struct {
 	enableFlexFEC           bool
 	subscriberRTPFilter     func(pkt *rtp.Packet) bool
 	transportReady          chan struct{}
+
+	datachannelMaxReceiverBufferSize int
+
 	// sid => track
 	localTracks        map[string]webrtc.TrackLocal
 	trackSenders       map[string]*webrtc.RTPSender
@@ -148,6 +151,8 @@ type Options struct {
 	// Used to simulate loss. The packet aliases the receive buffer, so clone
 	// anything that is kept.
 	SubscriberRTPFilter func(pkt *rtp.Packet) bool
+	// Zero keeps the normal SCTP receive window; slow-reader tests can reduce it.
+	DatachannelMaxReceiverBufferSize int
 }
 
 func NewWebSocketConn(host, token string, opts *Options) (*websocket.Conn, error) {
@@ -285,6 +290,7 @@ func NewRTCClient(conn *websocket.Conn, useSinglePeerConnection bool, opts *Opti
 		c.forceRelay = opts.ForceRelay
 		c.enableFlexFEC = opts.EnableFlexFEC
 		c.subscriberRTPFilter = opts.SubscriberRTPFilter
+		c.datachannelMaxReceiverBufferSize = opts.DatachannelMaxReceiverBufferSize
 	}
 
 	return c, nil
@@ -336,7 +342,7 @@ func (c *RTCClient) createTransport(rtcconf webrtc.Configuration) error {
 		IsOfferer:                        true,
 		IsSendSide:                       true,
 		Handler:                          publisherHandler,
-		DatachannelMaxReceiverBufferSize: 1500,
+		DatachannelMaxReceiverBufferSize: c.datachannelMaxReceiverBufferSize,
 		DatachannelSlowThreshold:         1024 * 1024 * 1024,
 		FireOnTrackBySdp:                 true,
 		EnableDataTracks:                 true,
@@ -424,7 +430,7 @@ func (c *RTCClient) createTransport(rtcconf webrtc.Configuration) error {
 			EnabledPublishCodecs:             c.enabledCodecs,
 			EnabledSubscribeCodecs:           c.enabledCodecs,
 			Handler:                          subscriberHandler,
-			DatachannelMaxReceiverBufferSize: 1500,
+			DatachannelMaxReceiverBufferSize: c.datachannelMaxReceiverBufferSize,
 			DatachannelSlowThreshold:         1024 * 1024 * 1024,
 			FireOnTrackBySdp:                 true,
 			EnableDataTracks:                 true,

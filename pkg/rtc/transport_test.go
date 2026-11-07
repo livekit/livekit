@@ -1584,3 +1584,20 @@ func TestConcurrentOneShotICEFragments(t *testing.T) {
 		require.NoError(t, err)
 	}
 }
+
+func TestRemoteDescriptionQueueBound(t *testing.T) {
+	handler := &transportfakes.FakeHandler{}
+	tr, err := NewPCTransport(TransportParams{Config: &WebRTCConfig{}, Handler: handler})
+	require.NoError(t, err)
+	gate := make(chan struct{})
+	started := make(chan struct{})
+	tr.eventsQueue.Enqueue(func(event) { close(started); <-gate }, event{})
+	<-started
+	t.Cleanup(func() { close(gate); tr.Close() })
+	offer := webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"}
+	for i := range maxPendingRemoteDescriptions {
+		require.NoError(t, tr.HandleRemoteDescription(offer, uint32(i+1)))
+	}
+	require.ErrorIs(t, tr.HandleRemoteDescription(offer, 20), ErrRemoteDescriptionQueueFull)
+	require.EqualValues(t, maxPendingRemoteDescriptions, tr.pendingRemoteDescriptions.Load())
+}

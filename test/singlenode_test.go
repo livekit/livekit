@@ -1129,8 +1129,8 @@ func TestDataPublishSlowSubscriber(t *testing.T) {
 		t.Run(fmt.Sprintf("testRTCServicePath=%s", testRTCServicePath.String()), func(t *testing.T) {
 			pub := createRTCClient("pub", defaultServerPort, testRTCServicePath, nil)
 			fastSub := createRTCClient("fastSub", defaultServerPort, testRTCServicePath, nil)
-			slowSubNotDrop := createRTCClient("slowSubNotDrop", defaultServerPort, testRTCServicePath, nil)
-			slowSubDrop := createRTCClient("slowSubDrop", defaultServerPort, testRTCServicePath, nil)
+			slowSubNotDrop := createRTCClient("slowSubNotDrop", defaultServerPort, testRTCServicePath, &testclient.Options{DatachannelMaxReceiverBufferSize: 1500})
+			slowSubDrop := createRTCClient("slowSubDrop", defaultServerPort, testRTCServicePath, &testclient.Options{DatachannelMaxReceiverBufferSize: 1500})
 			waitUntilConnected(t, pub, fastSub, slowSubDrop, slowSubNotDrop)
 			defer func() {
 				pub.Stop()

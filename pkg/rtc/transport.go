@@ -95,6 +95,8 @@ const (
 
 	dataChannelBufferSize             = 65535
 	lossyDataChannelMinBufferedAmount = 8 * 1024
+
+	maxPendingRemoteDescriptions = 4
 )
 
 var (
@@ -109,6 +111,7 @@ var (
 	ErrNoRemoteDescription               = errors.New("no remote description")
 	ErrNoLocalDescription                = errors.New("no local description")
 	ErrInvalidSDPFragment                = errors.New("invalid sdp fragment")
+	ErrRemoteDescriptionQueueFull        = errors.New("too many pending remote descriptions")
 	ErrNoBundleMid                       = errors.New("could not get bundle mid")
 	ErrMidMismatch                       = errors.New("media mid does not match bundle mid")
 	ErrICECredentialMismatch             = errors.New("ice credential mismatch")
@@ -284,8 +287,9 @@ type PCTransport struct {
 	remoteOfferId atomic.Uint32
 	localAnswerId atomic.Uint32
 
-	eventsQueue *utils.TypedOpsQueue[event]
-	oneShotMu   sync.Mutex
+	eventsQueue               *utils.TypedOpsQueue[event]
+	oneShotMu                 sync.Mutex
+	pendingRemoteDescriptions atomic.Int32
 
 	connectionDetails      *types.ICEConnectionDetails
 	selectedPair           atomic.Pointer[webrtc.ICECandidatePair]
@@ -1750,6 +1754,10 @@ func (t *PCTransport) HandleRemoteDescription(sd webrtc.SessionDescription, remo
 		return nil
 	}
 
+	if t.pendingRemoteDescriptions.Inc() > maxPendingRemoteDescriptions {
+		t.pendingRemoteDescriptions.Dec()
+		return ErrRemoteDescriptionQueueFull
+	}
 	t.postEvent(event{
 		signal: signalRemoteDescriptionReceived,
 		data: remoteDescriptionData{
@@ -2454,6 +2462,7 @@ func (t *PCTransport) postEvent(e event) {
 		case signalSendOffer:
 			err = e.handleSendOffer(e)
 		case signalRemoteDescriptionReceived:
+			defer t.pendingRemoteDescriptions.Dec()
 			err = e.handleRemoteDescriptionReceived(e)
 		case signalICERestart:
 			err = e.handleICERestart(e)
