@@ -3637,6 +3637,16 @@ func (p *ParticipantImpl) mediaTrackReceived(
 	track sfu.TrackRemote,
 	rtpReceiver *webrtc.RTPReceiver,
 ) (*MediaTrack, bool, bool, buffer.VideoLayersRid) {
+	if !validMediaTrackCodec(track.Kind(), rtpReceiver.GetParameters(), track.Codec()) {
+		p.pubLogger.Warnw(
+			"media track codec not negotiated for its kind", nil,
+			"kind", track.Kind().String(),
+			"trackID", track.ID(),
+			"mime", track.Codec().MimeType,
+			"payloadType", track.Codec().PayloadType,
+		)
+		return nil, false, false, buffer.VideoLayersRid{}
+	}
 	p.pendingTracksLock.Lock()
 
 	mid := p.TransportManager.GetPublisherMid(rtpReceiver)
@@ -5031,4 +5041,19 @@ func (p *ParticipantImpl) PerformRpc(req *livekit.PerformRpcRequest, resultCh ch
 
 func (p *ParticipantImpl) IsWarpEnabled() bool {
 	return p.params.EnableWarp
+}
+
+func validMediaTrackCodec(kind webrtc.RTPCodecType, params webrtc.RTPParameters, codec webrtc.RTPCodecParameters) bool {
+	if kind != webrtc.RTPCodecTypeAudio && kind != webrtc.RTPCodecTypeVideo {
+		return false
+	}
+	if codec.ClockRate == 0 || (kind == webrtc.RTPCodecTypeAudio && !mime.IsMimeTypeStringAudio(codec.MimeType)) || (kind == webrtc.RTPCodecTypeVideo && !mime.IsMimeTypeStringVideo(codec.MimeType)) {
+		return false
+	}
+	for _, negotiated := range params.Codecs {
+		if negotiated.PayloadType == codec.PayloadType && negotiated.ClockRate == codec.ClockRate && mime.IsMimeTypeStringEqual(negotiated.MimeType, codec.MimeType) {
+			return true
+		}
+	}
+	return false
 }

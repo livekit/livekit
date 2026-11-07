@@ -2332,6 +2332,21 @@ func TestJoiningReliablePacketsRespectDestinationSIDs(t *testing.T) {
 	require.EqualValues(t, 4, p.reliableDataInfo.joiningMessageLastWrittenSeqs["identity-match"])
 }
 
+func TestMediaTrackRequiresNegotiatedCodecAndKind(t *testing.T) {
+	opus := webrtc.RTPCodecParameters{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: "audio/opus", ClockRate: 48000}, PayloadType: 111}
+	params := webrtc.RTPParameters{Codecs: []webrtc.RTPCodecParameters{opus}}
+	require.True(t, validMediaTrackCodec(webrtc.RTPCodecTypeAudio, params, opus))
+	require.False(t, validMediaTrackCodec(webrtc.RTPCodecTypeVideo, params, opus))
+	require.False(t, validMediaTrackCodec(webrtc.RTPCodecType(0), params, opus))
+	require.False(t, validMediaTrackCodec(webrtc.RTPCodecTypeAudio, webrtc.RTPParameters{}, opus))
+	bad := opus
+	bad.PayloadType = 112
+	require.False(t, validMediaTrackCodec(webrtc.RTPCodecTypeAudio, params, bad))
+	bad = opus
+	bad.ClockRate = 0
+	require.False(t, validMediaTrackCodec(webrtc.RTPCodecTypeAudio, params, bad))
+}
+
 func TestDisconnectTimerWaitsForMigrationOut(t *testing.T) {
 	const cleanupDuration = 20 * time.Millisecond
 
