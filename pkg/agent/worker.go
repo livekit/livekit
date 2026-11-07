@@ -48,6 +48,7 @@ var (
 	ErrWorkerNotAvailable         = errors.New("worker not available")
 	ErrAvailabilityTimeout        = errors.New("agent worker availability timeout")
 	ErrDuplicateJobAssignment     = errors.New("duplicate job assignment")
+	ErrInvalidJob                 = errors.New("job must include a room")
 )
 
 const AgentNameAttributeKey = "lk.agent_name"
@@ -462,6 +463,9 @@ func (w *Worker) AttachJob(job *livekit.Job) *livekit.JobState {
 }
 
 func (w *Worker) AssignJob(ctx context.Context, job *livekit.Job, hook AssignmentHook) (*livekit.JobState, error) {
+	if job.GetRoom() == nil {
+		return nil, ErrInvalidJob
+	}
 	availCh := make(chan *livekit.AvailabilityResponse, 1)
 	job = proto.CloneOf(job)
 	jobID := livekit.JobID(job.Id)
@@ -699,6 +703,9 @@ func (w *Worker) UpdateJobStatus(update *livekit.UpdateJobStatus) (*livekit.JobS
 }
 
 func (w *Worker) HandleSimulateJob(simulate *livekit.SimulateJobRequest) error {
+	if simulate.GetRoom() == nil {
+		return ErrInvalidJob
+	}
 	jobType := livekit.JobType_JT_ROOM
 	if simulate.Participant != nil {
 		jobType = livekit.JobType_JT_PUBLISHER

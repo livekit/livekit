@@ -3,6 +3,7 @@
 package agent_test
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -134,5 +135,17 @@ func TestWorkerRegistrationStringBounds(t *testing.T) {
 	for _, req := range []*livekit.RegisterWorkerRequest{{AgentName: strings.Repeat("a", limits.MaxIdentifierLength+1)}, {Version: strings.Repeat("v", limits.MaxIdentifierLength+1)}} {
 		require.Error(t, worker.HandleRegister(req))
 		require.False(t, worker.Registered())
+	}
+}
+
+func TestJobWithoutRoomIsRejectedBeforeSignalling(t *testing.T) {
+	w := agent.NewWorker(agent.MakeWorkerRegistration(), "key", "secret", nopSignalConn{}, logger.GetLogger())
+	defer w.Close()
+	for _, job := range []*livekit.Job{nil, {}} {
+		_, err := w.AssignJob(context.Background(), job, nil)
+		require.ErrorIs(t, err, agent.ErrInvalidJob)
+	}
+	for _, req := range []*livekit.SimulateJobRequest{nil, {}} {
+		require.ErrorIs(t, w.HandleSimulateJob(req), agent.ErrInvalidJob)
 	}
 }
