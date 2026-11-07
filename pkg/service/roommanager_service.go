@@ -174,6 +174,7 @@ func (s whipService) Create(ctx context.Context, req *rpc.WHIPCreateRequest) (*r
 	if err == nil {
 		iceServers = s.RoomManager.iceServersForParticipant(
 			apiKey,
+			room.Name(),
 			lp,
 			false,
 		)

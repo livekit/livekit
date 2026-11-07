@@ -328,6 +328,16 @@ func NewTURNAuthHandler(keyProvider auth.KeyProvider) *TURNAuthHandler {
 	}
 }
 
+// turnQuotaPrincipal is stable across reconnects and new participant SIDs. The
+// credential remains an opaque signed three-field username, so existing TURN
+// nodes can authenticate it without a protocol migration. Length prefixes keep
+// different room/identity tuples distinct even if they contain separators.
+func turnQuotaPrincipal(apiKey string, room livekit.RoomName, identity livekit.ParticipantIdentity) livekit.ParticipantID {
+	input := fmt.Appendf(nil, "%d:%s%d:%s%d:%s", len(apiKey), apiKey, len(room), room, len(identity), identity)
+	digest := sha256.Sum256(input)
+	return livekit.ParticipantID("TQ_" + base62.EncodeToString(digest[:]))
+}
+
 func (h *TURNAuthHandler) CreateUsername(apiKey string, pID livekit.ParticipantID, ttlSeconds int) (string, int64) {
 	// clamp defensively: non-positive TTLs fall back to the default and overflowing ones are capped
 	ttlSeconds, _ = config.ClampTURNTTLSeconds(ttlSeconds)

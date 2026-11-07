@@ -68,10 +68,13 @@ const (
 	DefaultExternalTURNTTLSeconds = 14400
 
 	// DefaultTURNPerUserRelayAllocationLimit bounds how many concurrent relay
-	// allocations a single participant credential may hold on the embedded TURN
-	// server. It prevents one authenticated participant from exhausting the
-	// shared relay-port range for everyone else. A value <= 0 disables the quota.
-	DefaultTURNPerUserRelayAllocationLimit = 12
+	// allocations a single participant identity in a room may hold on the
+	// embedded TURN server. It prevents one authenticated participant from
+	// exhausting the shared relay-port range for everyone else. The quota spans
+	// rejoins, so it allows about three sessions: after an abrupt disconnect, the
+	// allocations of the earlier session stay until they expire (up to 10
+	// minutes). A value <= 0 disables the quota.
+	DefaultTURNPerUserRelayAllocationLimit = 24
 
 	DefaultTURNPerAllocationPermissionLimit = 32
 )
@@ -345,9 +348,9 @@ type TURNConfig struct {
 	// loopback only, for a proxy on the same host.
 	ProxyProtocolTrustedCIDRs []string `yaml:"proxy_protocol_trusted_cidrs,omitempty"`
 	// PerUserRelayAllocationLimit caps the number of concurrent relay allocations
-	// a single participant credential may hold, keyed by the participant ID. This
-	// stops one authenticated participant from consuming the shared relay-port
-	// range and denying TURN relays to others. Defaults to
+	// a single participant identity in a room may hold, keyed by its signed
+	// quota principal. This stops one authenticated participant from consuming
+	// the shared relay-port range and denying TURN relays to others. Defaults to
 	// DefaultTURNPerUserRelayAllocationLimit; a value <= 0 disables the quota.
 	PerUserRelayAllocationLimit int `yaml:"per_user_relay_allocation_limit,omitempty"`
 	// PerAllocationPermissionLimit bounds the distinct peer IPs admitted during

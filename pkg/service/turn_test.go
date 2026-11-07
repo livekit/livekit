@@ -573,3 +573,24 @@ func TestTURNPermissionBudgetReplacementBeforeDelete(t *testing.T) {
 	q.OnDeleted(src, dst)
 	require.Empty(t, q.clients)
 }
+
+func TestTURNQuotaPrincipalStableAndScoped(t *testing.T) {
+	principal := turnQuotaPrincipal(turnTestAPIKey, "room", "alice")
+	require.Equal(t, principal, turnQuotaPrincipal(turnTestAPIKey, "room", "alice"))
+	require.NotEqual(t, principal, turnQuotaPrincipal("other-key", "room", "alice"))
+	require.NotEqual(t, principal, turnQuotaPrincipal(turnTestAPIKey, "other-room", "alice"))
+	require.NotEqual(t, principal, turnQuotaPrincipal(turnTestAPIKey, "room", "bob"))
+	require.NotEqual(t, turnQuotaPrincipal(turnTestAPIKey, "a", "bc"), turnQuotaPrincipal(turnTestAPIKey, "ab", "c"))
+	h := newTestTurnAuthHandler()
+	username, _ := mustAuthCreds(t, h, principal, 300)
+	userID, _, ok := h.HandleAuth(&turn.RequestAttributes{Username: username, Realm: LivekitRealm, Method: stun.MethodAllocate})
+	require.True(t, ok)
+	require.Equal(t, string(principal), userID)
+	q := newTURNAllocationQuota(1)
+	require.True(t, q.Allow(userID, LivekitRealm, udpAddr(t, 5000)))
+	// A fresh credential after rejoin resolves to the same quota principal.
+	secondUsername, _ := mustAuthCreds(t, h, turnQuotaPrincipal(turnTestAPIKey, "room", "alice"), 300)
+	secondID, _, ok := h.HandleAuth(&turn.RequestAttributes{Username: secondUsername, Realm: LivekitRealm, Method: stun.MethodAllocate})
+	require.True(t, ok)
+	require.False(t, q.Allow(secondID, LivekitRealm, udpAddr(t, 5001)))
+}
