@@ -669,6 +669,12 @@ insertFrame:
 		}
 	}
 
+	// A stream with persistent loss may never contain a continuous run.
+	// Retain a bounded window, allowing calculation to recover after loss ends.
+	for f.fnReceived.Len() > 256 {
+		f.fnReceived.Remove(f.fnReceived.Front())
+		f.baseFrame = f.fnReceived.Front().Value.(*frameInfo)
+	}
 	return f.calc()
 }
 
