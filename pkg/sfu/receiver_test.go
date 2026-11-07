@@ -437,6 +437,28 @@ func TestDetectedReceiverRestartWakesIdleLayer(t *testing.T) {
 	r.waitForForwardersStop()
 }
 
+type resetSenderReportBuffer struct {
+	*buffer.Buffer
+	onReport func()
+}
+
+func (b *resetSenderReportBuffer) OnRtcpSenderReport(f func()) { b.onReport = f }
+
+func (*resetSenderReportBuffer) GetSenderReportData() *livekit.RTCPSenderReportState { return nil }
+
+func TestReceiverSkipsSenderReportResetByRestart(t *testing.T) {
+	r := NewReceiverBase(ReceiverBaseParams{Kind: webrtc.RTPCodecTypeAudio, Logger: logger.GetLogger()}, &livekit.TrackInfo{Type: livekit.TrackType_AUDIO}, ReceiverCodecStateNormal)
+	defer r.streamTrackerManager.Close()
+	b := &resetSenderReportBuffer{Buffer: buffer.NewBuffer(1, 500, 200)}
+	defer b.Close()
+	r.setupBuffer(b, 0, 0, false)
+	// a down track that does not implement HandleRTCPSenderReportData, any broadcast panics
+	require.NoError(t, r.AddDownTrack(&receiverCloseTestSender{subscriberID: "subscriber"}))
+	// The callback fires after RTP stats have been replaced and the report disappeared.
+	require.NotNil(t, b.onReport)
+	require.NotPanics(t, b.onReport)
+}
+
 type testRidTrack struct{ TrackRemote }
 
 func (*testRidTrack) RID() string { return "custom" }

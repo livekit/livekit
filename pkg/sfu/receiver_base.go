@@ -719,6 +719,10 @@ func (r *ReceiverBase) setupBuffer(buff buffer.BufferProvider, layer int32, rtt 
 	buff.SetStreamRestartDetection(r.enableRTPStreamRestartDetection)
 	buff.OnRtcpSenderReport(func() {
 		srData := buff.GetSenderReportData()
+		// A stream restart may reset the stats after the report was recorded.
+		if srData == nil {
+			return
+		}
 		r.downTrackSpreader.Broadcast(func(dt TrackSender) {
 			_ = dt.HandleRTCPSenderReportData(r.params.Codec.PayloadType, layer, srData)
 		})
