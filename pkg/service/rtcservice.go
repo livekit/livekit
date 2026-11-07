@@ -184,7 +184,7 @@ func (s *RTCService) validateInternal(
 			return "", routing.ParticipantInit{}, http.StatusBadRequest, errors.New("cannot base64 decode wrapped join request")
 		} else {
 			wrappedJoinRequest := &livekit.WrappedJoinRequest{}
-			if err := proto.Unmarshal(wrappedProtoBytes, wrappedJoinRequest); err != nil {
+			if err := utils.UnmarshalProtoBounded(wrappedProtoBytes, wrappedJoinRequest, http.DefaultMaxHeaderBytes); err != nil {
 				return "", routing.ParticipantInit{}, http.StatusBadRequest, errors.New("cannot unmarshal wrapped join request")
 			}
 
@@ -193,7 +193,7 @@ func (s *RTCService) validateInternal(
 				if len(wrappedJoinRequest.JoinRequest) > http.DefaultMaxHeaderBytes {
 					return "", routing.ParticipantInit{}, http.StatusBadRequest, errJoinRequestTooLarge
 				}
-				if err := proto.Unmarshal(wrappedJoinRequest.JoinRequest, joinRequest); err != nil {
+				if err := utils.UnmarshalProtoBounded(wrappedJoinRequest.JoinRequest, joinRequest, http.DefaultMaxHeaderBytes); err != nil {
 					return "", routing.ParticipantInit{}, http.StatusBadRequest, errors.New("cannot unmarshal join request")
 				}
 
@@ -209,7 +209,7 @@ func (s *RTCService) validateInternal(
 					return "", routing.ParticipantInit{}, http.StatusBadRequest, err
 				}
 
-				if err := proto.Unmarshal(protoBytes, joinRequest); err != nil {
+				if err := utils.UnmarshalProtoBounded(protoBytes, joinRequest, http.DefaultMaxHeaderBytes); err != nil {
 					return "", routing.ParticipantInit{}, http.StatusBadRequest, errors.New("cannot unmarshal join request")
 				}
 			}

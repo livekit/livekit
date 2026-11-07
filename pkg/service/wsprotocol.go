@@ -32,6 +32,7 @@ import (
 	"github.com/livekit/protocol/utils/protojson"
 
 	"github.com/livekit/livekit-server/pkg/rtc/types"
+	sutils "github.com/livekit/livekit-server/pkg/utils"
 )
 
 const (
@@ -126,13 +127,16 @@ func (c *WSSignalConnection) ReadRequest() (*livekit.SignalRequest, int, error) 
 			c.mu.Unlock()
 		}
 		// protobuf encoded
-		err := proto.Unmarshal(payload, msg)
+		err := sutils.UnmarshalProtoBounded(payload, msg, c.messageSizeLimit)
 		return msg, len(payload), err
 	case websocket.TextMessage:
 		c.mu.Lock()
 		// json encoded, also write back JSON
 		c.useJSON = true
 		c.mu.Unlock()
+		if err := sutils.ValidateProtoJSONBounded(payload, msg.ProtoReflect().Descriptor(), c.messageSizeLimit); err != nil {
+			return msg, len(payload), err
+		}
 		err := protojson.Unmarshal(payload, msg)
 		return msg, len(payload), err
 	default:
@@ -158,13 +162,16 @@ func (c *WSSignalConnection) ReadWorkerMessage() (*livekit.WorkerMessage, int, e
 			c.mu.Unlock()
 		}
 		// protobuf encoded
-		err := proto.Unmarshal(payload, msg)
+		err := sutils.UnmarshalProtoBounded(payload, msg, c.messageSizeLimit)
 		return msg, len(payload), err
 	case websocket.TextMessage:
 		c.mu.Lock()
 		// json encoded, also write back JSON
 		c.useJSON = true
 		c.mu.Unlock()
+		if err := sutils.ValidateProtoJSONBounded(payload, msg.ProtoReflect().Descriptor(), c.messageSizeLimit); err != nil {
+			return msg, len(payload), err
+		}
 		err := protojson.Unmarshal(payload, msg)
 		return msg, len(payload), err
 	default:
