@@ -1283,6 +1283,17 @@ func TestSimulatedSpeakerUpdateBound(t *testing.T) {
 	require.Eventually(t, func() bool { return pending() == 0 }, 3*time.Second, 50*time.Millisecond)
 }
 
+func TestUnknownTracksDoNotCreateRoomNotifiers(t *testing.T) {
+	room := newRoomWithParticipants(t, testRoomOpts{})
+	sub := NewMockParticipant("sub", types.CurrentProtocol, false, false, room.LocalParticipantListener())
+	for i := 0; i < 1000; i++ {
+		id := livekit.TrackID(fmt.Sprintf("unknown-%d", i))
+		require.Nil(t, room.ResolveMediaTrackForSubscriber(sub, id).TrackChangedNotifier)
+		require.Nil(t, room.ResolveDataTrackForSubscriber(sub, id).TrackChangedNotifier)
+		require.Nil(t, room.trackManager.changedNotifier.GetNotifier(string(id)))
+	}
+}
+
 func TestHiddenParticipantDataBlobLookup(t *testing.T) {
 	room := newRoomWithParticipants(t, testRoomOpts{num: 1, numHidden: 1})
 	visible := room.GetParticipant("p0").(*typesfakes.FakeLocalParticipant)

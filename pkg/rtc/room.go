@@ -715,12 +715,11 @@ func (r *Room) ResolveMediaTrackForSubscriber(sub types.LocalParticipant, trackI
 	res := types.MediaResolverResult{}
 
 	info := r.trackManager.GetTrackInfo(trackID)
-	res.TrackChangedNotifier = r.trackManager.GetOrCreateTrackChangeNotifier(trackID)
-
 	if info == nil {
 		return res
 	}
 
+	res.TrackChangedNotifier = r.trackManager.GetOrCreateTrackChangeNotifier(trackID)
 	res.Track = info.Track
 	res.TrackRemovedNotifier = r.trackManager.GetOrCreateTrackRemoveNotifier(trackID)
 	res.PublisherIdentity = info.PublisherIdentity
@@ -739,12 +738,11 @@ func (r *Room) ResolveDataTrackForSubscriber(sub types.LocalParticipant, trackID
 	res := types.DataResolverResult{}
 
 	info := r.trackManager.GetDataTrackInfo(trackID)
-	res.TrackChangedNotifier = r.trackManager.GetOrCreateTrackChangeNotifier(trackID)
-
 	if info == nil {
 		return res
 	}
 
+	res.TrackChangedNotifier = r.trackManager.GetOrCreateTrackChangeNotifier(trackID)
 	res.DataTrack = info.DataTrack
 	res.TrackRemovedNotifier = r.trackManager.GetOrCreateTrackRemoveNotifier(trackID)
 	res.PublisherIdentity = info.PublisherIdentity
