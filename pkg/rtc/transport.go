@@ -1862,7 +1862,8 @@ func (t *PCTransport) HandleICETrickleSDPFragment(sdpFragment string) error {
 		return err
 	}
 
-	crd := t.pc.CurrentRemoteDescription()
+	// Unmarshal must not replace Pion's cached parse while it is in use.
+	crd := t.CurrentRemoteDescription()
 	if crd == nil {
 		t.params.Logger.Warnw("no remote description", nil)
 		return ErrNoRemoteDescription
@@ -1961,7 +1962,8 @@ func (t *PCTransport) HandleICERestartSDPFragment(sdpFragment string) (string, e
 		return "", err
 	}
 
-	crd := t.pc.CurrentRemoteDescription()
+	// Unmarshal must not replace Pion's cached parse while it is in use.
+	crd := t.CurrentRemoteDescription()
 	if crd == nil {
 		t.params.Logger.Warnw("no remote description", nil)
 		return "", ErrNoRemoteDescription

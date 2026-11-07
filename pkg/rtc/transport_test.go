@@ -1585,6 +1585,53 @@ func TestConcurrentOneShotICEFragments(t *testing.T) {
 	}
 }
 
+func TestOneShotICEFragmentsWithConcurrentPionCandidate(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
+			tr, offer := newOneShotMediaSectionsOffer(t, 1)
+			require.NoError(t, tr.HandleRemoteDescription(offer, 1))
+			_, _, err := tr.GetAnswer()
+			require.NoError(t, err)
+			ufrag, pwd, err := lksdp.ExtractICECredential(tr.RemoteOfferParsed())
+			require.NoError(t, err)
+			fragment := "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:" + tr.pc.GetTransceivers()[0].Mid() +
+				"\r\na=ice-ufrag:" + ufrag + "\r\na=ice-pwd:" + pwd + "\r\n"
+
+			// The ufrag extension makes Pion read its cached remote parse while
+			// the fragment handler parses the same description.
+			candidate := webrtc.ICECandidateInit{Candidate: "candidate:1 1 udp 2122260223 192.0.2.1 61764 typ host ufrag " + ufrag}
+			stop := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				for {
+					select {
+					case <-stop:
+						done <- nil
+						return
+					default:
+					}
+					if err := tr.pc.AddICECandidate(candidate); err != nil {
+						done <- err
+						return
+					}
+				}
+			}()
+			t.Cleanup(func() {
+				close(stop)
+				require.NoError(t, <-done)
+			})
+			for range 20 {
+				if restart {
+					_, err = tr.HandleICERestartSDPFragment(fragment)
+				} else {
+					err = tr.HandleICETrickleSDPFragment(fragment)
+				}
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestRemoteDescriptionQueueBound(t *testing.T) {
 	handler := &transportfakes.FakeHandler{}
 	tr, err := NewPCTransport(TransportParams{Config: &WebRTCConfig{}, Handler: handler})
