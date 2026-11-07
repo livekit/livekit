@@ -498,6 +498,14 @@ func (f *Front) bridge(w http.ResponseWriter, a *attempt, reg *Registration) bri
 	})
 	defer stop()
 
+	// Resolve automatic 100 Continue on this goroutine before any concurrent
+	// body read can trigger it while a worker informational response is relayed.
+	// Any Expect field is included: net/http also recognizes noncanonical
+	// values such as "100-continue x".
+	if len(a.req.Header.Values("Expect")) > 0 && bodyLength(a.req) != 0 {
+		writeInformationalHeader(w, http.StatusContinue)
+	}
+
 	// serialize the request into the stream concurrently with response reading:
 	// directions are independent (full duplex within the stream)
 	writeErrCh := make(chan error, 1)

@@ -243,10 +243,7 @@ func (a *attempt) readResponse(
 			base = h.Clone()
 		}
 		copyResponseHeaders(h, resp.Header)
-		rc := http.NewResponseController(w)
-		_ = rc.SetWriteDeadline(time.Now().Add(clientWriteTimeout))
-		w.WriteHeader(resp.StatusCode)
-		_ = rc.SetWriteDeadline(time.Time{})
+		writeInformationalHeader(w, resp.StatusCode)
 		clear(h)
 		maps.Copy(h, base)
 		a.committed = true
@@ -386,4 +383,21 @@ func (c *countingReader) Read(p []byte) (int, error) {
 		c.n.Add(int64(n))
 	}
 	return n, err
+}
+
+// Informational responses must reach net/http without wrappers treating them
+// as the final status. In particular negroni records any WriteHeader as written
+// and would suppress the worker's subsequent final response.
+func writeInformationalHeader(w http.ResponseWriter, status int) {
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(clientWriteTimeout))
+	for {
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			break
+		}
+		w = u.Unwrap()
+	}
+	w.WriteHeader(status)
+	_ = rc.SetWriteDeadline(time.Time{})
 }
