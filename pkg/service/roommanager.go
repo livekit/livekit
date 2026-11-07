@@ -81,6 +81,7 @@ type RoomManager struct {
 	router            routing.Router
 	roomAllocator     RoomAllocator
 	roomManagerServer rpc.TypedRoomManagerServer
+	whipService       *whipService
 	whipServer        rpc.WHIPServer[livekit.NodeID]
 	roomStore         ObjectStore
 	telemetry         telemetry.TelemetryService
@@ -163,6 +164,12 @@ func NewLocalRoomManager(
 		},
 	}
 
+	initialized := false
+	defer func() {
+		if !initialized {
+			r.cleanupOwnedResources()
+		}
+	}()
 	r.roomManagerServer, err = rpc.NewTypedRoomManagerServer(r, bus, rpc.WithServerLogger(logger.GetLogger()), middleware.WithServerMetrics(rpc.PSRPCMetricsObserver{}), psrpc.WithServerChannelSize(conf.PSRPC.BufferSize))
 	if err != nil {
 		return nil, err
@@ -175,6 +182,7 @@ func NewLocalRoomManager(
 	if err != nil {
 		return nil, err
 	}
+	r.whipService = whipService
 	r.whipServer, err = rpc.NewWHIPServer[livekit.NodeID](whipService, bus, rpc.WithDefaultServerOptions(conf.PSRPC, logger.GetLogger()))
 	if err != nil {
 		return nil, err
@@ -183,7 +191,32 @@ func NewLocalRoomManager(
 		return nil, err
 	}
 
+	initialized = true
 	return r, nil
+}
+
+// cleanupOwnedResources releases the resources NewLocalRoomManager creates. It
+// runs from Stop and when the constructor fails part way, so each field may be
+// nil. Passed-in dependencies, such as the message bus, belong to the caller.
+func (r *RoomManager) cleanupOwnedResources() {
+	if r.whipServer != nil {
+		r.whipServer.Kill()
+	}
+	if r.whipService != nil {
+		r.whipService.ingressRpcCli.Close()
+	}
+	if r.roomManagerServer != nil {
+		r.roomManagerServer.Kill()
+	}
+	if r.rtcConfig != nil {
+		if r.rtcConfig.UDPMux != nil {
+			_ = r.rtcConfig.UDPMux.Close()
+		}
+		if r.rtcConfig.TCPMuxListener != nil {
+			_ = r.rtcConfig.TCPMuxListener.Close()
+		}
+	}
+	r.iceConfigCache.Stop()
 }
 
 func (r *RoomManager) GetRoom(_ context.Context, roomName livekit.RoomName) *rtc.Room {
@@ -253,24 +286,13 @@ func (r *RoomManager) Stop() {
 		room.Close(types.RoomCloseReasonServerShutdown)
 	}
 
-	r.roomManagerServer.Kill()
-	r.whipServer.Kill()
 	r.roomServers.Kill()
 	r.agentDispatchServers.Kill()
 	r.participantServers.Kill()
 	r.httpSignalParticipantServers.Kill()
 	r.whipParticipantServers.Kill()
 
-	if r.rtcConfig != nil {
-		if r.rtcConfig.UDPMux != nil {
-			_ = r.rtcConfig.UDPMux.Close()
-		}
-		if r.rtcConfig.TCPMuxListener != nil {
-			_ = r.rtcConfig.TCPMuxListener.Close()
-		}
-	}
-
-	r.iceConfigCache.Stop()
+	r.cleanupOwnedResources()
 
 	if r.forwardStats != nil {
 		r.forwardStats.Stop()
