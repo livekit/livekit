@@ -243,7 +243,10 @@ func (a *attempt) readResponse(
 			base = h.Clone()
 		}
 		copyResponseHeaders(h, resp.Header)
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Now().Add(clientWriteTimeout))
 		w.WriteHeader(resp.StatusCode)
+		_ = rc.SetWriteDeadline(time.Time{})
 		clear(h)
 		maps.Copy(h, base)
 		a.committed = true

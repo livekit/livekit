@@ -48,6 +48,7 @@ const (
 	// (SSE, long streams) are unbounded; the head never legitimately takes this
 	// long.
 	responseHeadTimeout = 90 * time.Second
+	clientWriteTimeout  = 10 * time.Second
 	workerStreamTimeout = 10 * time.Second
 
 	// maxAttempts bounds worker retries per request
@@ -554,11 +555,18 @@ func (f *Front) bridge(w http.ResponseWriter, a *attempt, reg *Registration) bri
 	for {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
-			if _, werr := w.Write(buf[:n]); werr != nil {
+			_ = rc.SetWriteDeadline(time.Now().Add(clientWriteTimeout))
+			_, werr := w.Write(buf[:n])
+			if werr == nil {
+				if err := rc.Flush(); !errors.Is(err, http.ErrNotSupported) {
+					werr = err
+				}
+			}
+			_ = rc.SetWriteDeadline(time.Time{})
+			if werr != nil {
 				stream.Reset(livekit.AgentHttp_HSR_ABORT, "client write failed")
 				return bridgeDone
 			}
-			_ = rc.Flush()
 		}
 		if rerr == io.EOF {
 			break

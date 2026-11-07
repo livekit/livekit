@@ -4,6 +4,7 @@ package endpoint
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -456,4 +457,38 @@ func TestWorkerStreamAdmissionHasADeadline(t *testing.T) {
 	require.Equal(t, bridgeRetry, f.bridge(httptest.NewRecorder(), a, reg))
 	require.Greater(t, s.remaining, time.Duration(0))
 	require.LessOrEqual(t, s.remaining, workerStreamTimeout)
+}
+
+type deadlineResponseWriter struct {
+	*httptest.ResponseRecorder
+	deadline  time.Time
+	unbounded bool
+}
+
+func (w *deadlineResponseWriter) SetWriteDeadline(d time.Time) error { w.deadline = d; return nil }
+
+func (w *deadlineResponseWriter) Write(p []byte) (int, error) {
+	if w.deadline.IsZero() {
+		w.unbounded = true
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestClientResponseWritesHaveIdleDeadlines(t *testing.T) {
+	scope := NewScope(logger.GetLogger())
+	reg := NewRegistry()
+	m, err := ParseManifest([]*livekit.AgentHttp_AgentEndpoint{{Path: "/stream", Methods: []string{"GET"}, Public: true}})
+	require.NoError(t, err)
+	session := &scriptedSession{script: func(r io.Reader, w *workerSide) {
+		defer w.Close()
+		drainRequest(r)
+		w.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+	}}
+	reg.Register(scope, NewRegistration(RegistrationParams{WorkerID: "w", Manifest: m, Session: session}))
+	f := NewFront(FrontParams{ResolveAccess: grantedTo(scope), Logger: logger.GetLogger()})
+	w := &deadlineResponseWriter{ResponseRecorder: httptest.NewRecorder()}
+	f.ServeHTTP(w, httptest.NewRequest(http.MethodGet, PathPrefix+"a/d/stream", nil))
+	require.Equal(t, "ok", w.Body.String())
+	require.False(t, w.unbounded, "every potentially blocking client write must be deadlined")
+	require.True(t, w.deadline.IsZero(), "clear deadlines so idle SSE does not expire")
 }
