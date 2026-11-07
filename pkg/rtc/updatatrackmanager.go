@@ -25,6 +25,9 @@ import (
 	"github.com/livekit/protocol/logger"
 )
 
+// Bound publisher state and the number of permission notifications per update.
+const maxPublishedDataTracks = 20
+
 type UpDataTrackManagerParams struct {
 	Logger      logger.Logger
 	Participant types.Participant
@@ -65,12 +68,34 @@ func (u *UpDataTrackManager) Close() {
 	}
 }
 
-func (u *UpDataTrackManager) AddPublishedDataTrack(dt types.DataTrack) {
+func (u *UpDataTrackManager) AddPublishedDataTrack(dt types.DataTrack) livekit.RequestResponse_Reason {
 	u.lock.Lock()
+	reason := livekit.RequestResponse_OK
+	switch {
+	case u.closed:
+		reason = livekit.RequestResponse_NOT_ALLOWED
+	case u.dataTracks[dt.PubHandle()] != nil:
+		reason = livekit.RequestResponse_DUPLICATE_HANDLE
+	case len(u.dataTracks) >= maxPublishedDataTracks:
+		reason = livekit.RequestResponse_LIMIT_EXCEEDED
+	default:
+		for _, existing := range u.dataTracks {
+			if existing.Name() == dt.Name() {
+				reason = livekit.RequestResponse_DUPLICATE_NAME
+				break
+			}
+		}
+	}
+	if reason != livekit.RequestResponse_OK {
+		u.lock.Unlock()
+		dt.Close()
+		return reason
+	}
 	u.dataTracks[dt.PubHandle()] = dt
 	u.lock.Unlock()
 
 	u.params.Participant.GetParticipantListener().OnDataTrackPublished(u.params.Participant, dt)
+	return livekit.RequestResponse_OK
 }
 
 func (u *UpDataTrackManager) RemovePublishedDataTrack(dt types.DataTrack) {

@@ -134,7 +134,17 @@ func (p *ParticipantImpl) HandlePublishDataTrackRequest(req *livekit.PublishData
 		dti,
 	)
 
-	p.UpDataTrackManager.AddPublishedDataTrack(dt)
+	if reason := p.UpDataTrackManager.AddPublishedDataTrack(dt); reason != livekit.RequestResponse_OK {
+		p.pubLogger.Warnw("cannot publish data track", nil, "req", logger.Proto(req), "reason", reason)
+		p.sendRequestResponse(&livekit.RequestResponse{
+			Reason:  reason,
+			Message: "cannot publish data track",
+			Request: &livekit.RequestResponse_PublishDataTrack{
+				PublishDataTrack: proto.CloneOf(req),
+			},
+		})
+		return
+	}
 
 	p.sendPublishDataTrackResponse(dti)
 
