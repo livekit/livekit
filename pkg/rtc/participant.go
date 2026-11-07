@@ -1451,6 +1451,17 @@ var MaxTrackSource = sutils.EnumBound[livekit.TrackSource](livekit.TrackSource_n
 // AddTrack is called when client intends to publish track.
 // records track details and lets client know it's ok to proceed
 func (p *ParticipantImpl) AddTrack(req *livekit.AddTrackRequest) {
+	if !validAddTrackRequest(req) {
+		p.pubLogger.Warnw("track description exceeds limits", nil, "trackID", req.Sid, "size", proto.Size(req))
+		p.sendRequestResponse(&livekit.RequestResponse{
+			Reason:  livekit.RequestResponse_INVALID_REQUEST,
+			Message: "track description exceeds limits",
+			Request: &livekit.RequestResponse_AddTrack{
+				AddTrack: proto.CloneOf(req),
+			},
+		})
+		return
+	}
 	p.params.Logger.Debugw("add track request", "trackID", req.Cid, "request", logger.Proto(req))
 	// keep sources from newer clients, but bound them for metric labels
 	if req.Source < 0 || req.Source >= MaxTrackSource {
@@ -5094,6 +5105,21 @@ func (p *ParticipantImpl) PerformRpc(req *livekit.PerformRpcRequest, resultCh ch
 
 func (p *ParticipantImpl) IsWarpEnabled() bool {
 	return p.params.EnableWarp
+}
+
+// validAddTrackRequest bounds the track description retained for the lifetime of a publication.
+func validAddTrackRequest(req *livekit.AddTrackRequest) bool {
+	if proto.Size(req) > 16*1024 ||
+		len(req.Cid) > 256 || len(req.Sid) > 256 || len(req.Name) > 256 || len(req.Stream) > 256 ||
+		len(req.Layers) > 3 || len(req.SimulcastCodecs) > 4 {
+		return false
+	}
+	for _, codec := range req.SimulcastCodecs {
+		if len(codec.Cid) > 256 || len(codec.Codec) > 256 || len(codec.Layers) > 3 {
+			return false
+		}
+	}
+	return true
 }
 
 func validMediaTrackCodec(kind webrtc.RTPCodecType, params webrtc.RTPParameters, codec webrtc.RTPCodecParameters) bool {

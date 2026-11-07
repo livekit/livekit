@@ -30,6 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/twitchtv/twirp"
 	"go.uber.org/atomic"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
@@ -2330,6 +2331,20 @@ func TestJoiningReliablePacketsRespectDestinationSIDs(t *testing.T) {
 	require.EqualValues(t, 2, p.reliableDataInfo.joiningMessageLastWrittenSeqs["broadcast"])
 	require.EqualValues(t, 3, p.reliableDataInfo.joiningMessageLastWrittenSeqs["sid-match"])
 	require.EqualValues(t, 4, p.reliableDataInfo.joiningMessageLastWrittenSeqs["identity-match"])
+}
+
+func TestAddTrackDescriptionLimits(t *testing.T) {
+	good := &livekit.AddTrackRequest{Cid: "cid", Type: livekit.TrackType_VIDEO, Source: livekit.TrackSource_CAMERA, Name: strings.Repeat("a", 256), Stream: "camera", Layers: []*livekit.VideoLayer{{Quality: livekit.VideoQuality_HIGH}}}
+	require.True(t, validAddTrackRequest(good))
+	bad := proto.CloneOf(good)
+	bad.Name += "x"
+	require.False(t, validAddTrackRequest(bad))
+	bad = proto.CloneOf(good)
+	bad.Layers = make([]*livekit.VideoLayer, 4)
+	require.False(t, validAddTrackRequest(bad))
+	bad = proto.CloneOf(good)
+	bad.Layers[0].ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, 100, protowire.BytesType), make([]byte, 17*1024)))
+	require.False(t, validAddTrackRequest(bad), "unknown retained fields count toward the description cap")
 }
 
 func TestMediaTrackRequiresNegotiatedCodecAndKind(t *testing.T) {

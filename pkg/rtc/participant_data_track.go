@@ -66,6 +66,18 @@ func (p *ParticipantImpl) HandlePublishDataTrackRequest(req *livekit.PublishData
 		return
 	}
 
+	if proto.Size(req) > 4096 || len(req.GetSchema().GetName()) > 256 {
+		p.pubLogger.Warnw("data track description exceeds limits", nil, "pubHandle", req.PubHandle, "size", proto.Size(req))
+		p.sendRequestResponse(&livekit.RequestResponse{
+			Reason:  livekit.RequestResponse_INVALID_REQUEST,
+			Message: "data track description exceeds limits",
+			Request: &livekit.RequestResponse_PublishDataTrack{
+				PublishDataTrack: proto.CloneOf(req),
+			},
+		})
+		return
+	}
+
 	if !p.params.LimitConfig.CheckDataTrackFrameEncoding(req.FrameEncoding) ||
 		!p.params.LimitConfig.CheckDataTrackSchemaID(req.Schema) {
 		p.pubLogger.Warnw("invalid encoding identifier", nil, "req", logger.Proto(req))
