@@ -1634,6 +1634,9 @@ func (r *Room) updateProto() *livekit.Room {
 	room.NumPublishers = 0
 	room.NumParticipants = 0
 	for _, p := range r.GetParticipants() {
+		if p.Hidden() {
+			continue
+		}
 		if !p.IsDependent() {
 			room.NumParticipants++
 		}

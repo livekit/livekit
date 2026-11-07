@@ -1283,6 +1283,17 @@ func TestSimulatedSpeakerUpdateBound(t *testing.T) {
 	require.Eventually(t, func() bool { return pending() == 0 }, 3*time.Second, 50*time.Millisecond)
 }
 
+func TestHiddenParticipantCounts(t *testing.T) {
+	room := newRoomWithParticipants(t, testRoomOpts{num: 1, numHidden: 1})
+	visible := room.GetParticipant("p0").(*typesfakes.FakeLocalParticipant)
+	hidden := room.GetParticipant("p1").(*typesfakes.FakeLocalParticipant)
+	visible.IsPublisherReturns(true)
+	hidden.IsPublisherReturns(true)
+	info := room.updateProto()
+	require.EqualValues(t, 1, info.NumParticipants)
+	require.EqualValues(t, 1, info.NumPublishers)
+}
+
 func TestUnknownTracksDoNotCreateRoomNotifiers(t *testing.T) {
 	room := newRoomWithParticipants(t, testRoomOpts{})
 	sub := NewMockParticipant("sub", types.CurrentProtocol, false, false, room.LocalParticipantListener())
