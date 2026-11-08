@@ -988,9 +988,10 @@ func TestRoomUpdate(t *testing.T) {
 		p2 := NewMockParticipant("p2", types.CurrentProtocol, false, false, rm.LocalParticipantListener())
 		require.NoError(t, rm.Join(p2, nil, nil, iceServersForRoom))
 
-		// p1 should have received an update
-		time.Sleep(2 * defaultDelay)
-		require.LessOrEqual(t, 1, p1.SendRoomUpdateCallCount())
+		// Wait for the asynchronous room-update callback.
+		require.Eventually(t, func() bool {
+			return p1.SendRoomUpdateCallCount() >= 1
+		}, time.Second, time.Millisecond)
 		require.EqualValues(t, 2, p1.SendRoomUpdateArgsForCall(p1.SendRoomUpdateCallCount()-1).NumParticipants)
 	})
 
