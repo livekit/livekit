@@ -253,6 +253,27 @@ func TestMarshalLogObject(t *testing.T) {
 	require.NoError(t, nilRouter.MarshalLogObject(zapcore.NewMapObjectEncoder()))
 }
 
+func TestMatcherBudgetsRescansAndUnambiguousSubtrees(t *testing.T) {
+	var tail strings.Builder
+	for i := 0; i < 100; i++ {
+		fmt.Fprintf(&tail, "/{p%d}", i)
+	}
+	for _, tc := range []struct{ tpl, path string }{
+		{"/{a}{b}{c}" + tail.String() + "/never", "/" + strings.Repeat("x", 450) + strings.Repeat("/1", 100) + "/wrong"},
+		{"/reports/{a}-{b}-{c}/{page:int}", "/reports/" + strings.Repeat("1-", 225) + "1/" + strings.Repeat("1", 7000) + "x"},
+		{"/price/{amount:float}{b}{c}.json", "/price/" + strings.Repeat("1", 8000) + ".wrong"},
+	} {
+		r, _ := build(t, get(tc.tpl))
+		_, res := r.Match(tc.path, mGET)
+		require.Equal(t, ResultOverBudget, res, tc.tpl)
+	}
+
+	// a long path through many unambiguous params stays within budget
+	r, _ := build(t, get(tail.String()))
+	_, res := r.Match(strings.Repeat("/"+strings.Repeat("x", 80), 100), mGET)
+	require.Equal(t, ResultFull, res)
+}
+
 func TestAdjacentParamsRequireWholeUnicodeCharacters(t *testing.T) {
 	for _, first := range []string{"str", "path"} {
 		tpl := "/files/{a:" + first + "}{b}"
@@ -264,4 +285,15 @@ func TestAdjacentParamsRequireWholeUnicodeCharacters(t *testing.T) {
 			require.Equal(t, want, got, path)
 		}
 	}
+}
+
+func TestMatcherBudgetPreservesFallbackAfterLiteralFastRejects(t *testing.T) {
+	r, o := build(t, get("/files/{name}.manifest.json", "/files/{name}"))
+	path := "/files/" + strings.Repeat("x", 7000)
+	want, wantRes := o.match(path, mGET)
+	require.Equal(t, ResultFull, wantRes)
+
+	got, res := r.Match(path, mGET)
+	require.Equal(t, wantRes, res)
+	require.Equal(t, want, got)
 }

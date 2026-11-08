@@ -73,13 +73,10 @@ func (k kind) next(s string, prev int) int {
 	case kindFloat:
 		// the integer part is a digit run from the head, so a '.' can only sit
 		// at its end: viable runs are 1..d and d+1+1..d+1+f, never d+1
-		d := digitRun(s)
-		switch {
-		case prev > d+2:
-			return prev - 1
-		case prev == d+2:
-			return d
-		case prev > 1:
+		if prev > 1 {
+			if s[prev-2] == '.' {
+				return prev - 2
+			}
 			return prev - 1
 		}
 	case kindUUID:
