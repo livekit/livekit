@@ -348,6 +348,9 @@ type TransportParams struct {
 
 	EnableDataTracks bool
 	EnableWarp       bool
+
+	// Shared by the publisher and subscriber transports of one participant.
+	bufferFactoryOverflowOnce *sync.Once
 }
 
 func newPeerConnection(
@@ -587,6 +590,9 @@ func NewPCTransport(params TransportParams) (*PCTransport, error) {
 	if params.Logger == nil {
 		params.Logger = logger.GetLogger()
 	}
+	if params.bufferFactoryOverflowOnce == nil {
+		params.bufferFactoryOverflowOnce = &sync.Once{}
+	}
 	t := &PCTransport{
 		params:             params,
 		debouncedNegotiate: sfuutils.NewDebouncer(negotiationFrequency),
@@ -656,6 +662,12 @@ func NewPCTransport(params TransportParams) (*PCTransport, error) {
 		if bwe != nil {
 			t.streamAllocator.SetSendSideBWEInterceptor(bwe)
 		}
+	}
+
+	if params.Config.BufferFactory != nil {
+		// Factory callbacks run asynchronously once per owner, outside the
+		// factory lock and Pion callbacks, so cleanup can re-enter either.
+		params.Config.BufferFactory.OnOverflow(t.onBufferFactoryOverflow)
 	}
 
 	t.eventsQueue.Start()
@@ -3258,6 +3270,13 @@ func (t *PCTransport) failOnLimit(reason string) {
 	if !t.limitFailed.Swap(true) {
 		go t.onNegotiationFailed(true, reason)
 	}
+}
+
+func (t *PCTransport) onBufferFactoryOverflow() {
+	t.params.bufferFactoryOverflowOnce.Do(func() {
+		t.params.Logger.Warnw("RTP/RTCP stream limit exceeded", nil)
+		t.params.Handler.OnNegotiationFailed()
+	})
 }
 
 func (t *PCTransport) onNegotiationFailed(warning bool, reason string) {

@@ -25,9 +25,12 @@ import (
 	"github.com/pion/dtls/v4/pkg/protocol/handshake"
 	"github.com/pion/sdp/v3"
 	"github.com/pion/stun/v4"
+	"github.com/pion/transport/v5/packetio"
 	"github.com/pion/webrtc/v4"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/livekit-server/pkg/rtc/transport"
@@ -37,6 +40,8 @@ import (
 	"github.com/livekit/livekit-server/pkg/testutils"
 	"github.com/livekit/protocol/codecs/mime"
 	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/logger"
+	"github.com/livekit/protocol/logger/zaputil"
 	lksdp "github.com/livekit/protocol/sdp"
 )
 
@@ -1584,6 +1589,66 @@ func TestConcurrentOneShotICEFragments(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		require.NoError(t, err)
+	}
+}
+
+func TestBufferFactoryOverflowClosesOwningTransport(t *testing.T) {
+	factory := buffer.NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()
+	handler := &transportfakes.FakeHandler{}
+	tr, err := NewPCTransport(TransportParams{Config: &WebRTCConfig{BufferFactory: factory}, Handler: handler})
+	require.NoError(t, err)
+	defer tr.Close()
+	handler.OnNegotiationFailedCalls(func() { tr.Close() })
+	for i := range limits.MaxMediaBuffers + 1 {
+		factory.GetOrNew(packetio.RTCPBufferPacket, uint32(i))
+	}
+	require.Eventually(t, func() bool { return tr.pc.ConnectionState() == webrtc.PeerConnectionStateClosed }, time.Second, time.Millisecond)
+	require.Equal(t, 1, handler.OnNegotiationFailedCallCount())
+}
+
+func TestBufferFactoryOverflowNotifiesOnceWithoutSDPs(t *testing.T) {
+	for _, mode := range []string{"standalone", "dual", "single", "one-shot"} {
+		t.Run(mode, func(t *testing.T) {
+			core, logs := observer.New(zapcore.WarnLevel)
+			lgr, err := logger.NewZapLogger(&logger.Config{Level: "warn"}, logger.WithTee(zaputil.NewTee(func(zapcore.LevelEnabler) zapcore.Core { return core })))
+			require.NoError(t, err)
+			conf := &WebRTCConfig{}
+			conf.SetBufferFactory(buffer.NewFactoryOfBufferFactory(500, 200).CreateBufferFactory())
+			publisherHandler := &transportfakes.FakeHandler{}
+			subscriberHandler := &transportfakes.FakeHandler{}
+			var transports []*PCTransport
+			if mode == "standalone" {
+				tr, err := NewPCTransport(TransportParams{Config: conf, Handler: publisherHandler, Logger: lgr})
+				require.NoError(t, err)
+				defer tr.Close()
+				transports = append(transports, tr)
+			} else {
+				manager, err := NewTransportManager(TransportManagerParams{
+					Config: conf, Logger: lgr,
+					PublisherHandler: publisherHandler, SubscriberHandler: subscriberHandler,
+					UseSinglePeerConnection: mode == "single", UseOneShotSignallingMode: mode == "one-shot",
+				})
+				require.NoError(t, err)
+				defer manager.Close()
+				transports = append(transports, manager.publisher)
+				if manager.subscriber != nil {
+					transports = append(transports, manager.subscriber)
+				}
+			}
+
+			// Factory callbacks for both owners may run at the same time.
+			var wg sync.WaitGroup
+			for _, tr := range transports {
+				wg.Go(tr.onBufferFactoryOverflow)
+			}
+			wg.Wait()
+			require.Equal(t, 1, publisherHandler.OnNegotiationFailedCallCount()+subscriberHandler.OnNegotiationFailedCallCount())
+			entries := logs.All()
+			require.Len(t, entries, 1)
+			for _, key := range []string{"localCurrent", "localPending", "remoteCurrent", "remotePending"} {
+				require.NotContains(t, entries[0].ContextMap(), key)
+			}
+		})
 	}
 }
 

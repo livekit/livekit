@@ -14,9 +14,9 @@
 
 package limits
 
-// Bounds on remote session descriptions and ICE candidates. A description or
-// fragment over a bound is rejected. Trickled candidates over MaxICECandidates
-// are ignored.
+// Bounds on remote session descriptions, ICE candidates, and media buffers.
+// Descriptions and fragments over a bound are rejected. Trickled candidates
+// over MaxICECandidates are ignored.
 const (
 	// MaxRemoteSDPSize bounds a remote SDP, an ICE fragment, and the SDP that
 	// results when a fragment is applied.
@@ -24,6 +24,13 @@ const (
 
 	// MaxSDPMediaSections bounds media sections in a remote description.
 	MaxSDPMediaSections = 1028
+
+	// MaxMediaBuffers bounds RTP and RTCP buffers in a participant's shared buffer
+	// factory. It allows 4 buffers per media section: two subscriber RTCP readers
+	// (primary and RTX) and a publisher RTP/RTCP pair. Over the bound, all
+	// transports that share the factory are closed, because SRTP also keeps state
+	// for unknown SSRCs.
+	MaxMediaBuffers = MaxSDPMediaSections * 4
 
 	// MaxSDPFormats bounds payload formats in one media section.
 	MaxSDPFormats = 128
