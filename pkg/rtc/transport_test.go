@@ -33,6 +33,7 @@ import (
 	"github.com/livekit/livekit-server/pkg/rtc/transport"
 	"github.com/livekit/livekit-server/pkg/rtc/transport/transportfakes"
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
+	"github.com/livekit/livekit-server/pkg/sfu/datachannel"
 	"github.com/livekit/livekit-server/pkg/testutils"
 	"github.com/livekit/protocol/codecs/mime"
 	"github.com/livekit/protocol/livekit"
@@ -1760,4 +1761,16 @@ func TestRejectedDataTrackChannelsReleaseAdmissionSlots(t *testing.T) {
 
 	time.Sleep(200 * time.Millisecond)
 	require.Zero(t, handlerB.OnNegotiationFailedCallCount(), "transport failed after %d sequential rejected data track channels", limits.MaxRemoteDataChannels+8)
+}
+
+func TestDataChannelBufferLimitFailsConnection(t *testing.T) {
+	handler := &transportfakes.FakeHandler{}
+	tr, err := NewPCTransport(TransportParams{Config: &WebRTCConfig{}, Handler: handler})
+	require.NoError(t, err)
+	defer tr.Close()
+	dc, err := tr.pc.CreateDataChannel(ReliableDataChannel, nil)
+	require.NoError(t, err)
+	writer := datachannel.NewDataChannelWriterReliable(dc, nil, 0)
+	require.ErrorIs(t, tr.sendDataMessage(writer, make([]byte, limits.MaxDataChannelBufferedAmount+1)), ErrDataChannelBufferFull)
+	require.Eventually(t, func() bool { return handler.OnNegotiationFailedCallCount() == 1 }, time.Second, time.Millisecond)
 }

@@ -1639,7 +1639,12 @@ func (t *PCTransport) sendDataMessage(dc *datachannel.DataChannelWriter[*webrtc.
 	if t.params.DatachannelSlowThreshold == 0 && t.params.DataChannelMaxBufferedAmount > 0 && dc.BufferedAmountGetter().BufferedAmount() > t.params.DataChannelMaxBufferedAmount {
 		return ErrDataChannelBufferFull
 	}
-	_, err := dc.Write(data)
+	_, err := dc.WriteWithBufferLimit(data, limits.MaxDataChannelBufferedAmount)
+	if errors.Is(err, datachannel.ErrDataChannelBufferFull) {
+		// fail the connection instead of silently dropping reliable data
+		t.failOnLimit("data channel send buffer limit exceeded")
+		return ErrDataChannelBufferFull
+	}
 	return err
 }
 

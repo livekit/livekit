@@ -45,4 +45,10 @@ const (
 	// MaxRemoteDataChannels bounds data channels that the remote peer has open
 	// at one time.
 	MaxRemoteDataChannels = 32
+
+	// MaxDataChannelBufferedAmount bounds bytes queued to send on one data
+	// channel. It applies even when the configurable
+	// rtc.data_channel_max_buffered_amount is not set. The server fails the
+	// transport instead of dropping reliable data.
+	MaxDataChannelBufferedAmount = 16 * 1024 * 1024
 )

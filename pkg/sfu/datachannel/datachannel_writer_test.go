@@ -57,6 +57,73 @@ func TestDataChannelWriter_NoSlowThreshold(t *testing.T) {
 	require.Equal(t, 0, n)
 }
 
+func TestDataChannelWriterConcurrentBufferLimit(t *testing.T) {
+	raw := &gatedDataChannelWriter{
+		entered: make(chan struct{}, 2),
+		release: make(chan struct{}),
+	}
+	raw.buffered.Store(7)
+	w := NewDataChannelWriterReliable(raw, raw, 0)
+	results := make(chan error, 2)
+	write := func() {
+		_, err := w.WriteWithBufferLimit([]byte("xxx"), 10)
+		results <- err
+	}
+	go write()
+	<-raw.entered
+	otherRaw := newMockDataChannelWriter()
+	other := NewDataChannelWriterReliable(otherRaw, otherRaw, 0)
+	otherDone := make(chan error, 1)
+	go func() {
+		_, err := other.WriteWithBufferLimit([]byte("xx"), 10)
+		otherDone <- err
+	}()
+	select {
+	case err := <-otherDone:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		close(raw.release)
+		t.Fatal("blocked write held up another data channel")
+	}
+	go write()
+
+	// Give the second write a chance to reach the raw channel while the first is blocked.
+	select {
+	case <-raw.entered:
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(raw.release)
+	accepted, rejected := 0, 0
+	for range 2 {
+		err := <-results
+		if err == nil {
+			accepted++
+		} else {
+			require.ErrorIs(t, err, ErrDataChannelBufferFull)
+			rejected++
+		}
+	}
+	require.Equal(t, 1, accepted)
+	require.Equal(t, 1, rejected)
+	require.EqualValues(t, 10, raw.BufferedAmount())
+}
+
+type gatedDataChannelWriter struct {
+	datachannel.ReadWriteCloserDeadliner
+	buffered atomic.Uint64
+	entered  chan struct{}
+	release  chan struct{}
+}
+
+func (w *gatedDataChannelWriter) BufferedAmount() uint64           { return w.buffered.Load() }
+func (w *gatedDataChannelWriter) SetWriteDeadline(time.Time) error { return nil }
+func (w *gatedDataChannelWriter) Write(p []byte) (int, error) {
+	w.entered <- struct{}{}
+	<-w.release
+	w.buffered.Add(uint64(len(p)))
+	return len(p), nil
+}
+
 func TestDataChannelWriter_Unreliable(t *testing.T) {
 	mockDC := newMockLossyDataChannelWriter(8192)
 	w := NewDataChannelWriterUnreliable(mockDC, mockDC, 100*time.Millisecond, 2000)
