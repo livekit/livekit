@@ -29,6 +29,7 @@ import (
 
 	"github.com/livekit/protocol/auth/authfakes"
 	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/utils"
 	"github.com/livekit/protocol/webhook"
 
 	"github.com/livekit/livekit-server/version"
@@ -1284,6 +1285,30 @@ func TestSimulatedSpeakerUpdateBound(t *testing.T) {
 	require.Eventually(t, func() bool { return pending() == 0 }, 3*time.Second, 50*time.Millisecond)
 }
 
+func TestPublisherUpdatesThrottled(t *testing.T) {
+	rm := newRoomWithParticipants(t, testRoomOpts{num: 2})
+	pub := rm.GetParticipant("p0").(*typesfakes.FakeLocalParticipant)
+	sub := rm.GetParticipant("p1").(*typesfakes.FakeLocalParticipant)
+	time.Sleep(2 * publisherUpdateInterval)
+	base := sub.SendParticipantUpdateCallCount()
+
+	// first update is sent right away, the rest are coalesced into one
+	for range 3 {
+		rm.broadcastParticipantState(pub, broadcastOptions{skipSource: true})
+	}
+	require.Equal(t, base+1, sub.SendParticipantUpdateCallCount())
+	require.Eventually(t, func() bool {
+		return sub.SendParticipantUpdateCallCount() == base+2
+	}, time.Second, 10*time.Millisecond)
+
+	// disconnect is not throttled
+	pi := proto.Clone(pub.ToProto()).(*livekit.ParticipantInfo)
+	pi.State = livekit.ParticipantInfo_DISCONNECTED
+	pub.ToProtoReturns(pi)
+	rm.broadcastParticipantState(pub, broadcastOptions{skipSource: true})
+	require.Equal(t, base+3, sub.SendParticipantUpdateCallCount())
+}
+
 func TestReplacedParticipantStateIsIgnored(t *testing.T) {
 	room := newRoomWithParticipants(t, testRoomOpts{num: 1})
 	var changed []types.Participant
@@ -1383,4 +1408,86 @@ func TestJoinWatchdogRegistersCloseCleanup(t *testing.T) {
 		}
 	}
 	require.True(t, found, "join watchdog must register participant close cleanup")
+}
+
+func TestPublisherFlushRespectsEachPublisherDeadline(t *testing.T) {
+	a := NewMockParticipant("a", types.CurrentProtocol, false, true, nil)
+	b := NewMockParticipant("b", types.CurrentProtocol, false, true, nil)
+	sub := NewMockParticipant("sub", types.CurrentProtocol, false, false, nil)
+	bNext := proto.CloneOf(b.ToProto())
+	bNext.Version++
+	type delivery struct {
+		at   time.Time
+		info *livekit.ParticipantInfo
+	}
+	sentB := make(chan delivery, 1)
+	sub.SendParticipantUpdateCalls(func(updates []*livekit.ParticipantInfo) error {
+		for _, pi := range updates {
+			if pi.Identity == "b" {
+				sentB <- delivery{at: time.Now(), info: pi}
+			}
+		}
+		return nil
+	})
+	room := &Room{
+		participants: map[livekit.ParticipantIdentity]types.LocalParticipant{"a": a, "b": b, "sub": sub},
+		batchedUpdates: map[livekit.ParticipantIdentity]*ParticipantUpdate{
+			"a": {ParticipantInfo: a.ToProto()},
+			"b": {ParticipantInfo: bNext},
+		},
+		publisherUpdatesSentAt: map[livekit.ParticipantIdentity]time.Time{
+			"a": time.Now().Add(-2 * publisherUpdateInterval),
+		},
+		publisherUpdatesFlushQueued: true,
+	}
+	// A is due, while B must remain queued until its own deadline.
+	lastSentB := time.Now()
+	room.publisherUpdatesSentAt["b"] = lastSentB
+	room.flushPublisherUpdates()
+	select {
+	case sent := <-sentB:
+		require.GreaterOrEqual(t, sent.at.Sub(lastSentB), publisherUpdateInterval)
+		require.Equal(t, bNext, sent.info)
+	case <-time.After(2 * time.Second):
+		t.Fatal("publisher B was not flushed")
+	}
+	room.batchedUpdatesMu.Lock()
+	queued := len(room.batchedUpdates)
+	room.batchedUpdatesMu.Unlock()
+	require.Zero(t, queued)
+}
+
+func TestSubscriberBatchDoesNotFlushPublisherEarly(t *testing.T) {
+	pub := NewMockParticipant("pub", types.CurrentProtocol, false, true, nil)
+	sub := NewMockParticipant("sub", types.CurrentProtocol, false, false, nil)
+	room := &Room{
+		participants: map[livekit.ParticipantIdentity]types.LocalParticipant{"pub": pub, "sub": sub},
+		batchedUpdates: map[livekit.ParticipantIdentity]*ParticipantUpdate{
+			"pub": {ParticipantInfo: pub.ToProto()},
+			"sub": {ParticipantInfo: sub.ToProto()},
+		},
+		closed:     make(chan struct{}),
+		protoProxy: utils.NewProtoProxy(0, func() *livekit.Room { return &livekit.Room{} }),
+	}
+	defer room.protoProxy.Stop()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		room.changeUpdateWorker()
+	}()
+	defer func() {
+		close(room.closed)
+		<-done
+	}()
+	// The subscriber batch must leave all publisher entries to their timer.
+	require.Eventually(t, func() bool {
+		return sub.SendParticipantUpdateCallCount() != 0
+	}, 2*subscriberUpdateInterval, 10*time.Millisecond)
+	require.Equal(t, []*livekit.ParticipantInfo{sub.ToProto()}, sub.SendParticipantUpdateArgsForCall(0))
+	room.batchedUpdatesMu.Lock()
+	_, publisherQueued := room.batchedUpdates["pub"]
+	_, subscriberQueued := room.batchedUpdates["sub"]
+	room.batchedUpdatesMu.Unlock()
+	require.True(t, publisherQueued)
+	require.False(t, subscriberQueued)
 }

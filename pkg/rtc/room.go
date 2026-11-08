@@ -62,6 +62,8 @@ const (
 
 	dataMessageCacheTTL  = 10 * time.Second
 	dataMessageCacheSize = 100_000
+
+	publisherUpdateInterval = 100 * time.Millisecond
 )
 
 var (
@@ -135,6 +137,9 @@ type Room struct {
 	// batch update participant info for non-publishers
 	batchedUpdates   map[livekit.ParticipantIdentity]*ParticipantUpdate
 	batchedUpdatesMu sync.Mutex
+	// publisher updates are sent at most once per publisherUpdateInterval, extra updates are queued in batchedUpdates
+	publisherUpdatesSentAt      map[livekit.ParticipantIdentity]time.Time
+	publisherUpdatesFlushQueued bool
 
 	closed chan struct{}
 
@@ -291,6 +296,7 @@ func NewRoom(
 		agentParticpants:                     make(map[livekit.ParticipantIdentity]*agentJob),
 		bufferFactory:                        buffer.NewFactoryOfBufferFactory(config.Receiver.PacketBufferSizeVideo, config.Receiver.PacketBufferSizeAudio).WithFlexFEC(config.Publisher.FlexFEC.Enabled),
 		batchedUpdates:                       make(map[livekit.ParticipantIdentity]*ParticipantUpdate),
+		publisherUpdatesSentAt:               make(map[livekit.ParticipantIdentity]time.Time),
 		closed:                               make(chan struct{}),
 		trailer:                              []byte(utils.RandomSecret()),
 		disconnectSignalOnResumeParticipants: make(map[livekit.ParticipantIdentity]time.Time),
@@ -1620,18 +1626,59 @@ func (r *Room) broadcastParticipantState(p types.Participant, opts broadcastOpti
 	}
 
 	r.batchedUpdatesMu.Lock()
-	updates := PushAndDequeueUpdates(
+	identity := livekit.ParticipantIdentity(pi.Identity)
+	disconnected := pi.State == livekit.ParticipantInfo_DISCONNECTED
+	throttled := pi.IsPublisher && !disconnected && time.Since(r.publisherUpdatesSentAt[identity]) < publisherUpdateInterval
+	updates := pushAndDequeueUpdates(
 		pi,
 		p.CloseReason(),
 		opts.immediate,
-		r.GetParticipant(livekit.ParticipantIdentity(pi.Identity)),
+		r.GetParticipant(identity),
 		r.batchedUpdates,
+		throttled,
 	)
+	switch {
+	case disconnected:
+		delete(r.publisherUpdatesSentAt, identity)
+	case len(updates) != 0 && pi.IsPublisher:
+		r.publisherUpdatesSentAt[identity] = time.Now()
+	case throttled && !r.publisherUpdatesFlushQueued:
+		r.publisherUpdatesFlushQueued = true
+		time.AfterFunc(time.Until(r.publisherUpdatesSentAt[identity].Add(publisherUpdateInterval)), r.flushPublisherUpdates)
+	}
 	r.batchedUpdatesMu.Unlock()
 	if len(updates) != 0 {
 		selfSent = true
 		SendParticipantUpdates(updates, r.GetParticipants(), r.roomConfig.UpdateBatchTargetSize)
 	}
+}
+
+func (r *Room) flushPublisherUpdates() {
+	r.batchedUpdatesMu.Lock()
+	r.publisherUpdatesFlushQueued = false
+	var updates []*ParticipantUpdate
+	now := time.Now()
+	var nextFlush time.Duration
+	for identity, update := range r.batchedUpdates {
+		if update.ParticipantInfo.IsPublisher {
+			if remaining := publisherUpdateInterval - now.Sub(r.publisherUpdatesSentAt[identity]); remaining > 0 {
+				if nextFlush == 0 || remaining < nextFlush {
+					nextFlush = remaining
+				}
+				continue
+			}
+			updates = append(updates, update)
+			delete(r.batchedUpdates, identity)
+			r.publisherUpdatesSentAt[identity] = now
+		}
+	}
+	if nextFlush > 0 {
+		r.publisherUpdatesFlushQueued = true
+		time.AfterFunc(nextFlush, r.flushPublisherUpdates)
+	}
+	r.batchedUpdatesMu.Unlock()
+
+	SendParticipantUpdates(updates, r.GetParticipants(), r.roomConfig.UpdateBatchTargetSize)
 }
 
 // for protocol 3, send only changed updates
@@ -1686,11 +1733,16 @@ func (r *Room) changeUpdateWorker() {
 				r.batchedUpdatesMu.Unlock()
 				continue
 			}
-			updatesMap := r.batchedUpdates
-			r.batchedUpdates = make(map[livekit.ParticipantIdentity]*ParticipantUpdate)
+			var updates []*ParticipantUpdate
+			for identity, update := range r.batchedUpdates {
+				if !update.ParticipantInfo.IsPublisher {
+					updates = append(updates, update)
+					delete(r.batchedUpdates, identity)
+				}
+			}
 			r.batchedUpdatesMu.Unlock()
 
-			SendParticipantUpdates(slices.Collect(maps.Values(updatesMap)), r.GetParticipants(), r.roomConfig.UpdateBatchTargetSize)
+			SendParticipantUpdates(updates, r.GetParticipants(), r.roomConfig.UpdateBatchTargetSize)
 
 		case <-cleanDataMessageTicker.C:
 			r.dataMessageCache.Prune()
@@ -2433,10 +2485,21 @@ func PushAndDequeueUpdates(
 	existingParticipant types.Participant,
 	cache map[livekit.ParticipantIdentity]*ParticipantUpdate,
 ) []*ParticipantUpdate {
+	return pushAndDequeueUpdates(pi, closeReason, isImmediate, existingParticipant, cache, false)
+}
+
+func pushAndDequeueUpdates(
+	pi *livekit.ParticipantInfo,
+	closeReason types.ParticipantCloseReason,
+	isImmediate bool,
+	existingParticipant types.Participant,
+	cache map[livekit.ParticipantIdentity]*ParticipantUpdate,
+	throttled bool,
+) []*ParticipantUpdate {
 	var updates []*ParticipantUpdate
 	identity := livekit.ParticipantIdentity(pi.Identity)
 	existing := cache[identity]
-	shouldSend := isImmediate || pi.IsPublisher
+	shouldSend := isImmediate || (pi.IsPublisher && !throttled)
 
 	if existing != nil {
 		if pi.Sid == existing.ParticipantInfo.Sid {
