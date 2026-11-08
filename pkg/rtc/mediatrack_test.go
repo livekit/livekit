@@ -442,6 +442,25 @@ func TestUpdateVideoSize(t *testing.T) {
 	})
 }
 
+func TestClearAllReceiversClosesPrimaryREDSubscribers(t *testing.T) {
+	receiver := &sfufakes.FakeTrackReceiver{}
+	receiver.TrackIDReturns("track")
+	down, err := sfu.NewDownTrack(sfu.DownTrackParams{Codecs: []webrtc.RTPCodecParameters{codecs.OpusCodecParameters}, Receiver: receiver, Logger: logger.GetLogger(), Listener: &sfufakes.FakeDownTrackListener{}})
+	require.NoError(t, err)
+	defer down.CloseWithFlush(false, true)
+	require.Equal(t, mime.MimeTypeOpus, down.Mime())
+	red := &sfufakes.FakeTrackReceiver{}
+	red.MimeReturns(mime.MimeTypeRED)
+	st := &typesfakes.FakeSubscribedTrack{}
+	st.DownTrackReturns(down)
+	subscriptions := NewMediaTrackSubscriptions(MediaTrackSubscriptionsParams{Logger: logger.GetLogger()})
+	subscriptions.subscribedTracks["subscriber"] = st
+	media := &MediaTrackReceiver{params: MediaTrackReceiverParams{Logger: logger.GetLogger()}, receivers: []*simulcastReceiver{{TrackReceiver: red}}, MediaTrackSubscriptions: subscriptions}
+	media.ClearAllReceivers(true)
+	require.True(t, down.IsClosed(), "Opus primary downtrack was skipped when clearing RED receiver")
+	require.Equal(t, 1, receiver.DeleteDownTrackCallCount())
+}
+
 // unboundAudioTrack carries a codec that its receiver negotiated, so it passes the codec
 // check, but it cannot bind: the buffer factory has no buffer for its SSRC.
 type unboundAudioTrack struct {
