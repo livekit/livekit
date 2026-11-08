@@ -95,8 +95,6 @@ const (
 
 	dataChannelBufferSize             = 65535
 	lossyDataChannelMinBufferedAmount = 8 * 1024
-
-	maxPendingRemoteDescriptions = 4
 )
 
 var (
@@ -1806,7 +1804,7 @@ func (t *PCTransport) HandleRemoteDescription(sd webrtc.SessionDescription, remo
 		return nil
 	}
 
-	if t.pendingRemoteDescriptions.Inc() > maxPendingRemoteDescriptions {
+	if t.pendingRemoteDescriptions.Inc() > limits.MaxPendingRemoteDescriptions {
 		t.pendingRemoteDescriptions.Dec()
 		return ErrRemoteDescriptionQueueFull
 	}

@@ -19,18 +19,17 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/protocol/datatrack"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 )
 
-// Bound publisher state and the number of permission notifications per update.
-const maxPublishedDataTracks = 20
-
 type UpDataTrackManagerParams struct {
 	Logger      logger.Logger
 	Participant types.Participant
+	LimitConfig config.LimitConfig
 }
 
 type UpDataTrackManager struct {
@@ -76,7 +75,7 @@ func (u *UpDataTrackManager) AddPublishedDataTrack(dt types.DataTrack) livekit.R
 		reason = livekit.RequestResponse_NOT_ALLOWED
 	case u.dataTracks[dt.PubHandle()] != nil:
 		reason = livekit.RequestResponse_DUPLICATE_HANDLE
-	case len(u.dataTracks) >= maxPublishedDataTracks:
+	case !u.params.LimitConfig.CanAddDataTrack(len(u.dataTracks)):
 		reason = livekit.RequestResponse_LIMIT_EXCEEDED
 	default:
 		for _, existing := range u.dataTracks {

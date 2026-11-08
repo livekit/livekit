@@ -2372,6 +2372,7 @@ func (p *ParticipantImpl) setupUpDataTrackManager() {
 	p.UpDataTrackManager = NewUpDataTrackManager(UpDataTrackManagerParams{
 		Logger:      p.pubLogger,
 		Participant: p,
+		LimitConfig: p.params.LimitConfig,
 	})
 }
 
@@ -5139,13 +5140,15 @@ func (p *ParticipantImpl) IsWarpEnabled() bool {
 
 // validAddTrackRequest bounds the track description retained for the lifetime of a publication.
 func validAddTrackRequest(req *livekit.AddTrackRequest) bool {
-	if proto.Size(req) > 16*1024 ||
-		len(req.Cid) > 256 || len(req.Sid) > 256 || len(req.Name) > 256 || len(req.Stream) > 256 ||
-		len(req.Layers) > 3 || len(req.SimulcastCodecs) > 4 {
+	const maxLayers = int(buffer.DefaultMaxLayerSpatial) + 1
+	if proto.Size(req) > limits.MaxTrackDescriptionSize ||
+		len(req.Cid) > limits.MaxIdentifierLength || len(req.Sid) > limits.MaxIdentifierLength ||
+		len(req.Name) > limits.MaxIdentifierLength || len(req.Stream) > limits.MaxIdentifierLength ||
+		len(req.Layers) > maxLayers || len(req.SimulcastCodecs) > limits.MaxSimulcastCodecs {
 		return false
 	}
 	for _, codec := range req.SimulcastCodecs {
-		if len(codec.Cid) > 256 || len(codec.Codec) > 256 || len(codec.Layers) > 3 {
+		if len(codec.Cid) > limits.MaxIdentifierLength || len(codec.Codec) > limits.MaxIdentifierLength || len(codec.Layers) > maxLayers {
 			return false
 		}
 	}

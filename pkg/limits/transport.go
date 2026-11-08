@@ -18,6 +18,10 @@ package limits
 // Descriptions and fragments over a bound are rejected. Trickled candidates
 // over MaxICECandidates are ignored.
 const (
+	// MaxPendingRemoteDescriptions bounds remote descriptions that wait in the
+	// transport event queue.
+	MaxPendingRemoteDescriptions = 4
+
 	// MaxRemoteSDPSize bounds a remote SDP, an ICE fragment, and the SDP that
 	// results when a fragment is applied.
 	MaxRemoteSDPSize = 2 * 1024 * 1024

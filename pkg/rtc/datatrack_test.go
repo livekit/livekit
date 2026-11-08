@@ -21,6 +21,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/rtc/types/typesfakes"
 	"github.com/livekit/protocol/livekit"
@@ -262,7 +263,8 @@ func TestDataTrackManagerAdmissionAndClose(t *testing.T) {
 	listener := &typesfakes.FakeLocalParticipantListener{}
 	p := &typesfakes.FakeParticipant{}
 	p.GetParticipantListenerReturns(listener)
-	manager := NewUpDataTrackManager(UpDataTrackManagerParams{Logger: logger.GetLogger(), Participant: p})
+	limitConfig := config.DefaultConfig.Limit
+	manager := NewUpDataTrackManager(UpDataTrackManagerParams{Logger: logger.GetLogger(), Participant: p, LimitConfig: limitConfig})
 	track := func(handle uint16, name string) *typesfakes.FakeDataTrack {
 		dt := &typesfakes.FakeDataTrack{}
 		dt.PubHandleReturns(handle)
@@ -274,7 +276,7 @@ func TestDataTrackManagerAdmissionAndClose(t *testing.T) {
 	duplicate := track(1, "duplicate")
 	require.Equal(t, livekit.RequestResponse_DUPLICATE_HANDLE, manager.AddPublishedDataTrack(duplicate))
 	require.Equal(t, 1, duplicate.CloseCallCount())
-	for i := 2; i <= maxPublishedDataTracks; i++ {
+	for i := 2; i <= limitConfig.MaxDataTracksPerParticipant; i++ {
 		require.Equal(t, livekit.RequestResponse_OK, manager.AddPublishedDataTrack(track(uint16(i), fmt.Sprint(i))))
 	}
 	overflow := track(30, "overflow")

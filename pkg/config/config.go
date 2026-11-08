@@ -420,6 +420,10 @@ type LimitConfig struct {
 
 	TokenRoomConfigLimitsWarnOnly bool `yaml:"-"`
 
+	// maximum number of data tracks that one participant can publish. This also
+	// bounds the permission notifications sent for each update. 0 means no limit.
+	MaxDataTracksPerParticipant int `yaml:"max_data_tracks_per_participant,omitempty"`
+
 	// video subscribes per second on this node at which to measure, in shadow, how long
 	// pacing would delay subscribes; empty turns the measurement off
 	SubscribePaceShadowRates []float64 `yaml:"subscribe_pace_shadow_rates,omitempty"`
@@ -519,6 +523,10 @@ func (l LimitConfig) CheckDataTrackSchemaID(schema *livekit.DataTrackSchemaId) b
 		return true
 	}
 	return len(custom.Custom) != 0 && l.CheckDataTrackCustomEncodingLength(custom.Custom)
+}
+
+func (l LimitConfig) CanAddDataTrack(numPublished int) bool {
+	return l.MaxDataTracksPerParticipant == 0 || numPublished < l.MaxDataTracksPerParticipant
 }
 
 func (l LimitConfig) CheckDataBlobsSize(dataBlobs []*livekit.DataBlob) bool {
@@ -709,6 +717,7 @@ var DefaultConfig = Config{
 		MaxDataBlobKeyLength:             256,
 		MaxDataBlobSize:                  64000,
 		MaxDataTrackCustomEncodingLength: 32,
+		MaxDataTracksPerParticipant:      20,
 		SignalMessageSizeLimit:           2 << 20,  // 2 MiB
 		AgentSignalMessageSizeLimit:      2 << 20,  // 2 MiB
 		MaxAPIRequestBodySize:            10 << 20, // 10 MiB

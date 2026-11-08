@@ -67,7 +67,7 @@ func (p *ParticipantImpl) HandlePublishDataTrackRequest(req *livekit.PublishData
 		return
 	}
 
-	if proto.Size(req) > 4096 || len(req.GetSchema().GetName()) > 256 {
+	if proto.Size(req) > limits.MaxDataTrackDescriptionSize || len(req.GetSchema().GetName()) > limits.MaxIdentifierLength {
 		p.pubLogger.Warnw("data track description exceeds limits", nil, "pubHandle", req.PubHandle, "size", proto.Size(req))
 		p.sendRequestResponse(&livekit.RequestResponse{
 			Reason:  livekit.RequestResponse_INVALID_REQUEST,

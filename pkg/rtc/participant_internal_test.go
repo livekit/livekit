@@ -49,6 +49,7 @@ import (
 	"github.com/livekit/psrpc"
 
 	"github.com/livekit/livekit-server/pkg/config"
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/livekit-server/pkg/routing"
 	"github.com/livekit/livekit-server/pkg/routing/routingfakes"
 	rtcsignalling "github.com/livekit/livekit-server/pkg/rtc/signalling"
@@ -2434,7 +2435,7 @@ func TestClientSpeakerDataPacketIsNotForwarded(t *testing.T) {
 }
 
 func TestAddTrackDescriptionLimits(t *testing.T) {
-	good := &livekit.AddTrackRequest{Cid: "cid", Type: livekit.TrackType_VIDEO, Source: livekit.TrackSource_CAMERA, Name: strings.Repeat("a", 256), Stream: "camera", Layers: []*livekit.VideoLayer{{Quality: livekit.VideoQuality_HIGH}}}
+	good := &livekit.AddTrackRequest{Cid: "cid", Type: livekit.TrackType_VIDEO, Source: livekit.TrackSource_CAMERA, Name: strings.Repeat("a", limits.MaxIdentifierLength), Stream: "camera", Layers: []*livekit.VideoLayer{{Quality: livekit.VideoQuality_HIGH}}}
 	require.True(t, validAddTrackRequest(good))
 	bad := proto.CloneOf(good)
 	bad.Name += "x"

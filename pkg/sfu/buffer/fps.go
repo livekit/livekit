@@ -17,6 +17,7 @@ package buffer
 import (
 	"container/list"
 
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/protocol/logger"
 )
 
@@ -669,9 +670,7 @@ insertFrame:
 		}
 	}
 
-	// A stream with persistent loss may never contain a continuous run.
-	// Retain a bounded window, allowing calculation to recover after loss ends.
-	for f.fnReceived.Len() > 256 {
+	for f.fnReceived.Len() > limits.MaxFrameRateHistory {
 		f.fnReceived.Remove(f.fnReceived.Front())
 		f.baseFrame = f.fnReceived.Front().Value.(*frameInfo)
 	}
