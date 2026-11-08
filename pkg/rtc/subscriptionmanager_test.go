@@ -1589,6 +1589,69 @@ func TestSynchronousSubscriptionPermissionAndCapacity(t *testing.T) {
 	require.Zero(t, track.AddSubscriberCallCount())
 }
 
+func TestObserverRemovalCompletesBeforeReplacement(t *testing.T) {
+	sub := newMediaTrackSubscription("sub", "track", logger.GetLogger())
+	notifier := utils.NewChangeNotifier()
+	notifier.AddObserver("sub", func() {})
+	sub.setChangedNotifier(notifier)
+	sub.setChangedNotifier(nil)
+	require.False(t, notifier.HasObservers())
+	notifier.AddObserver("sub", func() {})
+	require.True(t, notifier.HasObservers())
+}
+
+// The removed-notifier observer unsubscribes, which removes that same observer
+// from the notifier that is notifying. ChangeNotifier must not hold its lock
+// while it runs observers, or this deadlocks.
+func TestSourceRemovalObserverDoesNotDeadlock(t *testing.T) {
+	// not deferred: Close needs the subscription lock, which a deadlocked observer holds
+	sm := newTestSubscriptionManager()
+	changed, removed := utils.NewChangeNotifier(), utils.NewChangeNotifier()
+	var published atomic.Bool
+	published.Store(true)
+	resolver := newTestResolver(true, true, "pub", "pubID")
+	sm.params.TrackResolver = func(sub types.LocalParticipant, trackID livekit.TrackID) types.MediaResolverResult {
+		res := resolver.Resolve(sub, trackID)
+		res.TrackChangedNotifier, res.TrackRemovedNotifier = changed, removed
+		if !published.Load() {
+			res.Track = nil
+		}
+		return res
+	}
+
+	sm.SubscribeToTrack("track", false)
+	require.Eventually(t, func() bool { return removed.HasObservers() }, subSettleTimeout, subCheckInterval)
+	sm.lock.RLock()
+	s := sm.subscriptions["track"]
+	sm.lock.RUnlock()
+
+	published.Store(false)
+	notified := make(chan struct{})
+	go func() {
+		removed.NotifyChanged()
+		close(notified)
+	}()
+	select {
+	case <-notified:
+	case <-time.After(subSettleTimeout):
+		t.Fatal("NotifyChanged blocked on an observer that removes itself")
+	}
+
+	unsubscribed := make(chan struct{})
+	go func() {
+		for s.isDesired() || removed.HasObservers() || changed.HasObservers() {
+			time.Sleep(subCheckInterval)
+		}
+		close(unsubscribed)
+	}()
+	select {
+	case <-unsubscribed:
+	case <-time.After(subSettleTimeout):
+		t.Fatal("source removal did not unsubscribe and remove observers")
+	}
+	sm.Close(false)
+}
+
 func TestPublisherPermissionRevokedDuringSubscription(t *testing.T) {
 	sm := newTestSubscriptionManager()
 	defer sm.Close(false)
