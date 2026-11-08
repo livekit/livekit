@@ -1284,6 +1284,24 @@ func TestSimulatedSpeakerUpdateBound(t *testing.T) {
 	require.Eventually(t, func() bool { return pending() == 0 }, 3*time.Second, 50*time.Millisecond)
 }
 
+func TestReplacedParticipantStateIsIgnored(t *testing.T) {
+	room := newRoomWithParticipants(t, testRoomOpts{num: 1})
+	var changed []types.Participant
+	room.OnParticipantChanged(func(p types.Participant) { changed = append(changed, p) })
+
+	// replaced session of p0
+	stale := NewMockParticipant("p0", types.CurrentProtocol, false, false, room.LocalParticipantListener())
+	stale.StateReturns(livekit.ParticipantInfo_ACTIVE)
+	room.onStateChange(stale)
+	require.Empty(t, changed)
+
+	// removed session still reports DISCONNECTED
+	removed := NewMockParticipant("p1", types.CurrentProtocol, false, false, room.LocalParticipantListener())
+	removed.StateReturns(livekit.ParticipantInfo_DISCONNECTED)
+	room.onStateChange(removed)
+	require.Equal(t, []types.Participant{removed}, changed)
+}
+
 func TestAgentDispatchCountBound(t *testing.T) {
 	room := newRoomWithParticipants(t, testRoomOpts{})
 	for i := 0; i < config.DefaultConfig.Limit.MaxAgentDispatchesPerRoom; i++ {

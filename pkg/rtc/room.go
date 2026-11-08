@@ -1271,6 +1271,14 @@ func (r *Room) onParticipantUpdate(p types.Participant) {
 }
 
 func (r *Room) onStateChange(p types.LocalParticipant) {
+	// ignore sessions that are not (or no longer) the room's participant for this identity.
+	// DISCONNECTED of a removed session is still handled: RemoveParticipant does not broadcast
+	// for an already disconnected participant and relies on this callback.
+	if current := r.GetParticipant(p.Identity()); current == nil || current.ID() != p.ID() {
+		if current != nil || p.State() != livekit.ParticipantInfo_DISCONNECTED {
+			return
+		}
+	}
 	if r.onParticipantChanged != nil {
 		r.onParticipantChanged(p)
 	}
