@@ -15,6 +15,7 @@
 package rtc
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"regexp"
@@ -2489,6 +2490,16 @@ func TestCloseCallbackRegistrationDuringClose(t *testing.T) {
 		t.Fatal("callback registered during close was lost")
 	}
 	require.Empty(t, p.onClose)
+}
+
+func TestSignalDispatchDiagnosticsAreBounded(t *testing.T) {
+	capture := &capturedClientLogs{Logger: logger.GetLogger()}
+	p := &typesfakes.FakeLocalParticipant{}
+	p.UpdateAudioTrackReturns(errors.New("missing track"))
+	handler := rtcsignalling.NewSignalHandler(rtcsignalling.SignalHandlerParams{Logger: capture, Participant: p})
+	require.NoError(t, handler.HandleMessage(&livekit.SignalRequest{Message: &livekit.SignalRequest_UpdateAudioTrack{UpdateAudioTrack: &livekit.UpdateLocalAudioTrack{TrackSid: strings.Repeat("\x01", 200000)}}}))
+	require.Equal(t, 1, capture.warnings)
+	require.Less(t, capture.bytes, 16*1024)
 }
 
 func TestDisconnectTimerWaitsForMigrationOut(t *testing.T) {

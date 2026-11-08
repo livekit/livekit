@@ -16,6 +16,7 @@ package rtc
 
 import (
 	"github.com/livekit/livekit-server/pkg/config"
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
@@ -29,7 +30,7 @@ func (p *ParticipantImpl) HandleStoreDataBlobRequest(req *livekit.StoreDataBlobR
 		discardUnknownFields(req.Blob.ProtoReflect())
 	}
 	if !p.params.EnableParticipantDataBlob {
-		p.pubLogger.Warnw("data blob not enabled", nil, "req", logger.Proto(req))
+		p.pubLogger.Warnw("data blob not enabled", nil, "req", logger.ProtoWithLimit(req, limits.MaxLoggedProtoBytes))
 		p.sendRequestResponse(&livekit.RequestResponse{
 			RequestId: req.RequestId,
 			Reason:    livekit.RequestResponse_NOT_ALLOWED,
@@ -39,7 +40,7 @@ func (p *ParticipantImpl) HandleStoreDataBlobRequest(req *livekit.StoreDataBlobR
 	}
 
 	if req.Blob == nil || req.Blob.Key == nil || config.DataBlobKeyLength(req.Blob.Key) == 0 || !p.params.LimitConfig.CheckDataBlobKeyLength(req.Blob.Key) {
-		p.pubLogger.Warnw("data blob is invalid", nil, "req", logger.Proto(req))
+		p.pubLogger.Warnw("data blob is invalid", nil, "req", logger.ProtoWithLimit(req, limits.MaxLoggedProtoBytes))
 		p.sendRequestResponse(&livekit.RequestResponse{
 			RequestId: req.RequestId,
 			Reason:    livekit.RequestResponse_INVALID_REQUEST,
@@ -49,7 +50,7 @@ func (p *ParticipantImpl) HandleStoreDataBlobRequest(req *livekit.StoreDataBlobR
 	}
 
 	if !p.params.LimitConfig.CheckDataTrackSchemaID(req.Blob.Key.GetSchemaId()) {
-		p.pubLogger.Warnw("data blob key schema id is invalid", nil, "req", logger.Proto(req))
+		p.pubLogger.Warnw("data blob key schema id is invalid", nil, "req", logger.ProtoWithLimit(req, limits.MaxLoggedProtoBytes))
 		p.sendRequestResponse(&livekit.RequestResponse{
 			RequestId: req.RequestId,
 			Reason:    livekit.RequestResponse_INVALID_REQUEST,

@@ -51,6 +51,7 @@ import (
 	"github.com/livekit/psrpc"
 
 	"github.com/livekit/livekit-server/pkg/config"
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/livekit-server/pkg/metric"
 	"github.com/livekit/livekit-server/pkg/routing"
 	"github.com/livekit/livekit-server/pkg/rtc/signalling"
@@ -726,7 +727,7 @@ func (p *ParticipantImpl) checkMetadataLimits(
 
 func (p *ParticipantImpl) UpdateMetadata(update *livekit.UpdateParticipantMetadata, fromAdmin bool) error {
 	lgr := p.params.Logger.WithUnlikelyValues(
-		"update", logger.Proto(update),
+		"update", logger.ProtoWithLimit(update, limits.MaxLoggedProtoBytes),
 		"fromAdmin", fromAdmin,
 	)
 	lgr.Debugw("updating participant metadata")
@@ -3412,8 +3413,8 @@ func (p *ParticipantImpl) addPendingTrack(req *livekit.AddTrackRequest) *livekit
 				p.pubLogger.Warnw(
 					"simulcast codec without mime type", nil,
 					"trackID", ti.Sid,
-					"track", logger.Proto(ti),
-					"addTrackRequest", logger.Proto(req),
+					"track", logger.ProtoWithLimit(ti, limits.MaxLoggedProtoBytes),
+					"addTrackRequest", logger.ProtoWithLimit(req, limits.MaxLoggedProtoBytes),
 				)
 			}
 
