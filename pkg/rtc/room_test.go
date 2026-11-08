@@ -29,6 +29,7 @@ import (
 
 	"github.com/livekit/protocol/auth/authfakes"
 	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/utils"
 	"github.com/livekit/protocol/webhook"
 
@@ -1283,6 +1284,17 @@ func TestSimulatedSpeakerUpdateBound(t *testing.T) {
 	}
 	require.Equal(t, 1, pending())
 	require.Eventually(t, func() bool { return pending() == 0 }, 3*time.Second, 50*time.Millisecond)
+}
+
+func TestClosedTrackNotRegistered(t *testing.T) {
+	manager := NewRoomTrackManager(logger.GetLogger())
+	track := NewMockTrack(livekit.TrackType_AUDIO, "mic")
+	manager.AddTrack(track, "publisher", "pubID")
+	require.Empty(t, manager.tracks)
+	track.IsOpenReturnsOnCall(1, true)
+	track.IsOpenReturnsOnCall(2, false)
+	manager.AddTrack(track, "publisher", "pubID")
+	require.Empty(t, manager.tracks)
 }
 
 func TestPublisherUpdatesThrottled(t *testing.T) {
