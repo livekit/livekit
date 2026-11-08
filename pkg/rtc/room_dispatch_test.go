@@ -17,10 +17,12 @@ package rtc
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/livekit/protocol/auth/authfakes"
 	"github.com/livekit/protocol/livekit"
@@ -146,4 +148,115 @@ func TestAgentDispatchCapKeepsActiveDispatches(t *testing.T) {
 	require.Len(t, room.agentDispatches, maxDispatches)
 	require.NotContains(t, room.agentDispatches, "3")
 	require.Contains(t, room.agentDispatches, "2")
+}
+
+type blockingDispatchStore struct {
+	nopAgentStore
+	mu           sync.Mutex
+	dispatches   map[string]*livekit.AgentDispatch
+	beforeStore  func()
+	beforeDelete func()
+}
+
+func (s *blockingDispatchStore) StoreAgentDispatch(_ context.Context, dispatch *livekit.AgentDispatch) error {
+	if s.beforeStore != nil {
+		s.beforeStore()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dispatches[dispatch.Id] = proto.CloneOf(dispatch)
+	return nil
+}
+
+func (s *blockingDispatchStore) DeleteAgentDispatch(_ context.Context, dispatch *livekit.AgentDispatch) error {
+	if s.beforeDelete != nil {
+		s.beforeDelete()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.dispatches, dispatch.Id)
+	return nil
+}
+
+func TestDeleteAgentDispatchDoesNotDeleteReplacement(t *testing.T) {
+	room := newRoomWithParticipants(t, testRoomOpts{})
+	store := &blockingDispatchStore{dispatches: make(map[string]*livekit.AgentDispatch)}
+	room.agentStore = store
+	_, err := room.createAgentDispatch(&livekit.AgentDispatch{Id: "dispatch", Metadata: "original"})
+	require.NoError(t, err)
+
+	deleting, proceed := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(proceed) })
+	defer release()
+	store.beforeDelete = func() { close(deleting); <-proceed }
+	deleted := make(chan struct{})
+	var deleteErr error
+	go func() {
+		_, deleteErr = room.DeleteAgentDispatch("dispatch")
+		close(deleted)
+	}()
+	<-deleting
+
+	created := make(chan struct{})
+	var createErr error
+	go func() {
+		_, createErr = room.createAgentDispatch(&livekit.AgentDispatch{Id: "dispatch", Metadata: "replacement"})
+		close(created)
+	}()
+	// An unprotected create can persist the replacement while the old delete is paused.
+	select {
+	case <-created:
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	<-deleted
+	<-created
+	require.NoError(t, deleteErr)
+	require.NoError(t, createErr)
+	dispatches, err := room.GetAgentDispatches("dispatch")
+	require.NoError(t, err)
+	require.Len(t, dispatches, 1)
+	require.Equal(t, "replacement", dispatches[0].Metadata)
+	require.NotNil(t, store.dispatches["dispatch"])
+	require.Equal(t, "replacement", store.dispatches["dispatch"].Metadata)
+}
+
+func TestDeleteAgentDispatchWaitsForPendingStore(t *testing.T) {
+	room := newRoomWithParticipants(t, testRoomOpts{})
+	storing, proceed := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(proceed) })
+	defer release()
+	store := &blockingDispatchStore{
+		dispatches:  make(map[string]*livekit.AgentDispatch),
+		beforeStore: func() { close(storing); <-proceed },
+	}
+	room.agentStore = store
+	created := make(chan struct{})
+	var createErr error
+	go func() {
+		_, createErr = room.createAgentDispatch(&livekit.AgentDispatch{Id: "dispatch"})
+		close(created)
+	}()
+	<-storing
+
+	deleted := make(chan struct{})
+	var deleteErr error
+	go func() {
+		_, deleteErr = room.DeleteAgentDispatch("dispatch")
+		close(deleted)
+	}()
+	// An unprotected delete can finish before the pending store recreates its entry.
+	select {
+	case <-deleted:
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	<-created
+	<-deleted
+	require.NoError(t, createErr)
+	require.NoError(t, deleteErr)
+	dispatches, err := room.GetAgentDispatches("dispatch")
+	require.NoError(t, err)
+	require.Empty(t, dispatches)
+	require.Empty(t, store.dispatches)
 }

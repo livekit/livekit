@@ -15,6 +15,7 @@
 package rtc
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"runtime"
@@ -1319,6 +1320,28 @@ func TestPublisherUpdatesThrottled(t *testing.T) {
 	pub.ToProtoReturns(pi)
 	rm.broadcastParticipantState(pub, broadcastOptions{skipSource: true})
 	require.Equal(t, base+3, sub.SendParticipantUpdateCallCount())
+}
+
+type recordingDispatchDeletionStore struct {
+	AgentStore
+	deleted []*livekit.AgentDispatch
+}
+
+func (s *recordingDispatchDeletionStore) DeleteAgentDispatch(_ context.Context, dispatch *livekit.AgentDispatch) error {
+	s.deleted = append(s.deleted, dispatch)
+	return nil
+}
+
+func TestDeletedDispatchLeavesPersistentStore(t *testing.T) {
+	room := newRoomWithParticipants(t, testRoomOpts{})
+	dispatch := &livekit.AgentDispatch{Id: "dispatch"}
+	_, err := room.createAgentDispatch(dispatch)
+	require.NoError(t, err)
+	store := &recordingDispatchDeletionStore{}
+	room.agentStore = store
+	_, err = room.DeleteAgentDispatch(dispatch.Id)
+	require.NoError(t, err)
+	require.Equal(t, []*livekit.AgentDispatch{dispatch}, store.deleted)
 }
 
 func TestReplacedParticipantStateIsIgnored(t *testing.T) {

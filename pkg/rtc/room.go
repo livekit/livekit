@@ -119,6 +119,8 @@ type Room struct {
 	egressLauncher  EgressLauncher
 	trackManager    *RoomTrackManager
 	agentDispatches map[string]*agentDispatch
+	// Order dispatch map and store changes without holding the room lock during store I/O.
+	agentDispatchMu sync.Mutex
 
 	// agents
 	agentClient agent.Client
@@ -916,6 +918,9 @@ func (r *Room) AddAgentDispatch(dispatch *livekit.AgentDispatch) (*livekit.Agent
 }
 
 func (r *Room) DeleteAgentDispatch(dispatchID string) (*livekit.AgentDispatch, error) {
+	r.agentDispatchMu.Lock()
+	defer r.agentDispatchMu.Unlock()
+
 	r.lock.Lock()
 	ad := r.agentDispatches[dispatchID]
 	if ad == nil {
@@ -925,6 +930,12 @@ func (r *Room) DeleteAgentDispatch(dispatchID string) (*livekit.AgentDispatch, e
 
 	delete(r.agentDispatches, dispatchID)
 	r.lock.Unlock()
+
+	if r.agentStore != nil {
+		if err := r.agentStore.DeleteAgentDispatch(context.Background(), ad.AgentDispatch); err != nil {
+			r.logger.Warnw("failed deleting agent dispatch", err, "dispatchID", dispatchID)
+		}
+	}
 
 	// Should Delete be synchronous instead?
 	go func() {
@@ -1975,6 +1986,9 @@ func (r *Room) DebugInfo() map[string]any {
 }
 
 func (r *Room) createAgentDispatch(dispatch *livekit.AgentDispatch) (*agentDispatch, error) {
+	r.agentDispatchMu.Lock()
+	defer r.agentDispatchMu.Unlock()
+
 	dispatch.State = &livekit.AgentDispatchState{
 		CreatedAt: time.Now().UnixNano(),
 	}
