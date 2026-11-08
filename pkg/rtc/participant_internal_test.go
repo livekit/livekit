@@ -1628,16 +1628,14 @@ func TestUnsequencedReliableDataBufferedWhileJoining(t *testing.T) {
 		require.Empty(t, p.reliableDataInfo.joiningUnsequencedMessages)
 	})
 
-	t.Run("unlabeled data is buffered as a user packet", func(t *testing.T) {
+	t.Run("unlabeled data is not buffered once writable", func(t *testing.T) {
 		p := newParticipantForTest("test")
+		defer p.Close(false, types.ParticipantCloseReasonNone, false)
+		p.replayJoiningReliableMessages()
 
-		require.NoError(t, p.SendDataMessageUnlabeled([]byte("one"), false, "alice"))
-
-		require.Len(t, p.reliableDataInfo.joiningUnsequencedMessages, 1)
-		dp := &livekit.DataPacket{}
-		require.NoError(t, proto.Unmarshal(p.reliableDataInfo.joiningUnsequencedMessages[0], dp))
-		require.Equal(t, "alice", dp.ParticipantIdentity)
-		require.Equal(t, []byte("one"), dp.GetUser().GetPayload())
+		// No data channel in this test: delivery is attempted and fails.
+		require.Error(t, p.SendDataMessageUnlabeled([]byte("one"), false, "alice"))
+		require.Empty(t, p.reliableDataInfo.joiningUnsequencedMessages)
 	})
 }
 
@@ -2333,6 +2331,41 @@ func TestJoiningReliablePacketsRespectDestinationSIDs(t *testing.T) {
 	require.EqualValues(t, 2, p.reliableDataInfo.joiningMessageLastWrittenSeqs["broadcast"])
 	require.EqualValues(t, 3, p.reliableDataInfo.joiningMessageLastWrittenSeqs["sid-match"])
 	require.EqualValues(t, 4, p.reliableDataInfo.joiningMessageLastWrittenSeqs["identity-match"])
+}
+
+func TestParticipantUnsequencedMessagesDoNotFillServerJoinQueue(t *testing.T) {
+	p := newParticipantForTest("joining")
+	defer p.Close(false, types.ParticipantCloseReasonNone, false)
+	require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, make([]byte, cMaxJoiningUnsequencedReliableBytes), "publisher", 0))
+	require.Empty(t, p.reliableDataInfo.joiningUnsequencedMessages)
+	require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("server"), "", 0))
+	require.Len(t, p.reliableDataInfo.joiningUnsequencedMessages, 1)
+}
+
+func TestUnlabeledParticipantMessagesDoNotFillServerJoinQueue(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		sourceID livekit.ParticipantID
+		identity livekit.ParticipantIdentity
+	}{
+		{name: "local", sourceID: "publisher", identity: "alice"},
+		{name: "relayed", identity: "alice"},
+		{name: "relayed without identity"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newParticipantForTest("joining")
+			defer p.Close(false, types.ParticipantCloseReasonNone, false)
+			room := &typesfakes.FakeRoom{}
+			room.GetLocalParticipantsReturns([]types.LocalParticipant{p})
+			BroadcastDataMessageForRoomFrom(room, tc.sourceID, tc.identity, make([]byte, 60000), logger.GetLogger())
+
+			require.Empty(t, p.reliableDataInfo.joiningUnsequencedMessages)
+			require.Zero(t, p.reliableDataInfo.joiningUnsequencedBytes)
+			require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, make([]byte, cMaxJoiningUnsequencedReliableBytes), "", 0))
+			require.Len(t, p.reliableDataInfo.joiningUnsequencedMessages, 1)
+			require.Zero(t, p.reliableDataInfo.joiningUnsequencedDropped)
+		})
+	}
 }
 
 func TestUpdateMetadataLimitErrors(t *testing.T) {

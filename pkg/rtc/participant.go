@@ -4522,6 +4522,11 @@ func (p *ParticipantImpl) SendDataMessage(kind livekit.DataPacket_Kind, data []b
 		// reliable data channel is writable.
 		p.reliableDataInfo.joiningMessageLock.Lock()
 		if !p.reliableDataInfo.canWriteReliable {
+			if sender != "" {
+				// Only server API messages use the unsequenced join hold queue.
+				p.reliableDataInfo.joiningMessageLock.Unlock()
+				return nil
+			}
 			if p.reliableDataInfo.joiningUnsequencedBytes+len(data) > cMaxJoiningUnsequencedReliableBytes {
 				p.reliableDataInfo.joiningUnsequencedDropped++
 				p.reliableDataInfo.joiningMessageLock.Unlock()
@@ -4577,7 +4582,15 @@ func (p *ParticipantImpl) SendDataMessageUnlabeled(data []byte, useRaw bool, sen
 		return p.TransportManager.SendDataMessageUnlabeled(data)
 	}
 
-	// a UserPacket on the reliable channel, held like any reliable message while that channel opens
+	// Unlabeled messages come from participants, including relays without a
+	// sender identity, so they must not consume the server join queue.
+	p.reliableDataInfo.joiningMessageLock.Lock()
+	canWriteReliable := p.reliableDataInfo.canWriteReliable
+	p.reliableDataInfo.joiningMessageLock.Unlock()
+	if !canWriteReliable {
+		return nil
+	}
+
 	dpData, err := proto.Marshal(&livekit.DataPacket{
 		ParticipantIdentity: string(sender),
 		Value: &livekit.DataPacket_User{
@@ -5084,8 +5097,8 @@ func (p *ParticipantImpl) PerformRpc(req *livekit.PerformRpcRequest, resultCh ch
 			return
 		}
 
-		// using RPC ID as the unique ID for server to identify the response
-		err = p.SendDataMessage(livekit.DataPacket_RELIABLE, data, livekit.ParticipantID(id), 0)
+		// server-originated, so no sender; the response is matched on the RPC ID in the packet
+		err = p.SendDataMessage(livekit.DataPacket_RELIABLE, data, "", 0)
 		if err != nil {
 			ackTimer.Stop()
 			responseTimer.Stop()
