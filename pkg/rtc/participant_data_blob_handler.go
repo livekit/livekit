@@ -39,6 +39,15 @@ func (p *ParticipantImpl) HandleStoreDataBlobRequest(req *livekit.StoreDataBlobR
 		return
 	}
 
+	if !p.ClaimGrants().Video.GetCanUpdateOwnMetadata() {
+		p.sendRequestResponse(&livekit.RequestResponse{
+			RequestId: req.RequestId,
+			Reason:    livekit.RequestResponse_NOT_ALLOWED,
+			Message:   "does not have permission to update own metadata",
+		})
+		return
+	}
+
 	if req.Blob == nil || req.Blob.Key == nil || config.DataBlobKeyLength(req.Blob.Key) == 0 || !p.params.LimitConfig.CheckDataBlobKeyLength(req.Blob.Key) {
 		p.pubLogger.Warnw("data blob is invalid", nil, "req", logger.ProtoWithLimit(req, limits.MaxLoggedProtoBytes))
 		p.sendRequestResponse(&livekit.RequestResponse{

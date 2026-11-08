@@ -37,6 +37,7 @@ func newParticipantWithDataBlob(t *testing.T, enabled bool, maxKeyLength int, ma
 		MaxDataBlobKeyLength: maxKeyLength,
 		MaxDataBlobSize:      maxSize,
 	}
+	p.SetPermission(&livekit.ParticipantPermission{CanUpdateMetadata: true})
 	return p
 }
 
@@ -403,6 +404,17 @@ func TestProcessGetDataBlobRequest(t *testing.T) {
 		require.Equal(t, uint32(42), response.GetDataBlobResponse.RequestId)
 		require.Equal(t, blob, response.GetDataBlobResponse.Blob)
 	})
+}
+
+func TestDataBlobRequiresUpdateOwnMetadata(t *testing.T) {
+	p := newParticipantWithDataBlob(t, true, 256, 32)
+	defer p.Close(false, types.ParticipantCloseReasonNone, false)
+	p.SetPermission(&livekit.ParticipantPermission{CanUpdateMetadata: false})
+	sink := p.params.Sink.(*routingfakes.FakeMessageSink)
+	before := sink.WriteMessageCallCount()
+	p.HandleStoreDataBlobRequest(&livekit.StoreDataBlobRequest{Blob: &livekit.DataBlob{Key: genericKey("key"), Contents: []byte("data")}})
+	require.Equal(t, livekit.RequestResponse_NOT_ALLOWED, lastRequestResponse(t, sink, before).Reason)
+	require.Nil(t, p.GetDataBlob(genericKey("key")))
 }
 
 func TestDataBlobUnknownFields(t *testing.T) {
