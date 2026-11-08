@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
 
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/livekit-server/pkg/rtc/transport"
 	"github.com/livekit/livekit-server/pkg/rtc/transport/transportfakes"
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
@@ -1647,4 +1648,116 @@ func TestRemoteDescriptionQueueBound(t *testing.T) {
 	}
 	require.ErrorIs(t, tr.HandleRemoteDescription(offer, 20), ErrRemoteDescriptionQueueFull)
 	require.EqualValues(t, maxPendingRemoteDescriptions, tr.pendingRemoteDescriptions.Load())
+}
+
+func TestDataChannelAdmissionBound(t *testing.T) {
+	handler := &transportfakes.FakeHandler{}
+	tr, err := NewPCTransport(TransportParams{Config: &WebRTCConfig{}, Handler: handler})
+	require.NoError(t, err)
+	defer tr.Close()
+	for i := range limits.MaxRemoteDataChannels + 1 {
+		dc, err := tr.pc.CreateDataChannel(fmt.Sprintf("custom-%d", i), nil)
+		require.NoError(t, err)
+		tr.onDataChannel(dc)
+		if i == limits.MaxRemoteDataChannels {
+			require.Equal(t, webrtc.DataChannelStateClosing, dc.ReadyState())
+		}
+	}
+	tr.lock.RLock()
+	require.Equal(t, limits.MaxRemoteDataChannels, tr.numDataChannels)
+	tr.lock.RUnlock()
+	require.Eventually(t, func() bool { return handler.OnNegotiationFailedCallCount() == 1 }, time.Second, time.Millisecond)
+}
+
+func TestICECandidateAdmissionBound(t *testing.T) {
+	handler := &transportfakes.FakeHandler{}
+	tr, err := NewPCTransport(TransportParams{Config: &WebRTCConfig{}, Handler: handler})
+	require.NoError(t, err)
+	defer tr.Close()
+	for i := range limits.MaxICECandidates + 1 {
+		tr.AddICECandidate(webrtc.ICECandidateInit{Candidate: fmt.Sprintf("candidate:%d 1 udp 1 192.0.2.1 %d typ host", i, 10000+i)})
+	}
+	require.Eventually(t, func() bool { return len(tr.connectionDetails.GetInfo().Remote) == limits.MaxICECandidates }, time.Second, time.Millisecond)
+	// candidates over the bound are ignored; the transport stays up
+	time.Sleep(50 * time.Millisecond)
+	require.Len(t, tr.connectionDetails.GetInfo().Remote, limits.MaxICECandidates)
+	require.Zero(t, handler.OnNegotiationFailedCallCount())
+}
+
+func TestICETrickleFragmentCandidateBound(t *testing.T) {
+	tr, offer := newOneShotMediaSectionsOffer(t, 1)
+	require.NoError(t, tr.HandleRemoteDescription(offer, 1))
+	_, _, err := tr.GetAnswer()
+	require.NoError(t, err)
+	ufrag, pwd, err := lksdp.ExtractICECredential(tr.RemoteOfferParsed())
+	require.NoError(t, err)
+	header := "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:" + tr.pc.GetTransceivers()[0].Mid() +
+		"\r\na=ice-ufrag:" + ufrag + "\r\na=ice-pwd:" + pwd + "\r\n"
+	port := 10000
+	fragment := func(n int) string {
+		f := header
+		for range n {
+			f += fmt.Sprintf("a=candidate:%d 1 udp 2122260223 192.0.2.1 %d typ host\r\n", port, port)
+			port++
+		}
+		return f
+	}
+	before := len(tr.connectionDetails.GetInfo().Remote)
+
+	// the second fragment fills the budget and its extra candidates are ignored
+	require.NoError(t, tr.HandleICETrickleSDPFragment(fragment(200)))
+	require.NoError(t, tr.HandleICETrickleSDPFragment(fragment(200)))
+	require.Len(t, tr.connectionDetails.GetInfo().Remote, before+limits.MaxICECandidates)
+
+	// a later fragment is accepted but adds nothing
+	require.NoError(t, tr.HandleICETrickleSDPFragment(fragment(1)))
+	require.Len(t, tr.connectionDetails.GetInfo().Remote, before+limits.MaxICECandidates)
+}
+
+func TestRejectedDataTrackChannelsReleaseAdmissionSlots(t *testing.T) {
+	handlerA := &transportfakes.FakeHandler{}
+	transportA, err := NewPCTransport(TransportParams{Config: &WebRTCConfig{}, IsOfferer: true, Handler: handlerA})
+	require.NoError(t, err)
+	defer transportA.Close()
+	_, err = transportA.pc.CreateDataChannel(ReliableDataChannel, nil)
+	require.NoError(t, err)
+
+	handlerB := &transportfakes.FakeHandler{}
+	transportB, err := NewPCTransport(TransportParams{Config: &WebRTCConfig{}, Handler: handlerB, EnableDataTracks: false})
+	require.NoError(t, err)
+	defer transportB.Close()
+
+	handleICEExchange(t, transportA, transportB, handlerA, handlerB)
+	connectTransports(t, transportA, transportB, handlerA, handlerB, false, 1, 1)
+
+	// Each rejected channel is fully closed before the next is opened, so at most two are ever open at once.
+	for i := range limits.MaxRemoteDataChannels + 8 {
+		dc, err := transportA.pc.CreateDataChannel(DataTrackDataChannel, nil)
+		require.NoError(t, err)
+		closed := make(chan struct{})
+		dc.OnOpen(func() {
+			raw, err := dc.Detach()
+			if err != nil {
+				close(closed)
+				return
+			}
+			go func() {
+				defer close(closed)
+				buf := make([]byte, 1500)
+				for {
+					if _, err := raw.Read(buf); err != nil {
+						return
+					}
+				}
+			}()
+		})
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("server did not close rejected data track channel %d", i)
+		}
+	}
+
+	time.Sleep(200 * time.Millisecond)
+	require.Zero(t, handlerB.OnNegotiationFailedCallCount(), "transport failed after %d sequential rejected data track channels", limits.MaxRemoteDataChannels+8)
 }

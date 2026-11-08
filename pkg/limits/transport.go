@@ -14,8 +14,9 @@
 
 package limits
 
-// Bounds on remote session descriptions and ICE fragments. A description or
-// fragment over a bound is rejected.
+// Bounds on remote session descriptions and ICE candidates. A description or
+// fragment over a bound is rejected. Trickled candidates over MaxICECandidates
+// are ignored.
 const (
 	// MaxRemoteSDPSize bounds a remote SDP, an ICE fragment, and the SDP that
 	// results when a fragment is applied.
@@ -33,6 +34,15 @@ const (
 
 	// MaxICECandidates bounds remote ICE candidates. It is one bound for all paths
 	// that accept remote candidates: a remote description, an ICE fragment, and
-	// trickled candidates.
+	// trickled candidates. Trickled candidates count toward it until the next ICE
+	// restart.
 	MaxICECandidates = 256
+)
+
+// Bounds on what a remote peer can hold open on one transport. When the peer
+// goes over a bound, the server fails the transport.
+const (
+	// MaxRemoteDataChannels bounds data channels that the remote peer has open
+	// at one time.
+	MaxRemoteDataChannels = 32
 )

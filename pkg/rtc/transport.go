@@ -290,6 +290,9 @@ type PCTransport struct {
 	eventsQueue               *utils.TypedOpsQueue[event]
 	oneShotMu                 sync.Mutex
 	pendingRemoteDescriptions atomic.Int32
+	remoteICECandidateCount   atomic.Int64
+	numDataChannels           int // protected by lock
+	limitFailed               atomic.Bool
 
 	connectionDetails      *types.ICEConnectionDetails
 	selectedPair           atomic.Pointer[webrtc.ICECandidatePair]
@@ -930,6 +933,24 @@ func (t *PCTransport) onPeerConnectionStateChange(state webrtc.PeerConnectionSta
 }
 
 func (t *PCTransport) onDataChannel(dc *webrtc.DataChannel) {
+	t.lock.Lock()
+	if t.numDataChannels >= limits.MaxRemoteDataChannels {
+		t.lock.Unlock()
+		_ = dc.Close()
+		t.failOnLimit("data channel count limit exceeded")
+		return
+	}
+	t.numDataChannels++
+	t.lock.Unlock()
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			t.lock.Lock()
+			t.numDataChannels--
+			t.lock.Unlock()
+		})
+	}
+	dc.OnClose(release)
 	dc.OnOpen(func() {
 		t.params.Logger.Infow("data channel open", zap.Inline(dataChannelLogObject{dc}))
 		var kind livekit.DataPacket_Kind
@@ -993,10 +1014,21 @@ func (t *PCTransport) onDataChannel(dc *webrtc.DataChannel) {
 
 		if !isHandled {
 			rawDC.Close()
+			release()
 			return
 		}
 
 		go func() {
+			defer release()
+			defer func() {
+				if isUnlabeled {
+					t.lock.Lock()
+					t.unlabeledDataChannels = slices.DeleteFunc(t.unlabeledDataChannels, func(writer *datachannel.DataChannelWriter[*webrtc.DataChannel]) bool {
+						return writer.BufferedAmountGetter() == dc
+					})
+					t.lock.Unlock()
+				}
+			}()
 			defer rawDC.Close()
 			buffer := make([]byte, dataChannelBufferSize)
 			for {
@@ -1052,6 +1084,9 @@ func (t *PCTransport) SetPreferTCP(preferTCP bool) {
 }
 
 func (t *PCTransport) AddICECandidate(candidate webrtc.ICECandidateInit) {
+	if t.admitRemoteICECandidates(1) == 0 {
+		return
+	}
 	t.postEvent(event{
 		signal: signalRemoteICECandidate,
 		data:   &candidate,
@@ -1921,7 +1956,8 @@ func (t *PCTransport) HandleICETrickleSDPFragment(sdpFragment string) error {
 	}
 
 	// add candidates from media description
-	for _, ic := range parsedFragment.Candidates() {
+	candidates := parsedFragment.Candidates()
+	for _, ic := range candidates[:t.admitRemoteICECandidates(len(candidates))] {
 		c, err := ice.UnmarshalCandidate(ic)
 		if err == nil {
 			t.connectionDetails.AddRemoteICECandidate(c, false, false, false)
@@ -2009,6 +2045,7 @@ func (t *PCTransport) HandleICERestartSDPFragment(sdpFragment string) (string, e
 
 	// clear out connection details on ICE restart and re-populate
 	t.connectionDetails.Clear()
+	t.remoteICECandidateCount.Store(0)
 	for _, candidate := range parsedFragment.Candidates() {
 		c, err := ice.UnmarshalCandidate(candidate)
 		if err != nil {
@@ -2519,6 +2556,7 @@ func (t *PCTransport) clearLocalDescriptionSent() {
 	t.cacheLocalCandidates = true
 	t.cachedLocalCandidates = nil
 	t.connectionDetails.Clear()
+	t.remoteICECandidateCount.Store(0)
 }
 
 func (t *PCTransport) handleLocalICECandidate(e event) error {
@@ -3197,6 +3235,24 @@ func (t *PCTransport) handleShutdownICE() {
 
 func (t *PCTransport) handleICERestart(_ event) error {
 	return t.doICERestart()
+}
+
+// admitRemoteICECandidates returns how many of n trickled remote candidates fit
+// under limits.MaxICECandidates. The caller ignores the rest.
+func (t *PCTransport) admitRemoteICECandidates(n int) int {
+	total := t.remoteICECandidateCount.Add(int64(n))
+	prev := total - int64(n)
+	if prev <= limits.MaxICECandidates && total > limits.MaxICECandidates {
+		t.params.Logger.Infow("ignoring remote ICE candidates over limit", "limit", limits.MaxICECandidates)
+	}
+	return int(min(max(limits.MaxICECandidates-prev, 0), int64(n)))
+}
+
+// failOnLimit fails the transport once when the remote peer goes over a limit.
+func (t *PCTransport) failOnLimit(reason string) {
+	if !t.limitFailed.Swap(true) {
+		go t.onNegotiationFailed(true, reason)
+	}
 }
 
 func (t *PCTransport) onNegotiationFailed(warning bool, reason string) {
