@@ -862,6 +862,53 @@ func TestSingleNodeUpdateSubscriptionPermissions(t *testing.T) {
 	}
 }
 
+func TestSingleNodeAttributesMergedLimit(t *testing.T) {
+	if testing.Short() {
+		t.SkipNow()
+		return
+	}
+	_, finish := setupSingleNodeTestWithConfig("TestSingleNodeAttributesMergedLimit", func(conf *config.Config) {
+		conf.Limit.MaxAttributesSize = 128
+	})
+	defer finish()
+
+	c := createRTCClient("attributes-limit", defaultServerPort, testRTCServicePaths[0], nil)
+	defer c.Stop()
+	waitUntilConnected(t, c)
+	ctx := contextWithToken(adminRoomToken(testRoom))
+	value := strings.Repeat("x", 64)
+	_, err := roomClient.UpdateParticipant(ctx, &livekit.UpdateParticipantRequest{
+		Room: testRoom, Identity: "attributes-limit", Name: "original", Metadata: "original",
+		Attributes: map[string]string{"first": value},
+	})
+	require.NoError(t, err)
+
+	_, err = roomClient.UpdateParticipant(ctx, &livekit.UpdateParticipantRequest{
+		Room: testRoom, Identity: "attributes-limit", Name: "changed", Metadata: "changed",
+		Attributes: map[string]string{"second": value},
+	})
+	var twErr twirp.Error
+	require.ErrorAs(t, err, &twErr)
+	require.Equal(t, twirp.InvalidArgument, twErr.Code())
+
+	info, err := roomClient.GetParticipant(ctx, &livekit.RoomParticipantIdentity{
+		Room: testRoom, Identity: "attributes-limit",
+	})
+	require.NoError(t, err)
+	require.Equal(t, "original", info.Name)
+	require.Equal(t, "original", info.Metadata)
+	require.Equal(t, value, info.Attributes["first"])
+	require.NotContains(t, info.Attributes, "second")
+
+	info, err = roomClient.UpdateParticipant(ctx, &livekit.UpdateParticipantRequest{
+		Room: testRoom, Identity: "attributes-limit",
+		Attributes: map[string]string{"first": "", "second": value},
+	})
+	require.NoError(t, err)
+	require.NotContains(t, info.Attributes, "first")
+	require.Equal(t, value, info.Attributes["second"])
+}
+
 func TestSingleNodeAttributes(t *testing.T) {
 	if testing.Short() {
 		t.SkipNow()

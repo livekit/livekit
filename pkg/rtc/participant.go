@@ -777,14 +777,18 @@ func (p *ParticipantImpl) UpdateMetadata(update *livekit.UpdateParticipantMetada
 		return sendRequestResponse()
 	}
 
+	if update.Attributes != nil {
+		if err = p.setAttributes(update.Attributes); err != nil {
+			requestResponse.Reason = livekit.RequestResponse_LIMIT_EXCEEDED
+			requestResponse.Message = "exceeds attributes size limit"
+			return sendRequestResponse()
+		}
+	}
 	if update.Name != "" {
 		p.SetName(update.Name)
 	}
 	if update.Metadata != "" {
 		p.SetMetadata(update.Metadata)
-	}
-	if update.Attributes != nil {
-		p.SetAttributes(update.Attributes)
 	}
 	return sendRequestResponse()
 }
@@ -859,8 +863,12 @@ func (p *ParticipantImpl) mergedAttributes(update map[string]string) map[string]
 }
 
 func (p *ParticipantImpl) SetAttributes(attrs map[string]string) {
+	_ = p.setAttributes(attrs)
+}
+
+func (p *ParticipantImpl) setAttributes(attrs map[string]string) error {
 	if len(attrs) == 0 {
-		return
+		return nil
 	}
 	p.lock.Lock()
 	grants := p.grants.Load().Clone()
@@ -878,6 +886,10 @@ func (p *ParticipantImpl) SetAttributes(attrs map[string]string) {
 	for _, k := range keysToDelete {
 		delete(grants.Attributes, k)
 	}
+	if !p.params.LimitConfig.CheckAttributesSize(grants.Attributes) {
+		p.lock.Unlock()
+		return signalling.ErrAttributesExceedsLimits
+	}
 
 	p.grants.Store(grants)
 	p.requireBroadcast = true // already checked above
@@ -891,6 +903,7 @@ func (p *ParticipantImpl) SetAttributes(attrs map[string]string) {
 	if onClaimsChanged != nil {
 		onClaimsChanged(p)
 	}
+	return nil
 }
 
 func (p *ParticipantImpl) ClaimGrants() *auth.ClaimGrants {

@@ -45,6 +45,7 @@ import (
 	"github.com/livekit/protocol/signalling"
 	"github.com/livekit/protocol/utils"
 	"github.com/livekit/protocol/utils/guid"
+	"github.com/livekit/psrpc"
 
 	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/routing"
@@ -2331,6 +2332,56 @@ func TestJoiningReliablePacketsRespectDestinationSIDs(t *testing.T) {
 	require.EqualValues(t, 2, p.reliableDataInfo.joiningMessageLastWrittenSeqs["broadcast"])
 	require.EqualValues(t, 3, p.reliableDataInfo.joiningMessageLastWrittenSeqs["sid-match"])
 	require.EqualValues(t, 4, p.reliableDataInfo.joiningMessageLastWrittenSeqs["identity-match"])
+}
+
+func TestUpdateMetadataLimitErrors(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		update *livekit.UpdateParticipantMetadata
+	}{
+		{name: "name", update: &livekit.UpdateParticipantMetadata{Name: "too long a name"}},
+		{name: "metadata", update: &livekit.UpdateParticipantMetadata{Metadata: "too much metadata"}},
+		{name: "attributes", update: &livekit.UpdateParticipantMetadata{Attributes: map[string]string{"a": "too much data"}}},
+		{name: "merged attributes", update: &livekit.UpdateParticipantMetadata{Attributes: map[string]string{"b": "12345"}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := newParticipantForTest("metadata-limits")
+			defer p.Close(false, types.ParticipantCloseReasonNone, false)
+			p.params.LimitConfig.MaxParticipantNameLength = 10
+			p.params.LimitConfig.MaxMetadataSize = 10
+			p.params.LimitConfig.MaxAttributesSize = 10
+			p.SetAttributes(map[string]string{"a": "12345"})
+			sink := p.params.Sink.(*routingfakes.FakeMessageSink)
+			before := sink.WriteMessageCallCount()
+
+			err := p.UpdateMetadata(tt.update, true)
+			var rpcErr psrpc.Error
+			require.ErrorAs(t, err, &rpcErr)
+			require.Equal(t, psrpc.InvalidArgument, rpcErr.Code())
+			require.Equal(t, before+1, sink.WriteMessageCallCount())
+			rr := sink.WriteMessageArgsForCall(before).(*livekit.SignalResponse).GetRequestResponse()
+			require.NotNil(t, rr)
+			require.Equal(t, livekit.RequestResponse_LIMIT_EXCEEDED, rr.Reason)
+			require.Equal(t, map[string]string{"a": "12345"}, p.ClaimGrants().Attributes)
+		})
+	}
+}
+
+func TestAttributesLimitAfterMerge(t *testing.T) {
+	p := newParticipantForTest("attributes")
+	defer p.Close(false, types.ParticipantCloseReasonNone, false)
+	p.params.LimitConfig.MaxAttributesSize = 10
+	require.NoError(t, p.UpdateMetadata(&livekit.UpdateParticipantMetadata{Attributes: map[string]string{"a": "12345"}}, true))
+	require.Error(t, p.UpdateMetadata(&livekit.UpdateParticipantMetadata{Attributes: map[string]string{"b": "12345"}}, true))
+	require.Equal(t, map[string]string{"a": "12345"}, p.ClaimGrants().Attributes)
+	require.NoError(t, p.UpdateMetadata(&livekit.UpdateParticipantMetadata{Attributes: map[string]string{"a": "", "b": "12345"}}, true))
+	require.Equal(t, map[string]string{"b": "12345"}, p.ClaimGrants().Attributes)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Go(func() { _ = p.setAttributes(map[string]string{fmt.Sprint(i): "12"}) })
+	}
+	wg.Wait()
+	require.True(t, p.params.LimitConfig.CheckAttributesSize(p.ClaimGrants().Attributes))
 }
 
 func TestClientSpeakerDataPacketIsNotForwarded(t *testing.T) {
