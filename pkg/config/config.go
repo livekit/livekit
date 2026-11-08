@@ -437,6 +437,12 @@ type LimitConfig struct {
 	// this are rejected before their body is decoded, so large messages cannot
 	// exhaust memory. A value of 0 disables the limit (unbounded).
 	MaxAPIRequestBodySize int64 `yaml:"max_api_request_body_size,omitempty"`
+
+	// maximum number of agent dispatches that one room keeps. At the limit, a new
+	// dispatch replaces the oldest finished room dispatch, which is a dispatch whose
+	// room jobs have all ended. If there is none, the new dispatch is rejected.
+	// 0 means no limit.
+	MaxAgentDispatchesPerRoom int `yaml:"max_agent_dispatches_per_room,omitempty"`
 }
 
 func (l LimitConfig) CheckRoomNameLength(name string) bool {
@@ -540,6 +546,10 @@ func (l LimitConfig) CanAddDataBlob(dataBlobs []*livekit.DataBlob, toAdd *liveki
 		total += DataBlobKeyLength(dataBlob.GetKey()) + len(dataBlob.Contents)
 	}
 	return uint32(total+DataBlobKeyLength(toAdd.GetKey())+len(toAdd.Contents)) <= l.MaxDataBlobSize
+}
+
+func (l LimitConfig) CheckAgentDispatchCount(numDispatches int) bool {
+	return l.MaxAgentDispatchesPerRoom == 0 || numDispatches <= l.MaxAgentDispatchesPerRoom
 }
 
 // ---------------------------------
@@ -702,6 +712,7 @@ var DefaultConfig = Config{
 		SignalMessageSizeLimit:           2 << 20,  // 2 MiB
 		AgentSignalMessageSizeLimit:      2 << 20,  // 2 MiB
 		MaxAPIRequestBodySize:            10 << 20, // 10 MiB
+		MaxAgentDispatchesPerRoom:        100,
 	},
 	Logging: LoggingConfig{
 		PionLevel: "error",

@@ -97,6 +97,9 @@ func (s *RoomService) CreateRoom(ctx context.Context, req *livekit.CreateRoomReq
 		return nil, twirp.InvalidArgumentError(ErrMetadataExceedsLimits.Error(), strconv.Itoa(int(s.limitConf.MaxMetadataSize)))
 	}
 
+	if !s.limitConf.CheckAgentDispatchCount(len(req.Agents)) {
+		return nil, twirp.InvalidArgumentError("agents", "too many agent dispatches")
+	}
 	for _, ad := range req.Agents {
 		if len(ad.AgentName) > limits.MaxIdentifierLength {
 			return nil, twirp.InvalidArgumentError("agent_name", "agent name exceeds limit")

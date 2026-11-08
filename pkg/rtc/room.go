@@ -110,6 +110,7 @@ type Room struct {
 
 	config          WebRTCConfig
 	roomConfig      config.RoomConfig
+	limitConfig     config.LimitConfig
 	audioConfig     *sfu.AudioConfig
 	serverInfo      *livekit.ServerInfo
 	telemetry       telemetry.TelemetryService
@@ -198,6 +199,12 @@ func (ad *agentDispatch) jobsLaunching() (jobsLaunched func()) {
 	}
 }
 
+func (ad *agentDispatch) hasPendingJobs() bool {
+	ad.lock.Lock()
+	defer ad.lock.Unlock()
+	return len(ad.pending) > 0
+}
+
 func (ad *agentDispatch) waitForPendingJobs() {
 	ad.lock.Lock()
 	cs := slices.Collect(maps.Keys(ad.pending))
@@ -249,6 +256,7 @@ func NewRoom(
 	internal *livekit.RoomInternal,
 	config WebRTCConfig,
 	roomConfig config.RoomConfig,
+	limitConfig config.LimitConfig,
 	audioConfig *sfu.AudioConfig,
 	serverInfo *livekit.ServerInfo,
 	telemetry telemetry.TelemetryService,
@@ -266,6 +274,7 @@ func NewRoom(
 		),
 		config:                               config,
 		roomConfig:                           roomConfig,
+		limitConfig:                          limitConfig,
 		audioConfig:                          audioConfig,
 		telemetry:                            telemetry,
 		egressLauncher:                       egressLauncher,
@@ -1912,9 +1921,24 @@ func (r *Room) createAgentDispatch(dispatch *livekit.AgentDispatch) (*agentDispa
 	ad := newAgentDispatch(dispatch)
 
 	r.lock.Lock()
+	var evicted *agentDispatch
+	if _, ok := r.agentDispatches[ad.Id]; !ok && !r.limitConfig.CheckAgentDispatchCount(len(r.agentDispatches)+1) {
+		// at the limit, make room by removing the oldest finished dispatch
+		evicted = r.oldestFinishedAgentDispatchLocked()
+		if evicted == nil {
+			r.lock.Unlock()
+			return nil, psrpc.NewErrorf(psrpc.ResourceExhausted, "agent dispatch limit exceeded")
+		}
+		delete(r.agentDispatches, evicted.Id)
+	}
 	r.agentDispatches[ad.Id] = ad
 	r.lock.Unlock()
 	if r.agentStore != nil {
+		if evicted != nil {
+			if err := r.agentStore.DeleteAgentDispatch(context.Background(), evicted.AgentDispatch); err != nil {
+				r.logger.Warnw("failed to delete finished agent dispatch", err, "dispatchID", evicted.Id)
+			}
+		}
 		err := r.agentStore.StoreAgentDispatch(context.Background(), ad.AgentDispatch)
 		if err != nil {
 			return nil, err
@@ -1922,6 +1946,45 @@ func (r *Room) createAgentDispatch(dispatch *livekit.AgentDispatch) (*agentDispa
 	}
 
 	return ad, nil
+}
+
+func (r *Room) oldestFinishedAgentDispatchLocked() *agentDispatch {
+	var oldest *agentDispatch
+	for _, ad := range r.agentDispatches {
+		if r.isAgentDispatchFinishedLocked(ad) && (oldest == nil || ad.State.CreatedAt < oldest.State.CreatedAt) {
+			oldest = ad
+		}
+	}
+	return oldest
+}
+
+// isAgentDispatchFinishedLocked reports whether a dispatch can no longer start or
+// run a job. A room job is launched only when its dispatch is created, so a
+// dispatch whose jobs are all room jobs that have ended is finished. A dispatch
+// with participant or publisher jobs launches a job for each new participant,
+// so it is never finished.
+func (r *Room) isAgentDispatchFinishedLocked(ad *agentDispatch) bool {
+	if ad.State == nil || len(ad.State.Jobs) == 0 || ad.hasPendingJobs() {
+		return false
+	}
+	for _, job := range ad.State.Jobs {
+		if job.Type != livekit.JobType_JT_ROOM || !r.isAgentJobEndedLocked(job) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *Room) isAgentJobEndedLocked(job *livekit.Job) bool {
+	if job.State == nil {
+		return false
+	}
+	if job.State.ParticipantIdentity == "" {
+		return job.State.Status == livekit.JobStatus_JS_SUCCESS || job.State.Status == livekit.JobStatus_JS_FAILED
+	}
+	// the entry is added when the job is accepted and removed when its agent leaves
+	aj := r.agentParticpants[livekit.ParticipantIdentity(job.State.ParticipantIdentity)]
+	return aj == nil || aj.Job != job
 }
 
 func (r *Room) createAgentDispatchFromRoomDispatch(rad *livekit.RoomAgentDispatch) (*agentDispatch, error) {

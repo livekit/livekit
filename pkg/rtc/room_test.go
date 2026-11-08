@@ -1030,6 +1030,7 @@ func newRoomWithParticipants(t *testing.T, opts testRoomOpts) *Room {
 			EmptyTimeout:     5 * 60,
 			DepartureTimeout: 1,
 		},
+		config.DefaultConfig.Limit,
 		&sfu.AudioConfig{
 			AudioLevelConfig: audio.AudioLevelConfig{
 				UpdateInterval:  audioUpdateInterval,
@@ -1281,6 +1282,19 @@ func TestSimulatedSpeakerUpdateBound(t *testing.T) {
 	}
 	require.Equal(t, 1, pending())
 	require.Eventually(t, func() bool { return pending() == 0 }, 3*time.Second, 50*time.Millisecond)
+}
+
+func TestAgentDispatchCountBound(t *testing.T) {
+	room := newRoomWithParticipants(t, testRoomOpts{})
+	for i := 0; i < config.DefaultConfig.Limit.MaxAgentDispatchesPerRoom; i++ {
+		_, err := room.createAgentDispatch(&livekit.AgentDispatch{Id: fmt.Sprint(i)})
+		require.NoError(t, err)
+	}
+	_, err := room.createAgentDispatch(&livekit.AgentDispatch{Id: "extra"})
+	require.Error(t, err)
+	_, err = room.createAgentDispatch(&livekit.AgentDispatch{Id: "0"})
+	require.NoError(t, err)
+	require.Len(t, room.agentDispatches, config.DefaultConfig.Limit.MaxAgentDispatchesPerRoom)
 }
 
 func TestHiddenParticipantCounts(t *testing.T) {
