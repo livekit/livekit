@@ -8,7 +8,7 @@ const DefaultTargetLoad = 0.7
 // an available worker before returning ResourceExhausted. This covers the
 // window where workers are scaling up (e.g. Kubernetes HPA/KEDA) or
 // temporarily at full capacity.
-const DefaultJobQueueTimeout = 30 * time.Second
+const DefaultJobQueueTimeout = 2 * time.Minute
 
 type Config struct {
 	EnableUserDataRecording bool          `yaml:"enable_user_data_recording"`

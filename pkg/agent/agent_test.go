@@ -260,6 +260,116 @@ func TestAgent(t *testing.T) {
 	})
 }
 
+func TestJobRequestWaitsForWorker(t *testing.T) {
+	testAgentName := "wait_agent"
+
+	t.Run("job is assigned when a new worker registers while waiting", func(t *testing.T) {
+		bus := psrpc.NewLocalMessageBus()
+
+		client := must.Get(rpc.NewAgentInternalClient(bus))
+		server := testutils.NewTestServer(bus)
+		t.Cleanup(server.Close)
+
+		// Register a worker that rejects all availability requests so that
+		// selectWorkerWeightedByLoad exhausts it and JobRequest enters the
+		// wait-for-notification path.
+		rejectWorker := server.SimulateAgentWorker(testutils.WithJobAvailabilityHandler(func(r testutils.AgentJobRequest) {
+			r.Reject()
+		}))
+		rejectWorker.Register(testAgentName, livekit.JobType_JT_ROOM)
+
+		job := &livekit.Job{
+			Id:         guid.New(guid.AgentJobPrefix),
+			DispatchId: guid.New(guid.AgentDispatchPrefix),
+			Type:       livekit.JobType_JT_ROOM,
+			Room:       &livekit.Room{},
+			AgentName:  testAgentName,
+		}
+
+		done := make(chan *rpc.JobRequestResponse, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			// Use EventuallyWithT to wait for topic subscription.
+			var resp *rpc.JobRequestResponse
+			var lastErr error
+			for i := 0; i < 100; i++ {
+				resp, lastErr = client.JobRequest(context.Background(), testAgentName, agent.RoomAgentTopic, job,
+					psrpc.WithRequestTimeout(10*time.Second))
+				if lastErr == nil {
+					done <- resp
+					return
+				}
+				// If topic not subscribed yet, psrpc returns NotFound — retry.
+				code, _ := psrpc.GetErrorCode(lastErr)
+				if code != psrpc.NotFound {
+					break
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			errCh <- lastErr
+		}()
+
+		// Give the job request time to exhaust the rejecting worker and enter wait.
+		time.Sleep(500 * time.Millisecond)
+
+		// Register an available worker — the notification should wake the waiter.
+		worker := server.SimulateAgentWorker(testutils.WithJobLoad(testutils.NewStableJobLoad(0)))
+		worker.Register(testAgentName, livekit.JobType_JT_ROOM)
+
+		select {
+		case resp := <-done:
+			require.NotNil(t, resp)
+			require.Equal(t, livekit.JobStatus_JS_RUNNING, resp.State.Status)
+		case err := <-errCh:
+			require.NoError(t, err, "job request should succeed after available worker registered")
+		case <-time.After(10 * time.Second):
+			require.Fail(t, "job request should have been assigned after worker registered")
+		}
+	})
+
+	t.Run("job request times out when no worker becomes available", func(t *testing.T) {
+		bus := psrpc.NewLocalMessageBus()
+
+		client := must.Get(rpc.NewAgentInternalClient(bus))
+		server := testutils.NewTestServer(bus)
+		t.Cleanup(server.Close)
+
+		// Register a worker that rejects all jobs.
+		rejectWorker := server.SimulateAgentWorker(testutils.WithJobAvailabilityHandler(func(r testutils.AgentJobRequest) {
+			r.Reject()
+		}))
+		rejectWorker.Register(testAgentName, livekit.JobType_JT_ROOM)
+
+		job := &livekit.Job{
+			Id:         guid.New(guid.AgentJobPrefix),
+			DispatchId: guid.New(guid.AgentDispatchPrefix),
+			Type:       livekit.JobType_JT_ROOM,
+			Room:       &livekit.Room{},
+			AgentName:  testAgentName,
+		}
+
+		start := time.Now()
+		var err error
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			_, err = client.JobRequest(context.Background(), testAgentName, agent.RoomAgentTopic, job,
+				psrpc.WithRequestTimeout(500*time.Millisecond))
+			// Keep retrying until the topic is subscribed and the request goes through.
+			code, ok := psrpc.GetErrorCode(err)
+			if ok && code == psrpc.NotFound {
+				assert.Fail(c, "topic not subscribed yet")
+			}
+		}, 5*time.Second, 50*time.Millisecond)
+		elapsed := time.Since(start)
+
+		require.Error(t, err)
+		code, ok := psrpc.GetErrorCode(err)
+		require.True(t, ok, "expected psrpc error, got: %v", err)
+		require.True(t, code == psrpc.ResourceExhausted || code == psrpc.DeadlineExceeded || code == psrpc.Unavailable,
+			"expected ResourceExhausted, DeadlineExceeded or Unavailable, got: %v", code)
+		require.GreaterOrEqual(t, elapsed, 400*time.Millisecond, "should have waited before timing out")
+	})
+}
+
 func testBatchJobRequest(t require.TestingT, batchSize int, totalJobs int, client rpc.AgentInternalClient, workers []*testutils.AgentWorker) <-chan struct{} {
 	var assigned atomic.Uint32
 	done := make(chan struct{})

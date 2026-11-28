@@ -37,6 +37,7 @@ import (
 	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/routing"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
+	prometheus "github.com/livekit/livekit-server/pkg/telemetry/prometheus"
 	"github.com/livekit/livekit-server/version"
 )
 
@@ -428,6 +429,11 @@ func (h *AgentHandler) JobRequest(ctx context.Context, job *livekit.Job) (*rpc.J
 	}
 
 	key := workerKey{job.AgentName, job.Namespace, job.Type, job.Deployment}
+	deadline := time.NewTimer(h.jobQueueTimeout)
+	defer deadline.Stop()
+
+	queueStart := time.Now()
+	queued := false
 	attempted := make(map[*agent.Worker]struct{})
 	for {
 		// Capture the notification channel before checking for workers so
@@ -439,16 +445,32 @@ func (h *AgentHandler) JobRequest(ctx context.Context, job *livekit.Job) (*rpc.J
 
 		selected, err := h.selectWorkerWeightedByLoad(key, attempted)
 		if err != nil {
+			if !queued {
+				queued = true
+				prometheus.AgentJobQueued(job.AgentName)
+			}
 			logger.Infow("no worker available, waiting for worker registration or capacity", "error", err)
 			select {
 			case <-ctx.Done():
+				waitMs := float64(time.Since(queueStart).Milliseconds())
+				prometheus.AgentJobQueueResolved(job.AgentName, "timeout", waitMs)
 				logger.Warnw("job request cancelled while waiting for worker", err)
+				return nil, psrpc.NewError(psrpc.ResourceExhausted, err)
+			case <-deadline.C:
+				waitMs := float64(time.Since(queueStart).Milliseconds())
+				prometheus.AgentJobQueueResolved(job.AgentName, "timeout", waitMs)
+				logger.Warnw("job request timed out waiting for worker", err)
 				return nil, psrpc.NewError(psrpc.ResourceExhausted, err)
 			case <-notify:
 				// A worker registered or capacity freed up — retry selection.
 				attempted = make(map[*agent.Worker]struct{})
 				continue
 			}
+		}
+
+		if queued {
+			waitMs := float64(time.Since(queueStart).Milliseconds())
+			prometheus.AgentJobQueueResolved(job.AgentName, "assigned", waitMs)
 		}
 
 		logger := logger.WithValues("workerID", selected.ID)
@@ -641,11 +663,19 @@ func (w *agentHandlerWorker) HandleUpdateJob(update *livekit.UpdateJobStatus) er
 }
 
 func (w *agentHandlerWorker) HandleUpdateWorker(update *livekit.UpdateWorkerStatus) error {
+	prevStatus := w.Worker.Status()
+	prevLoad := w.Worker.Load()
+
 	if err := w.Worker.HandleUpdateWorker(update); err != nil {
 		return err
 	}
 
-	// Worker status or load changed — wake waiters so they can re-evaluate.
-	w.h.notifyWorkerAvailable()
+	// Only wake waiters when capacity may have increased: the worker
+	// transitioned to AVAILABLE or its load decreased.
+	newStatus := w.Worker.Status()
+	newLoad := w.Worker.Load()
+	if newStatus == livekit.WorkerStatus_WS_AVAILABLE && (prevStatus != livekit.WorkerStatus_WS_AVAILABLE || newLoad < prevLoad) {
+		w.h.notifyWorkerAvailable()
+	}
 	return nil
 }
