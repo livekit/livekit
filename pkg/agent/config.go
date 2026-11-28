@@ -4,10 +4,17 @@ import "time"
 
 const DefaultTargetLoad = 0.7
 
+// DefaultJobQueueTimeout is the maximum time a job request will wait for
+// an available worker before returning ResourceExhausted. This covers the
+// window where workers are scaling up (e.g. Kubernetes HPA/KEDA) or
+// temporarily at full capacity.
+const DefaultJobQueueTimeout = 30 * time.Second
+
 type Config struct {
-	EnableUserDataRecording bool    `yaml:"enable_user_data_recording"`
-	EnableUserDataRedaction bool    `yaml:"enable_user_data_redaction"`
-	TargetLoad              float32 `yaml:"target_load,omitempty"`
+	EnableUserDataRecording bool          `yaml:"enable_user_data_recording"`
+	EnableUserDataRedaction bool          `yaml:"enable_user_data_redaction"`
+	TargetLoad              float32       `yaml:"target_load,omitempty"`
+	JobQueueTimeout         time.Duration `yaml:"job_queue_timeout,omitempty"`
 
 	// agent HTTP endpoints data plane; zero values take the endpoint package
 	// defaults

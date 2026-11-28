@@ -178,7 +178,11 @@ func (c *agentClient) LaunchJob(ctx context.Context, desc *JobRequest) *serverut
 				Attributes:      desc.Attributes,
 				ThreadId:        desc.ThreadId,
 			}
-			resp, err := c.client.JobRequest(context.Background(), topic, jobTypeTopic, job)
+			timeout := c.config.JobQueueTimeout
+			if timeout == 0 {
+				timeout = DefaultJobQueueTimeout
+			}
+			resp, err := c.client.JobRequest(context.Background(), topic, jobTypeTopic, job, psrpc.WithRequestTimeout(timeout))
 			if err != nil {
 				logger.Infow("failed to send job request", "error", err, "namespace", curNs, "jobType", desc.JobType, "agentName", desc.AgentName)
 				return
