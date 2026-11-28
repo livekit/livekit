@@ -52,7 +52,9 @@ func (r *RTCPReader) Close() error {
 		return nil
 	}
 
-	r.onClose()
+	if r.onClose != nil {
+		r.onClose()
+	}
 	return nil
 }
 
