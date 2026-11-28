@@ -64,6 +64,16 @@ func TestMedian(t *testing.T) {
 		require.Equal(t, uint8(252), Median(input))
 	})
 
+	t.Run("Int8 wide range", func(t *testing.T) {
+		input := []int8{-120, 126}
+		require.Equal(t, int8(3), Median(input))
+	})
+
+	t.Run("Int64 full range", func(t *testing.T) {
+		input := []int64{-9223372036854775808, 9223372036854775807}
+		require.Equal(t, int64(0), Median(input))
+	})
+
 	t.Run("Immutability test - caller slice is not sorted/mutated", func(t *testing.T) {
 		original := []int{3, 1, 4, 2}
 		input := slices.Clone(original)
