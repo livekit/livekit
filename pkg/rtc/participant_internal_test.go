@@ -1574,6 +1574,48 @@ func TestUnsequencedReliableDataBufferedWhileJoining(t *testing.T) {
 	})
 }
 
+type denySequence uint32
+
+func (s denySequence) CanReceiveDataPacket(_ *auth.ClaimGrants, dp *livekit.DataPacket) bool {
+	return dp.Sequence != uint32(s)
+}
+
+type requireSecureGrant struct{}
+
+func (requireSecureGrant) CanReceiveDataPacket(grants *auth.ClaimGrants, _ *livekit.DataPacket) bool {
+	return len(grants.Video.GetCanReceiveSecure()) > 0
+}
+
+func TestReceiveFilterSeesPermissionUpdates(t *testing.T) {
+	p := newParticipantForTest("receiver")
+	p.params.ReceiveFilter = requireSecureGrant{}
+	granted := p.ClaimGrants().Video.ToPermission()
+	granted.CanReceiveSecure = []livekit.SecureClass{livekit.SecureClass_SECURE_CLASS_CALL_INPUT}
+	revoked := p.ClaimGrants().Video.ToPermission()
+
+	require.True(t, p.SetPermission(granted))
+	require.True(t, p.CanReceiveDataPacket(&livekit.DataPacket{}))
+	require.True(t, p.SetPermission(revoked))
+	require.False(t, p.CanReceiveDataPacket(&livekit.DataPacket{}))
+}
+
+func TestJoiningReplaySkipsPacketsTheReceiveFilterDenies(t *testing.T) {
+	const sender = livekit.ParticipantID("PA_sender")
+	var cached []*types.DataMessageCache
+	for seq := uint32(1); seq <= 2; seq++ {
+		data, err := proto.Marshal(&livekit.DataPacket{Sequence: seq})
+		require.NoError(t, err)
+		cached = append(cached, &types.DataMessageCache{SenderID: sender, Seq: seq, Data: data})
+	}
+	p := newParticipantForTest("joiner")
+	p.params.ReceiveFilter = denySequence(2)
+	p.params.ParticipantHelper.(*typesfakes.FakeLocalParticipantHelper).GetCachedReliableDataMessageReturns(cached)
+
+	p.replayJoiningReliableMessages()
+
+	require.Equal(t, uint32(1), p.reliableDataInfo.joiningMessageLastWrittenSeqs[sender])
+}
+
 func TestMigratingInParticipantWaitsForReconnectResponse(t *testing.T) {
 	// a migrating in participant resumes on a ReconnectResponse, the client takes it only
 	// as the first message on the resumed signal connection, so everything else waits
