@@ -37,7 +37,7 @@ import (
 	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/routing"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
-	prometheus "github.com/livekit/livekit-server/pkg/telemetry/prometheus"
+	promutil "github.com/livekit/livekit-server/pkg/telemetry/prometheus"
 	"github.com/livekit/livekit-server/version"
 )
 
@@ -447,18 +447,18 @@ func (h *AgentHandler) JobRequest(ctx context.Context, job *livekit.Job) (*rpc.J
 		if err != nil {
 			if !queued {
 				queued = true
-				prometheus.AgentJobQueued(job.AgentName)
+				promutil.AgentJobQueued(job.AgentName)
 			}
 			logger.Infow("no worker available, waiting for worker registration or capacity", "error", err)
 			select {
 			case <-ctx.Done():
 				waitMs := float64(time.Since(queueStart).Milliseconds())
-				prometheus.AgentJobQueueResolved(job.AgentName, "timeout", waitMs)
+				promutil.AgentJobQueueResolved(job.AgentName, "timeout", waitMs)
 				logger.Warnw("job request cancelled while waiting for worker", err)
 				return nil, psrpc.NewError(psrpc.ResourceExhausted, err)
 			case <-deadline.C:
 				waitMs := float64(time.Since(queueStart).Milliseconds())
-				prometheus.AgentJobQueueResolved(job.AgentName, "timeout", waitMs)
+				promutil.AgentJobQueueResolved(job.AgentName, "timeout", waitMs)
 				logger.Warnw("job request timed out waiting for worker", err)
 				return nil, psrpc.NewError(psrpc.ResourceExhausted, err)
 			case <-notify:
@@ -466,11 +466,6 @@ func (h *AgentHandler) JobRequest(ctx context.Context, job *livekit.Job) (*rpc.J
 				attempted = make(map[*agent.Worker]struct{})
 				continue
 			}
-		}
-
-		if queued {
-			waitMs := float64(time.Since(queueStart).Milliseconds())
-			prometheus.AgentJobQueueResolved(job.AgentName, "assigned", waitMs)
 		}
 
 		logger := logger.WithValues("workerID", selected.ID)
@@ -495,6 +490,10 @@ func (h *AgentHandler) JobRequest(ctx context.Context, job *livekit.Job) (*rpc.J
 			h.mu.Unlock()
 			fallthrough
 		case livekit.JobStatus_JS_SUCCESS:
+			if queued {
+				waitMs := float64(time.Since(queueStart).Milliseconds())
+				promutil.AgentJobQueueResolved(job.AgentName, "assigned", waitMs)
+			}
 			return &rpc.JobRequestResponse{
 				State: state,
 			}, nil
@@ -528,8 +527,10 @@ func (h *AgentHandler) JobRequestAffinity(ctx context.Context, job *livekit.Job)
 	// Return a small positive affinity when workers are registered but all
 	// at capacity so that psrpc still routes the request to this node,
 	// giving JobRequest a chance to wait for capacity to free up.
+	// Use a value small enough to never outbid a node with real available
+	// capacity (the minimum real bid is targetLoad - workerLoad > 0).
 	if affinity == 0 && hasWorkers {
-		return 0.01
+		return 0.001
 	}
 
 	return affinity
@@ -663,18 +664,16 @@ func (w *agentHandlerWorker) HandleUpdateJob(update *livekit.UpdateJobStatus) er
 }
 
 func (w *agentHandlerWorker) HandleUpdateWorker(update *livekit.UpdateWorkerStatus) error {
-	prevStatus := w.Worker.Status()
-	prevLoad := w.Worker.Load()
-
 	if err := w.Worker.HandleUpdateWorker(update); err != nil {
 		return err
 	}
 
-	// Only wake waiters when capacity may have increased: the worker
-	// transitioned to AVAILABLE or its load decreased.
-	newStatus := w.Worker.Status()
-	newLoad := w.Worker.Load()
-	if newStatus == livekit.WorkerStatus_WS_AVAILABLE && (prevStatus != livekit.WorkerStatus_WS_AVAILABLE || newLoad < prevLoad) {
+	// Wake waiters whenever a worker reports AVAILABLE status. This
+	// handles both capacity increases (load decrease, status transition)
+	// and workers that start accepting jobs without changing their
+	// reported load (e.g. after warm-up). The cost of a spurious wakeup
+	// is a single selectWorkerWeightedByLoad retry.
+	if w.Worker.Status() == livekit.WorkerStatus_WS_AVAILABLE {
 		w.h.notifyWorkerAvailable()
 	}
 	return nil
