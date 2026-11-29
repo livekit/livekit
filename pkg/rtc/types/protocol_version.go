@@ -16,7 +16,9 @@ package types
 
 type ProtocolVersion int
 
-const CurrentProtocol = 19
+// 20: DataPacket.DataStreamOnBehalfOfIdentity and DataStreamActualSenderIdentity are set
+// whenever an agent sends a packet on behalf of another participant.
+const CurrentProtocol = 20
 
 func (v ProtocolVersion) SupportsPackedStreamId() bool {
 	return v > 0

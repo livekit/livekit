@@ -25,7 +25,7 @@ import (
 	"github.com/livekit/livekit-server/pkg/rtc/types/typesfakes"
 )
 
-func TestDataPacketActualSender(t *testing.T) {
+func TestDataPacketOnBehalfOf(t *testing.T) {
 	textHeader := func() *livekit.DataPacket_StreamHeader {
 		return &livekit.DataPacket_StreamHeader{StreamHeader: &livekit.DataStream_Header{
 			StreamId:      "s1",
@@ -58,66 +58,65 @@ func TestDataPacketActualSender(t *testing.T) {
 	}
 	// a client forging the fields as if an agent sent the packet on someone else's behalf
 	forge := func(dp *livekit.DataPacket) *livekit.DataPacket {
-		dp.DataStreamActualSenderOverwritten = true
-		dp.DataStreamSendingOnBehalf = true
-		dp.DataStreamActualSenderIdentity = "forged"
+		dp.DataStreamOnBehalfOfIdentity = "forged-on-behalf-of"
+		dp.DataStreamActualSenderIdentity = "forged-sender"
 		return dp
 	}
 
 	testCases := []struct {
-		name             string
-		agent            bool
-		hidden           bool
-		packet           *livekit.DataPacket
-		expectedIdentity string
-		expectedOnBehalf bool
-		expectedSender   string
-		expectedGenerate bool
+		name               string
+		agent              bool
+		hidden             bool
+		packet             *livekit.DataPacket
+		expectedIdentity   string
+		expectedOnBehalfOf string
+		expectedSender     string
+		expectedGenerated  bool
 	}{
 		{
-			name:             "agent text stream header on behalf of another participant",
-			agent:            true,
-			packet:           forge(&livekit.DataPacket{ParticipantIdentity: "user", Value: textHeader()}),
-			expectedIdentity: "user",
-			expectedOnBehalf: true,
-			expectedSender:   "sender",
-			expectedGenerate: true,
+			name:               "agent text stream header on behalf of another participant",
+			agent:              true,
+			packet:             forge(&livekit.DataPacket{ParticipantIdentity: "user", Value: textHeader()}),
+			expectedIdentity:   "user",
+			expectedOnBehalfOf: "user",
+			expectedSender:     "sender",
+			expectedGenerated:  true,
 		},
 		{
-			name:             "agent encrypted packet on behalf of another participant",
-			agent:            true,
-			packet:           &livekit.DataPacket{ParticipantIdentity: "user", Value: encrypted()},
-			expectedIdentity: "user",
-			expectedOnBehalf: true,
-			expectedSender:   "sender",
+			name:               "agent chat message on behalf of another participant",
+			agent:              true,
+			packet:             forge(&livekit.DataPacket{ParticipantIdentity: "user", Value: chatMessage()}),
+			expectedIdentity:   "user",
+			expectedOnBehalfOf: "user",
+			expectedSender:     "sender",
+			expectedGenerated:  true,
 		},
 		{
-			name:             "agent chat message on behalf of another participant",
-			agent:            true,
-			packet:           forge(&livekit.DataPacket{ParticipantIdentity: "user", Value: chatMessage()}),
-			expectedIdentity: "user",
-			expectedOnBehalf: true,
-			expectedSender:   "sender",
-			expectedGenerate: true,
+			name:               "agent encrypted packet on behalf of another participant keeps the agent identity",
+			agent:              true,
+			packet:             forge(&livekit.DataPacket{ParticipantIdentity: "user", Value: encrypted()}),
+			expectedIdentity:   "sender",
+			expectedOnBehalfOf: "user",
+			expectedSender:     "sender",
 		},
 		{
-			name:             "hidden agent text stream header on behalf of another participant",
-			agent:            true,
-			hidden:           true,
-			packet:           &livekit.DataPacket{ParticipantIdentity: "user", Value: textHeader()},
-			expectedIdentity: "user",
-			expectedOnBehalf: true,
-			expectedSender:   "",
-			expectedGenerate: true,
+			name:               "hidden agent text stream header on behalf of another participant",
+			agent:              true,
+			hidden:             true,
+			packet:             &livekit.DataPacket{ParticipantIdentity: "user", Value: textHeader()},
+			expectedIdentity:   "user",
+			expectedOnBehalfOf: "user",
+			expectedSender:     "",
+			expectedGenerated:  true,
 		},
 		{
-			name:             "hidden agent encrypted packet on behalf of another participant",
-			agent:            true,
-			hidden:           true,
-			packet:           &livekit.DataPacket{ParticipantIdentity: "user", Value: encrypted()},
-			expectedIdentity: "user",
-			expectedOnBehalf: true,
-			expectedSender:   "",
+			name:               "hidden agent encrypted packet on behalf of another participant",
+			agent:              true,
+			hidden:             true,
+			packet:             &livekit.DataPacket{ParticipantIdentity: "user", Value: encrypted()},
+			expectedIdentity:   "",
+			expectedOnBehalfOf: "user",
+			expectedSender:     "",
 		},
 		{
 			name:             "agent byte stream header cannot be sent on behalf of another participant",
@@ -126,13 +125,13 @@ func TestDataPacketActualSender(t *testing.T) {
 			expectedIdentity: "sender",
 		},
 		{
-			name:             "agent stream chunk keeps the agent identity",
+			name:             "agent stream chunk cannot be sent on behalf of another participant",
 			agent:            true,
 			packet:           forge(&livekit.DataPacket{ParticipantIdentity: "user", Value: chunk()}),
 			expectedIdentity: "sender",
 		},
 		{
-			name:             "agent stream trailer keeps the agent identity",
+			name:             "agent stream trailer cannot be sent on behalf of another participant",
 			agent:            true,
 			packet:           forge(&livekit.DataPacket{ParticipantIdentity: "user", Value: trailer()}),
 			expectedIdentity: "sender",
@@ -158,6 +157,11 @@ func TestDataPacketActualSender(t *testing.T) {
 		{
 			name:             "regular participant text stream header cannot claim another identity",
 			packet:           forge(&livekit.DataPacket{ParticipantIdentity: "user", Value: textHeader()}),
+			expectedIdentity: "sender",
+		},
+		{
+			name:             "regular participant chat message cannot claim another identity",
+			packet:           forge(&livekit.DataPacket{ParticipantIdentity: "user", Value: chatMessage()}),
 			expectedIdentity: "sender",
 		},
 		{
@@ -194,14 +198,13 @@ func TestDataPacketActualSender(t *testing.T) {
 			require.Equal(t, 1, listener.OnDataMessageCallCount())
 			_, _, dp := listener.OnDataMessageArgsForCall(0)
 			require.Equal(t, tc.expectedIdentity, dp.ParticipantIdentity)
-			require.True(t, dp.DataStreamActualSenderOverwritten)
-			require.Equal(t, tc.expectedOnBehalf, dp.DataStreamSendingOnBehalf)
+			require.Equal(t, tc.expectedOnBehalfOf, dp.DataStreamOnBehalfOfIdentity)
 			require.Equal(t, tc.expectedSender, dp.DataStreamActualSenderIdentity)
 			if textHeader := dp.GetStreamHeader().GetTextHeader(); textHeader != nil {
-				require.Equal(t, tc.expectedGenerate, textHeader.Generated)
+				require.Equal(t, tc.expectedGenerated, textHeader.Generated)
 			}
 			if chatMessage := dp.GetChatMessage(); chatMessage != nil {
-				require.Equal(t, tc.expectedGenerate, chatMessage.Generated)
+				require.Equal(t, tc.expectedGenerated, chatMessage.Generated)
 			}
 		})
 	}

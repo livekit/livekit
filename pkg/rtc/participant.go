@@ -2592,6 +2592,7 @@ func (p *ParticipantImpl) handleReceivedDataMessage(kind livekit.DataPacket_Kind
 	shouldForwardData := true
 	shouldForwardMetrics := false
 	overrideSenderIdentity := true
+	sentOnBehalf := false
 	// only forward on user payloads
 	switch payload := dp.Value.(type) {
 	case *livekit.DataPacket_User:
@@ -2628,6 +2629,7 @@ func (p *ParticipantImpl) handleReceivedDataMessage(kind livekit.DataPacket_Kind
 		}
 		if p.IsAgent() && dp.ParticipantIdentity != "" && string(p.params.Identity) != dp.ParticipantIdentity {
 			overrideSenderIdentity = false
+			sentOnBehalf = true
 			payload.ChatMessage.Generated = true
 		}
 	case *livekit.DataPacket_Metrics:
@@ -2692,6 +2694,7 @@ func (p *ParticipantImpl) handleReceivedDataMessage(kind livekit.DataPacket_Kind
 			case *livekit.DataStream_Header_TextHeader:
 				contentHeader.TextHeader.Generated = true
 				overrideSenderIdentity = false
+				sentOnBehalf = true
 			default:
 				overrideSenderIdentity = true
 			}
@@ -2709,39 +2712,38 @@ func (p *ParticipantImpl) handleReceivedDataMessage(kind livekit.DataPacket_Kind
 			return
 		}
 		// The payload can't be inspected, so an agent's encrypted packet sent on another
-		// participant's behalf (an end-to-end encrypted transcription stream) keeps that
-		// identity, with the agent recorded as the actual sender below.
+		// participant's behalf (e.g. an end-to-end encrypted transcription stream) still has
+		// its identity overwritten with the agent's, and the participant it was sent on
+		// behalf of is recorded below.
 		if p.IsAgent() && dp.ParticipantIdentity != "" && string(p.params.Identity) != dp.ParticipantIdentity {
-			overrideSenderIdentity = false
+			sentOnBehalf = true
 		}
 	default:
 		p.pubLogger.Warnw("received unsupported data packet", nil, "payload", payload)
 	}
 
+	// The data stream on-behalf-of fields are only ever set by the SFU, so they are cleared
+	// on every packet, replacing anything the client sent. When an agent sends a packet on
+	// behalf of another participant, they record who it was sent on behalf of and who
+	// actually sent it. This is recorded before the identity is overwritten below, which
+	// still happens for encrypted packets.
+	dp.DataStreamOnBehalfOfIdentity = ""
+	dp.DataStreamActualSenderIdentity = ""
+	if sentOnBehalf {
+		dp.DataStreamOnBehalfOfIdentity = dp.ParticipantIdentity
+		if !p.Hidden() {
+			dp.DataStreamActualSenderIdentity = string(p.params.Identity)
+		}
+	}
+
 	// SFU typically asserts the sender's identity. However, agents are able to
-	// publish text streams (e.g. transcriptions) on behalf of another participant,
-	// either as a text stream header or as an encrypted packet whose payload can't be
-	// inspected, and (for backwards compatibility) chat messages. In those cases we'd
-	// leave the existing identity on the data packet alone.
-	//
-	// The data stream actual sender fields are only ever set by the SFU, so all of them
-	// are overwritten on every packet, replacing anything the client sent. They tell
-	// receivers which participant really sent a packet that is attributed to someone else.
-	dp.DataStreamActualSenderOverwritten = true
+	// publish data on behalf of the participant in case of transcriptions/text streams
+	// in those cases we'd leave the existing identity on the data packet alone.
 	if overrideSenderIdentity {
 		if p.Hidden() {
 			dp.ParticipantIdentity = ""
 		} else {
 			dp.ParticipantIdentity = string(p.params.Identity)
-		}
-		dp.DataStreamSendingOnBehalf = false
-		dp.DataStreamActualSenderIdentity = ""
-	} else {
-		dp.DataStreamSendingOnBehalf = true
-		if p.Hidden() {
-			dp.DataStreamActualSenderIdentity = ""
-		} else {
-			dp.DataStreamActualSenderIdentity = string(p.params.Identity)
 		}
 	}
 
