@@ -259,6 +259,7 @@ func (s *RTCService) validateInternal(
 
 		reconnectReason, _ := strconv.Atoi(r.FormValue("reconnect_reason")) // 0 means unknown reason
 		pi.ReconnectReason = livekit.ReconnectReason(reconnectReason)
+		pi.LastPongTimestamp, _ = strconv.ParseInt(r.FormValue("last_pong_timestamp"), 10, 64) // 0 means not known
 
 		if pi.Reconnect {
 			pi.ID = livekit.ParticipantID(r.FormValue("sid"))
@@ -298,6 +299,7 @@ func (s *RTCService) validateInternal(
 
 		pi.Reconnect = joinRequest.Reconnect
 		pi.ReconnectReason = joinRequest.ReconnectReason
+		pi.LastPongTimestamp = joinRequest.LastPongTimestamp
 		pi.ID = livekit.ParticipantID(joinRequest.ParticipantSid)
 	}
 
