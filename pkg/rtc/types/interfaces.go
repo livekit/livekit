@@ -466,6 +466,8 @@ type LocalParticipantHelper interface {
 	GetSubscriberForwarderState(p LocalParticipant) (map[livekit.TrackID]*livekit.RTPForwarderState, error)
 	ShouldRegressCodec() bool
 	GetCachedReliableDataMessage(seqs map[livekit.ParticipantID]uint32) []*DataMessageCache
+	// IsMigratingOut reports whether another node is taking over the participant
+	IsMigratingOut(p LocalParticipant) bool
 }
 
 //counterfeiter:generate . LocalParticipant

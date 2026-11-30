@@ -78,6 +78,7 @@ const (
 	publisherAnswerDynacastResendMaxDelay = 8 * time.Second
 
 	disconnectCleanupDuration          = 5 * time.Second
+	disconnectMigrationWaitMax         = 75 * time.Second
 	migrationWaitDuration              = 3 * time.Second
 	migrationWaitContinuousMsgDuration = 2 * time.Second
 
@@ -2873,18 +2874,34 @@ func (p *ParticipantImpl) clearDisconnectTimer() {
 	p.lock.Unlock()
 }
 
-func (p *ParticipantImpl) setupDisconnectTimer() {
+func (p *ParticipantImpl) setupDisconnectTimer(cleanupDuration time.Duration, migrationWaitMax time.Duration) {
 	p.clearDisconnectTimer()
 
-	p.lock.Lock()
-	p.disconnectTimer = time.AfterFunc(disconnectCleanupDuration, func() {
-		p.clearDisconnectTimer()
+	migrationWaitDeadline := time.Now().Add(migrationWaitMax)
 
+	p.lock.Lock()
+	var timer *time.Timer
+	timer = time.AfterFunc(cleanupDuration, func() {
 		if p.IsClosed() || p.IsDisconnected() {
+			p.clearDisconnectTimer()
 			return
 		}
+
+		// the node taking over the participant closes it when the migration completes
+		if p.helper().IsMigratingOut(p) && time.Now().Before(migrationWaitDeadline) {
+			p.lock.Lock()
+			// a cleared timer stays cleared
+			if p.disconnectTimer == timer {
+				timer.Reset(cleanupDuration)
+			}
+			p.lock.Unlock()
+			return
+		}
+
+		p.clearDisconnectTimer()
 		_ = p.Close(true, types.ParticipantCloseReasonPeerConnectionDisconnected, false)
 	})
+	p.disconnectTimer = timer
 	p.lock.Unlock()
 }
 
@@ -2906,7 +2923,7 @@ func (p *ParticipantImpl) onAnyTransportFailed() {
 	p.CloseSignalConnection(types.SignallingCloseReasonTransportFailure)
 
 	// detect when participant has actually left.
-	p.setupDisconnectTimer()
+	p.setupDisconnectTimer(disconnectCleanupDuration, disconnectMigrationWaitMax)
 }
 
 // subscriberRTCPWorker sends SenderReports periodically when the participant is subscribed to
