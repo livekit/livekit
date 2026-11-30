@@ -555,6 +555,7 @@ func (r *Room) ResumeParticipant(
 	responseSink routing.MessageSink,
 	resolveICE func() (*livekit.ICEConfig, []*livekit.ICEServer),
 	reason livekit.ReconnectReason,
+	lastPongTimestamp int64,
 ) error {
 	r.ReplaceParticipantRequestSource(p.Identity(), requestSource)
 	// close previous sink, and link to new one
@@ -591,7 +592,7 @@ func (r *Room) ResumeParticipant(
 		ClientConfiguration: p.GetClientConfiguration(),
 		ServerInfo:          r.serverInfo,
 		LastMessageSeq:      p.GetLastReliableSequence(false),
-	}, nil); err != nil {
+	}, nil, lastPongTimestamp); err != nil {
 		return err
 	}
 

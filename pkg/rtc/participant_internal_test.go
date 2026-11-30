@@ -609,7 +609,7 @@ func TestRecentlyDisconnectedKeepsUpdateOrder(t *testing.T) {
 		}}))
 	}
 
-	disconnected := p.GetRecentlyDisconnectedParticipants()
+	disconnected := p.GetRecentlyDisconnectedParticipants(0)
 	require.Len(t, disconnected, 1)
 	require.Equal(t, "PA_127", disconnected[0].Sid)
 
@@ -622,9 +622,47 @@ func TestRecentlyDisconnectedKeepsUpdateOrder(t *testing.T) {
 		State:    livekit.ParticipantInfo_ACTIVE,
 	}}))
 
-	disconnected = p.GetRecentlyDisconnectedParticipants()
+	disconnected = p.GetRecentlyDisconnectedParticipants(0)
 	require.Len(t, disconnected, 1)
 	require.Equal(t, "PA_127", disconnected[0].Sid)
+}
+
+func TestRecentlyDisconnectedSinceLastPong(t *testing.T) {
+	p := newParticipantForTest("test")
+
+	require.NoError(t, p.SendParticipantUpdate([]*livekit.ParticipantInfo{{
+		Sid:      "PA_before",
+		Identity: "before",
+		Version:  1,
+		State:    livekit.ParticipantInfo_DISCONNECTED,
+	}}))
+
+	// the disconnect is 10 seconds old when requests buffered by the offline client
+	// arrive and move last signal receive time to just before the resume
+	p.updateLock.Lock()
+	info, _ := p.updateCache.Peek("PA_before")
+	info.updatedAt = info.updatedAt.Add(-10 * time.Second)
+	p.updateCache.Add("PA_before", info)
+	p.updateLock.Unlock()
+	p.UpdateLastSeenSignal()
+
+	require.Empty(t, p.GetRecentlyDisconnectedParticipants(0))
+
+	// the client processed its last pong 500 ms after the disconnect, which is within the look back
+	disconnected := p.GetRecentlyDisconnectedParticipants(info.updatedAt.Add(500 * time.Millisecond).UnixMilli())
+	require.Len(t, disconnected, 1)
+	require.Equal(t, "PA_before", disconnected[0].Sid)
+
+	// a last pong time later than last signal receive time does not shorten the look back
+	require.NoError(t, p.SendParticipantUpdate([]*livekit.ParticipantInfo{{
+		Sid:      "PA_now",
+		Identity: "now",
+		Version:  1,
+		State:    livekit.ParticipantInfo_DISCONNECTED,
+	}}))
+	disconnected = p.GetRecentlyDisconnectedParticipants(time.Now().Add(time.Minute).UnixMilli())
+	require.Len(t, disconnected, 1)
+	require.Equal(t, "PA_now", disconnected[0].Sid)
 }
 
 // after disconnection, things should continue to function and not panic
@@ -1593,6 +1631,7 @@ func TestMigratingInParticipantWaitsForReconnectResponse(t *testing.T) {
 		require.NoError(t, p.HandleReconnectAndSendResponse(
 			&livekit.ReconnectResponse{LastMessageSeq: 21},
 			nil,
+			0,
 		))
 		require.True(t, p.IsReady())
 
@@ -1618,6 +1657,7 @@ func TestMigratingInParticipantWaitsForReconnectResponse(t *testing.T) {
 		require.NoError(t, p.HandleReconnectAndSendResponse(
 			&livekit.ReconnectResponse{},
 			nil,
+			0,
 		))
 
 		require.Equal(t, 2, sink.WriteMessageCallCount())
@@ -1640,6 +1680,7 @@ func TestMigratingInParticipantWaitsForReconnectResponse(t *testing.T) {
 		require.NoError(t, p.HandleReconnectAndSendResponse(
 			&livekit.ReconnectResponse{},
 			nil,
+			0,
 		))
 		require.True(t, p.IsReady())
 		require.Zero(t, sink.WriteMessageCallCount())
@@ -1680,6 +1721,7 @@ func TestResumedParticipantWaitsForReconnectResponse(t *testing.T) {
 		require.NoError(t, p.HandleReconnectAndSendResponse(
 			&livekit.ReconnectResponse{LastMessageSeq: 7},
 			nil,
+			0,
 		))
 
 		require.Equal(t, 2, sink.WriteMessageCallCount())
@@ -1716,6 +1758,7 @@ func TestResumedParticipantWaitsForReconnectResponse(t *testing.T) {
 		require.NoError(t, p.HandleReconnectAndSendResponse(
 			&livekit.ReconnectResponse{},
 			nil,
+			0,
 		))
 		require.Zero(t, sink.WriteMessageCallCount())
 

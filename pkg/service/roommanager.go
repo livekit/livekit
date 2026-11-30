@@ -379,6 +379,7 @@ func (r *RoomManager) StartSession(
 					return r.resumeICE(room.Name(), participant, apiKey, pi.CandidateProtocol)
 				},
 				pi.ReconnectReason,
+				pi.LastPongTimestamp,
 			); err != nil {
 				participant.GetLogger().Warnw("could not resume participant", err)
 				prometheus.IncrementParticipantRtcCanceled(1, participant.IsWarpEnabled(), participant.GetClientInfo().GetSdk())
