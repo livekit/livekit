@@ -33,6 +33,7 @@ import (
 	"github.com/livekit/mediatransportutil/pkg/rtcconfig"
 	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/codecs/mime"
+	"github.com/livekit/protocol/egress"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/observability"
@@ -739,23 +740,18 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 	prometheus.RoomStarted()
 	prometheus.RoomIncludedStarted(roomName)
 
-	if created && createRoom.GetEgress().GetRoom() != nil {
-		if r.egressLauncher == nil {
-			newRoom.Release()
-			return nil, ErrEgressNotConnected
-		}
+	if created {
+		if req := egress.AutoRoomRequest(createRoom.GetEgress(), createRoom.Name); req != nil {
+			if r.egressLauncher == nil {
+				newRoom.Release()
+				return nil, ErrEgressNotConnected
+			}
 
-		// ensure room name matches
-		createRoom.Egress.Room.RoomName = createRoom.Name
-		_, err = r.egressLauncher.StartEgress(ctx, &rpc.StartEgressRequest{
-			Request: &rpc.StartEgressRequest_RoomComposite{
-				RoomComposite: createRoom.Egress.Room,
-			},
-			RoomId: ri.Sid,
-		})
-		if err != nil {
-			newRoom.Release()
-			return nil, err
+			req.RoomId = ri.Sid
+			if _, err = r.egressLauncher.StartEgress(ctx, req); err != nil {
+				newRoom.Release()
+				return nil, err
+			}
 		}
 	}
 

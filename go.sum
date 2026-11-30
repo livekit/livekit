@@ -178,8 +178,8 @@ github.com/livekit/mageutil v0.0.0-20250511045019-0f1ff63f7731 h1:9x+U2HGLrSw5AT
 github.com/livekit/mageutil v0.0.0-20250511045019-0f1ff63f7731/go.mod h1:Rs3MhFwutWhGwmY1VQsygw28z5bWcnEYmS1OG9OxjOQ=
 github.com/livekit/mediatransportutil v0.0.0-20261116220501-6af81419a977 h1:Pe6Hmo7ZWuTiCNHuRqc/7DDRn4MQjNBO6EcQcmaeRhA=
 github.com/livekit/mediatransportutil v0.0.0-20261116220501-6af81419a977/go.mod h1:/T+BvdqiQN7mYJJk5EFFqbdbe7yBAvR8Ilx5kMVzT4M=
-github.com/livekit/protocol v1.55.1-0.20261130125651-90cb597870fe h1:gre68IqVFhYXLzf6lwL32BN5fZVUE0k/3KpseYH3ON4=
-github.com/livekit/protocol v1.55.1-0.20261130125651-90cb597870fe/go.mod h1:nMEqUOj5v+v+GsAgVifdu7yvuhoJu6fAt674ObTIe/8=
+github.com/livekit/protocol v1.55.1-0.20261130182545-6d9a081121ea h1:VRjnyS4xvbSXmmdJRFW76VH3VhRMCEEyYRSUv2K+M4g=
+github.com/livekit/protocol v1.55.1-0.20261130182545-6d9a081121ea/go.mod h1:nMEqUOj5v+v+GsAgVifdu7yvuhoJu6fAt674ObTIe/8=
 github.com/livekit/psrpc v0.8.3-0.20261124192832-2826b474becf h1:Z1NNwvGWTs7F3BpYX+Xb8KiLN8G/5Je25yIwjzhh5u8=
 github.com/livekit/psrpc v0.8.3-0.20261124192832-2826b474becf/go.mod h1:Eh8f060LOzgeLY9BUSZ2Rb59gUpIlldfgv5Dlextiio=
 github.com/livekit/webrtc-pion/v4 v4.2.25-warp.5 h1:LWTZxaUQQrgMmIoFDjPEyfv1H6nAYdsBvN8y94k8O+I=
