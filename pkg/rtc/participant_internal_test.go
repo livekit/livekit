@@ -2304,4 +2304,23 @@ func TestDisconnectTimerWaitsForMigrationOut(t *testing.T) {
 		time.Sleep(5 * cleanupDuration)
 		require.False(t, p.IsClosed())
 	})
+
+	t.Run("a timer cleared during the migration check stays cleared", func(t *testing.T) {
+		p, helper := setup(t)
+		checking := make(chan struct{})
+		cleared := make(chan struct{})
+		helper.IsMigratingOutCalls(func(types.LocalParticipant) bool {
+			close(checking)
+			<-cleared
+			return false
+		})
+
+		p.setupDisconnectTimer(cleanupDuration, time.Minute)
+		<-checking
+		p.clearDisconnectTimer()
+		close(cleared)
+
+		time.Sleep(5 * cleanupDuration)
+		require.False(t, p.IsClosed())
+	})
 }

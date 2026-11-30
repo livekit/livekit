@@ -2888,17 +2888,22 @@ func (p *ParticipantImpl) setupDisconnectTimer(cleanupDuration time.Duration, mi
 		}
 
 		// the node taking over the participant closes it when the migration completes
-		if p.helper().IsMigratingOut(p) && time.Now().Before(migrationWaitDeadline) {
-			p.lock.Lock()
-			// a cleared timer stays cleared
-			if p.disconnectTimer == timer {
-				timer.Reset(cleanupDuration)
-			}
+		wait := p.helper().IsMigratingOut(p) && time.Now().Before(migrationWaitDeadline)
+
+		p.lock.Lock()
+		// a timer cleared during the check above stays cleared
+		if p.disconnectTimer != timer {
 			p.lock.Unlock()
 			return
 		}
+		if wait {
+			timer.Reset(cleanupDuration)
+			p.lock.Unlock()
+			return
+		}
+		p.disconnectTimer = nil
+		p.lock.Unlock()
 
-		p.clearDisconnectTimer()
 		_ = p.Close(true, types.ParticipantCloseReasonPeerConnectionDisconnected, false)
 	})
 	p.disconnectTimer = timer
