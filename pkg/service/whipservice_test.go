@@ -17,12 +17,14 @@ package service_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/rpc"
@@ -30,6 +32,7 @@ import (
 
 	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/routing/routingfakes"
+	"github.com/livekit/livekit-server/pkg/rtc"
 	"github.com/livekit/livekit-server/pkg/service"
 	"github.com/livekit/livekit-server/pkg/service/servicefakes"
 )
@@ -70,4 +73,76 @@ func TestWHIPCreateWithAutoCreateDisabled(t *testing.T) {
 		_, router := post(t, &auth.VideoGrant{RoomJoin: true, RoomCreate: true, Room: "new-room"})
 		require.NotZero(t, router.GetNodeForRoomCallCount())
 	})
+}
+
+type failingWHIPParticipantClient struct {
+	rpc.TypedWHIPParticipantClient
+	err error
+}
+
+func (c *failingWHIPParticipantClient) ICETrickle(context.Context, rpc.ParticipantTopic, *rpc.WHIPParticipantICETrickleRequest, ...psrpc.RequestOption) (*emptypb.Empty, error) {
+	return nil, c.err
+}
+
+func (c *failingWHIPParticipantClient) ICERestart(context.Context, rpc.ParticipantTopic, *rpc.WHIPParticipantICERestartRequest, ...psrpc.RequestOption) (*rpc.WHIPParticipantICERestartResponse, error) {
+	return nil, c.err
+}
+
+func TestWHIPErrorResponse(t *testing.T) {
+	const (
+		sdp     = "application/sdp"
+		sdpFrag = "application/trickle-ice-sdpfrag"
+	)
+	joinGrant := &auth.VideoGrant{RoomJoin: true, Room: "room"}
+	rpcErr := errors.New("rpc failed")
+
+	tests := []struct {
+		name        string
+		method      string
+		path        string
+		contentType string
+		ifMatch     string
+		grant       *auth.VideoGrant
+		status      int
+		err         string
+	}{
+		{"create with another content type", http.MethodPost, "/whip/v1", "text/plain", "", joinGrant, http.StatusBadRequest, "unsupported content-type: text/plain"},
+		{"create without an offer", http.MethodPost, "/whip/v1", sdp, "", joinGrant, http.StatusBadRequest, "body does not have SDP offer"},
+		{"patch without an entity tag", http.MethodPatch, "/whip/v1/PA_1", sdpFrag, "", joinGrant, http.StatusPreconditionRequired, "missing entity tag"},
+		{"trickle with a failing rpc", http.MethodPatch, "/whip/v1/PA_1", sdpFrag, "ufrag", joinGrant, http.StatusInternalServerError, rpcErr.Error()},
+		{"restart with a failing rpc", http.MethodPatch, "/whip/v1/PA_1", sdpFrag, "*", joinGrant, http.StatusInternalServerError, rpcErr.Error()},
+		{"delete without a grant", http.MethodDelete, "/whip/v1/PA_1", "", "", nil, http.StatusUnauthorized, rtc.ErrPermissionDenied.Error()},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			conf, err := config.NewConfig("", true, nil, nil)
+			require.NoError(t, err)
+			router := &routingfakes.FakeRouter{}
+			ra, err := service.NewRoomAllocator(conf, router, &servicefakes.FakeObjectStore{})
+			require.NoError(t, err)
+
+			s, err := service.NewWHIPService(
+				conf,
+				router,
+				ra,
+				rpc.ClientParams{Bus: psrpc.NewLocalMessageBus()},
+				rpc.NewTopicFormatter(),
+				&failingWHIPParticipantClient{err: rpcErr},
+			)
+			require.NoError(t, err)
+			mux := http.NewServeMux()
+			s.SetupRoutes(mux)
+
+			r := httptest.NewRequest(test.method, test.path, nil)
+			r.Header.Set("Content-type", test.contentType)
+			r.Header.Set("If-Match", test.ifMatch)
+			r = r.WithContext(service.WithGrants(context.Background(), &auth.ClaimGrants{Identity: "publisher", Video: test.grant}, ""))
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, r)
+
+			require.Equal(t, test.status, w.Code)
+			require.Equal(t, "application/json", w.Result().Header.Get("Content-type"))
+			require.JSONEq(t, fmt.Sprintf(`{"error": %q}`, test.err), w.Body.String())
+		})
+	}
 }
