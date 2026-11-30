@@ -120,6 +120,21 @@ func (c *WebRTCConfig) UpdateSubscriberConfig(ccConf config.CongestionControlCon
 	c.Subscriber.RTXBudget = rtxBudget
 }
 
+// SetFlexFEC replaces the FlexFEC settings of this config, for example with
+// per-session values. It updates both directions now and is kept for later
+// UpdatePublisherConfig and UpdateSubscriberConfig calls, so the order of the
+// calls does not matter.
+func (c *WebRTCConfig) SetFlexFEC(flexFEC config.FlexFECConfig) {
+	c.flexFEC = flexFEC
+	c.Publisher.FlexFEC.Enabled = flexFEC.UpstreamEnabled
+	c.Subscriber.FlexFEC.Enabled = flexFEC.DownstreamEnabled
+}
+
+// FlexFEC returns the FlexFEC settings of this config.
+func (c *WebRTCConfig) FlexFEC() config.FlexFECConfig {
+	return c.flexFEC
+}
+
 func (c *WebRTCConfig) SetBufferFactory(factory *buffer.Factory) {
 	c.BufferFactory = factory
 	c.SettingEngine.BufferFactory = factory.GetOrNew

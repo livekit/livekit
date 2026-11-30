@@ -206,6 +206,53 @@ func TestWebRTCConfigFlexFEC(t *testing.T) {
 	})
 }
 
+func TestWebRTCConfigSetFlexFEC(t *testing.T) {
+	newConfig := func(t *testing.T, node config.FlexFECConfig) *WebRTCConfig {
+		conf, err := config.NewConfig("", true, nil, nil)
+		require.NoError(t, err)
+		conf.RTC.TCPPort = 0
+		conf.RTC.FlexFEC = node
+		c, err := NewWebRTCConfig(conf)
+		require.NoError(t, err)
+		return c
+	}
+
+	session := config.FlexFECConfig{UpstreamEnabled: true, DownstreamEnabled: false}
+
+	t.Run("before updates", func(t *testing.T) {
+		c := newConfig(t, config.FlexFECConfig{UpstreamEnabled: false, DownstreamEnabled: true})
+		c.SetFlexFEC(session)
+		c.UpdatePublisherConfig(true)
+		c.UpdateSubscriberConfig(config.CongestionControlConfig{UseSendSideBWE: true})
+
+		require.Equal(t, session, c.FlexFEC())
+		require.True(t, c.Publisher.FlexFEC.Enabled)
+		require.False(t, c.Subscriber.FlexFEC.Enabled)
+	})
+
+	t.Run("after updates", func(t *testing.T) {
+		c := newConfig(t, config.FlexFECConfig{UpstreamEnabled: false, DownstreamEnabled: true})
+		c.UpdatePublisherConfig(false)
+		c.UpdateSubscriberConfig(config.CongestionControlConfig{})
+		c.SetFlexFEC(session)
+
+		require.True(t, c.Publisher.FlexFEC.Enabled)
+		require.False(t, c.Subscriber.FlexFEC.Enabled)
+	})
+
+	t.Run("copy keeps node settings", func(t *testing.T) {
+		node := config.FlexFECConfig{UpstreamEnabled: false, DownstreamEnabled: true}
+		c := newConfig(t, node)
+		sessionConf := *c
+		sessionConf.SetFlexFEC(session)
+		sessionConf.UpdatePublisherConfig(true)
+
+		require.Equal(t, node, c.FlexFEC())
+		require.False(t, c.Publisher.FlexFEC.Enabled)
+		require.True(t, c.Subscriber.FlexFEC.Enabled)
+	})
+}
+
 func TestWebRTCConfigDownstreamFlexFEC(t *testing.T) {
 	for _, upstream := range []bool{false, true} {
 		for _, downstream := range []bool{false, true} {
