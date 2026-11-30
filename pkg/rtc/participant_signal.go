@@ -208,6 +208,7 @@ func (p *ParticipantImpl) SendRoomMovedResponse(roomMovedResponse *livekit.RoomM
 func (p *ParticipantImpl) HandleReconnectAndSendResponse(
 	reconnectResponse *livekit.ReconnectResponse,
 	recentlyDisconnectedParticipants []*livekit.ParticipantInfo, // when migrating in, these are the participants disconnected received from migrate out node
+	lastPongTimestamp int64, // `timestamp` of the last Pong the client processed, 0 if not known
 ) error {
 	if !p.params.ClientInfo.CanHandleReconnectResponse() {
 		// no ReconnectResponse opens this connection, so nothing to hold back
@@ -234,7 +235,7 @@ func (p *ParticipantImpl) HandleReconnectAndSendResponse(
 				return err
 			}
 		}
-		return p.sendDisconnectUpdatesForReconnect()
+		return p.sendDisconnectUpdatesForReconnect(lastPongTimestamp)
 	}
 
 	return nil
@@ -278,19 +279,26 @@ func (p *ParticipantImpl) flushQueuedUpdates() {
 	}
 }
 
-func (p *ParticipantImpl) sendDisconnectUpdatesForReconnect() error {
-	recentlyDisconnectedParticipants := p.GetRecentlyDisconnectedParticipants()
+func (p *ParticipantImpl) sendDisconnectUpdatesForReconnect(lastPongTimestamp int64) error {
+	recentlyDisconnectedParticipants := p.GetRecentlyDisconnectedParticipants(lastPongTimestamp)
 	if len(recentlyDisconnectedParticipants) != 0 {
 		return p.signaller.WriteMessage(p.signalling.SignalParticipantUpdate(recentlyDisconnectedParticipants))
 	}
 	return nil
 }
 
-func (p *ParticipantImpl) GetRecentlyDisconnectedParticipants() []*livekit.ParticipantInfo {
+func (p *ParticipantImpl) GetRecentlyDisconnectedParticipants(lastPongTimestamp int64) []*livekit.ParticipantInfo {
 	// look back a little more than last signal receive time as WebSocket close
 	// on client side might have flushed messages and client application may have
 	// lost connectivity earlier.
 	lastSignalAt := p.TransportManager.LastSeenSignalAt().Add(-3 * time.Second)
+	// requests buffered by an offline client move last signal receive time to just before the resume, the last Pong
+	// it processed does not move. The look back covers clock difference with the node that stamped the Pong.
+	if lastPongTimestamp > 0 {
+		if lastPongAt := time.UnixMilli(lastPongTimestamp).Add(-time.Second); lastPongAt.Before(lastSignalAt) {
+			lastSignalAt = lastPongAt
+		}
+	}
 	var recentlyDisconnectedParticipants []*livekit.ParticipantInfo
 	p.updateLock.Lock()
 	keys := p.updateCache.Keys()
