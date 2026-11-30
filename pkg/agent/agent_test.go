@@ -299,9 +299,10 @@ func TestJobRequestWaitsForWorker(t *testing.T) {
 					done <- resp
 					return
 				}
-				// If topic not subscribed yet, psrpc returns NotFound — retry.
+				// If topic not subscribed yet, psrpc returns NotFound or
+				// Unavailable ("no response from servers") — retry.
 				code, _ := psrpc.GetErrorCode(lastErr)
-				if code != psrpc.NotFound {
+				if code != psrpc.NotFound && code != psrpc.Unavailable {
 					break
 				}
 				time.Sleep(50 * time.Millisecond)
