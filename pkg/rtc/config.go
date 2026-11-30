@@ -123,11 +123,16 @@ func (c *WebRTCConfig) UpdateSubscriberConfig(ccConf config.CongestionControlCon
 // SetFlexFEC replaces the FlexFEC settings of this config, for example with
 // per-session values. It updates both directions now and is kept for later
 // UpdatePublisherConfig and UpdateSubscriberConfig calls, so the order of the
-// calls does not matter.
+// calls does not matter. Upstream also applies to the buffer factory, set
+// before or after this call, so that the publisher's buffers use the repairs
+// the session negotiates. Call it before the session creates buffers.
 func (c *WebRTCConfig) SetFlexFEC(flexFEC config.FlexFECConfig) {
 	c.flexFEC = flexFEC
 	c.Publisher.FlexFEC.Enabled = flexFEC.UpstreamEnabled
 	c.Subscriber.FlexFEC.Enabled = flexFEC.DownstreamEnabled
+	if c.BufferFactory != nil {
+		c.BufferFactory.SetFlexFECEnabled(flexFEC.UpstreamEnabled)
+	}
 }
 
 // FlexFEC returns the FlexFEC settings of this config.
@@ -137,6 +142,8 @@ func (c *WebRTCConfig) FlexFEC() config.FlexFECConfig {
 
 func (c *WebRTCConfig) SetBufferFactory(factory *buffer.Factory) {
 	c.BufferFactory = factory
+	// buffers follow this config's upstream FlexFEC, which SetFlexFEC can set per session
+	factory.SetFlexFECEnabled(c.flexFEC.UpstreamEnabled)
 	c.SettingEngine.BufferFactory = factory.GetOrNew
 }
 

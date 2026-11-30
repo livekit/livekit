@@ -63,6 +63,22 @@ type Factory struct {
 	fecPair              map[uint32]uint32 // fec -> base
 }
 
+// SetFlexFECEnabled permits upstream FlexFEC in the buffers this factory creates
+// from now on, for example with a session's own setting. Buffers already
+// created keep theirs, see BufferBase.SetFlexFECEnabled.
+func (f *Factory) SetFlexFECEnabled(enabled bool) {
+	f.Lock()
+	f.flexFECEnabled = enabled
+	f.Unlock()
+}
+
+// IsFlexFECEnabled reports whether buffers created from now on permit upstream FlexFEC.
+func (f *Factory) IsFlexFECEnabled() bool {
+	f.RLock()
+	defer f.RUnlock()
+	return f.flexFECEnabled
+}
+
 func (f *Factory) GetOrNew(packetType packetio.BufferPacketType, ssrc uint32) io.ReadWriteCloser {
 	f.Lock()
 	defer f.Unlock()

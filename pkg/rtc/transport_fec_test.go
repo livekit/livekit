@@ -24,6 +24,7 @@ import (
 
 	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/rtc/transport/transportfakes"
+	"github.com/livekit/livekit-server/pkg/sfu/buffer"
 	protoCodecs "github.com/livekit/protocol/codecs"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
@@ -238,6 +239,42 @@ func TestWebRTCConfigSetFlexFEC(t *testing.T) {
 
 		require.True(t, c.Publisher.FlexFEC.Enabled)
 		require.False(t, c.Subscriber.FlexFEC.Enabled)
+	})
+
+	// the publisher's buffers use upstream repairs only if the session enables
+	// upstream, whatever the node config and whichever call comes first
+	for _, tc := range []struct {
+		name    string
+		node    bool
+		session bool
+		first   string
+	}{
+		{"session enables, factory first", false, true, "factory"},
+		{"session enables, FlexFEC first", false, true, "flexfec"},
+		{"session disables, factory first", true, false, "factory"},
+		{"session disables, FlexFEC first", true, false, "flexfec"},
+	} {
+		t.Run("buffer factory: "+tc.name, func(t *testing.T) {
+			c := newConfig(t, config.FlexFECConfig{UpstreamEnabled: tc.node})
+			factory := buffer.NewFactoryOfBufferFactory(500, 200).WithFlexFEC(tc.node).CreateBufferFactory()
+			session := config.FlexFECConfig{UpstreamEnabled: tc.session}
+			if tc.first == "factory" {
+				c.SetBufferFactory(factory)
+				c.SetFlexFEC(session)
+			} else {
+				c.SetFlexFEC(session)
+				c.SetBufferFactory(factory)
+			}
+			require.Equal(t, tc.session, factory.IsFlexFECEnabled())
+			require.Equal(t, tc.session, c.Publisher.FlexFEC.Enabled)
+		})
+	}
+
+	t.Run("buffer factory follows node config without a session override", func(t *testing.T) {
+		c := newConfig(t, config.FlexFECConfig{UpstreamEnabled: true})
+		factory := buffer.NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()
+		c.SetBufferFactory(factory)
+		require.True(t, factory.IsFlexFECEnabled())
 	})
 
 	t.Run("copy keeps node settings", func(t *testing.T) {

@@ -1032,3 +1032,18 @@ func TestBufferBaseRTXRepairedHistoryLateOlderRepair(t *testing.T) {
 	require.True(t, buff.isRTXRepairedLocked(newerSN), "newer repair must stay excluded")
 	require.True(t, buff.isRTXRepairedLocked(olderSN))
 }
+
+// TestFactorySetFlexFECEnabled checks that a factory's upstream FlexFEC setting
+// applies to the buffers it creates afterwards, and leaves earlier ones as they
+// were.
+func TestFactorySetFlexFECEnabled(t *testing.T) {
+	factory := NewFactoryOfBufferFactory(500, 200).WithFlexFEC(false).CreateBufferFactory()
+	before := factory.GetOrNew(packetio.RTPBufferPacket, 1001).(*Buffer)
+
+	factory.SetFlexFECEnabled(true)
+	require.True(t, factory.IsFlexFECEnabled())
+	after := factory.GetOrNew(packetio.RTPBufferPacket, 1002).(*Buffer)
+
+	require.False(t, before.params.IsFlexFECEnabled)
+	require.True(t, after.params.IsFlexFECEnabled)
+}
