@@ -527,10 +527,10 @@ func (h *AgentHandler) JobRequestAffinity(ctx context.Context, job *livekit.Job)
 	// Return a small positive affinity when workers are registered but all
 	// at capacity so that psrpc still routes the request to this node,
 	// giving JobRequest a chance to wait for capacity to free up.
-	// Use a value small enough to never outbid a node with real available
-	// capacity (the minimum real bid is targetLoad - workerLoad > 0).
+	// The value must be strictly below any real positive affinity
+	// (min real = targetLoad - workerLoad when load → targetLoad).
 	if affinity == 0 && hasWorkers {
-		return 0.001
+		return 1e-6
 	}
 
 	return affinity

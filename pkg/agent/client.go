@@ -182,13 +182,61 @@ func (c *agentClient) LaunchJob(ctx context.Context, desc *JobRequest) *serverut
 			if timeout == 0 {
 				timeout = DefaultJobQueueTimeout
 			}
+
+			// First attempt uses the full timeout so the server-side
+			// wait loop (JobRequest) can wait for local capacity.
+			deadline := time.Now().Add(timeout)
 			resp, err := c.client.JobRequest(context.Background(), topic, jobTypeTopic, job, psrpc.WithRequestTimeout(timeout))
-			if err != nil {
+			if err == nil {
+				job.State = resp.State
+				ret.Add(job)
+				return
+			}
+
+			// Retry with exponential backoff when the error is transient
+			// (no server subscribed yet, transport error). Each retry
+			// re-runs psrpc affinity bidding, covering scale-from-zero
+			// (workers register between retries) and cross-node capacity
+			// changes. Between retries, WorkerRegistered pub/sub events
+			// invalidate the discovery cache.
+			if !isRetriableJobError(err) {
 				logger.Infow("failed to send job request", "error", err, "namespace", curNs, "jobType", desc.JobType, "agentName", desc.AgentName)
 				return
 			}
-			job.State = resp.State
-			ret.Add(job)
+
+			backoff := 2 * time.Second
+			const maxRetryAttemptTimeout = 30 * time.Second
+			for {
+				wait := min(backoff, time.Until(deadline))
+				if wait <= 0 {
+					logger.Infow("job request timed out after retries",
+						"namespace", curNs, "jobType", desc.JobType, "agentName", desc.AgentName)
+					return
+				}
+				logger.Infow("job request failed, retrying after backoff",
+					"error", err, "namespace", curNs, "agentName", desc.AgentName, "backoff", wait)
+				time.Sleep(wait)
+				backoff = min(backoff*2, 15*time.Second)
+
+				remaining := time.Until(deadline)
+				if remaining <= 0 {
+					logger.Infow("job request timed out after retries",
+						"namespace", curNs, "jobType", desc.JobType, "agentName", desc.AgentName)
+					return
+				}
+				resp, err = c.client.JobRequest(context.Background(), topic, jobTypeTopic, job,
+					psrpc.WithRequestTimeout(min(remaining, maxRetryAttemptTimeout)))
+				if err == nil {
+					job.State = resp.State
+					ret.Add(job)
+					return
+				}
+				if !isRetriableJobError(err) {
+					logger.Infow("failed to send job request",
+						"error", err, "namespace", curNs, "jobType", desc.JobType, "agentName", desc.AgentName)
+					return
+				}
+			}
 		})
 	})
 
@@ -335,6 +383,20 @@ func (c *agentClient) Stop() error {
 	_ = c.invalidateSub.Close()
 	<-c.subDone
 	return nil
+}
+
+// isRetriableJobError returns true for psrpc error codes that indicate a
+// transient failure where retrying with a fresh affinity bid may succeed.
+func isRetriableJobError(err error) bool {
+	code, _ := psrpc.GetErrorCode(err)
+	switch code {
+	case psrpc.ResourceExhausted, // all workers at capacity (server-side timeout)
+		psrpc.Unavailable,     // no server subscribed to topic, or transport error
+		psrpc.DeadlineExceeded: // per-attempt timeout exceeded
+		return true
+	default:
+		return false
+	}
 }
 
 func GetAgentTopic(agentName, namespace, deployment string) string {
