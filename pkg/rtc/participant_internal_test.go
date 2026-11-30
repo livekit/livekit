@@ -648,8 +648,8 @@ func TestRecentlyDisconnectedSinceLastPong(t *testing.T) {
 
 	require.Empty(t, p.GetRecentlyDisconnectedParticipants(0))
 
-	// the client processed its last pong just before the disconnect
-	disconnected := p.GetRecentlyDisconnectedParticipants(time.Now().Add(-10 * time.Second).UnixMilli())
+	// the client processed its last pong at the time of the disconnect
+	disconnected := p.GetRecentlyDisconnectedParticipants(info.updatedAt.UnixMilli())
 	require.Len(t, disconnected, 1)
 	require.Equal(t, "PA_before", disconnected[0].Sid)
 
