@@ -23,6 +23,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/livekit/livekit-server/pkg/config"
+	"github.com/livekit/livekit-server/pkg/rtc/transport/transportfakes"
+	"github.com/livekit/livekit-server/pkg/sfu/buffer"
 	protoCodecs "github.com/livekit/protocol/codecs"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
@@ -203,4 +205,163 @@ func TestWebRTCConfigFlexFEC(t *testing.T) {
 		webRTCConfig.UpdatePublisherConfig(true)
 		assert.True(t, webRTCConfig.Publisher.FlexFEC.Enabled)
 	})
+}
+
+func TestWebRTCConfigSetFlexFEC(t *testing.T) {
+	newConfig := func(t *testing.T, node config.FlexFECConfig) *WebRTCConfig {
+		conf, err := config.NewConfig("", true, nil, nil)
+		require.NoError(t, err)
+		conf.RTC.TCPPort = 0
+		conf.RTC.FlexFEC = node
+		c, err := NewWebRTCConfig(conf)
+		require.NoError(t, err)
+		return c
+	}
+
+	session := config.FlexFECConfig{UpstreamEnabled: true, DownstreamEnabled: false}
+
+	t.Run("before updates", func(t *testing.T) {
+		c := newConfig(t, config.FlexFECConfig{UpstreamEnabled: false, DownstreamEnabled: true})
+		c.SetFlexFEC(session)
+		c.UpdatePublisherConfig(true)
+		c.UpdateSubscriberConfig(config.CongestionControlConfig{UseSendSideBWE: true})
+
+		require.Equal(t, session, c.FlexFEC())
+		require.True(t, c.Publisher.FlexFEC.Enabled)
+		require.False(t, c.Subscriber.FlexFEC.Enabled)
+	})
+
+	t.Run("after updates", func(t *testing.T) {
+		c := newConfig(t, config.FlexFECConfig{UpstreamEnabled: false, DownstreamEnabled: true})
+		c.UpdatePublisherConfig(false)
+		c.UpdateSubscriberConfig(config.CongestionControlConfig{})
+		c.SetFlexFEC(session)
+
+		require.True(t, c.Publisher.FlexFEC.Enabled)
+		require.False(t, c.Subscriber.FlexFEC.Enabled)
+	})
+
+	// the publisher's buffers use upstream repairs only if the session enables
+	// upstream, whatever the node config and whichever call comes first
+	for _, tc := range []struct {
+		name    string
+		node    bool
+		session bool
+		first   string
+	}{
+		{"session enables, factory first", false, true, "factory"},
+		{"session enables, FlexFEC first", false, true, "flexfec"},
+		{"session disables, factory first", true, false, "factory"},
+		{"session disables, FlexFEC first", true, false, "flexfec"},
+	} {
+		t.Run("buffer factory: "+tc.name, func(t *testing.T) {
+			c := newConfig(t, config.FlexFECConfig{UpstreamEnabled: tc.node})
+			factory := buffer.NewFactoryOfBufferFactory(500, 200).WithFlexFEC(tc.node).CreateBufferFactory()
+			session := config.FlexFECConfig{UpstreamEnabled: tc.session}
+			if tc.first == "factory" {
+				c.SetBufferFactory(factory)
+				c.SetFlexFEC(session)
+			} else {
+				c.SetFlexFEC(session)
+				c.SetBufferFactory(factory)
+			}
+			require.Equal(t, tc.session, factory.IsFlexFECEnabled())
+			require.Equal(t, tc.session, c.Publisher.FlexFEC.Enabled)
+		})
+	}
+
+	t.Run("buffer factory follows node config without a session override", func(t *testing.T) {
+		c := newConfig(t, config.FlexFECConfig{UpstreamEnabled: true})
+		factory := buffer.NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()
+		c.SetBufferFactory(factory)
+		require.True(t, factory.IsFlexFECEnabled())
+	})
+
+	t.Run("copy keeps node settings", func(t *testing.T) {
+		node := config.FlexFECConfig{UpstreamEnabled: false, DownstreamEnabled: true}
+		c := newConfig(t, node)
+		sessionConf := *c
+		sessionConf.SetFlexFEC(session)
+		sessionConf.UpdatePublisherConfig(true)
+
+		require.Equal(t, node, c.FlexFEC())
+		require.False(t, c.Publisher.FlexFEC.Enabled)
+		require.True(t, c.Subscriber.FlexFEC.Enabled)
+	})
+}
+
+func TestWebRTCConfigDownstreamFlexFEC(t *testing.T) {
+	for _, upstream := range []bool{false, true} {
+		for _, downstream := range []bool{false, true} {
+			conf, err := config.NewConfig("", true, nil, nil)
+			require.NoError(t, err)
+			conf.RTC.TCPPort = 0
+			conf.RTC.FlexFEC = config.FlexFECConfig{UpstreamEnabled: upstream, DownstreamEnabled: downstream}
+			c, err := NewWebRTCConfig(conf)
+			require.NoError(t, err)
+			for _, twcc := range []bool{false, true} {
+				c.UpdateSubscriberConfig(config.CongestionControlConfig{UseSendSideBWE: twcc})
+				c.UpdatePublisherConfig(true)
+				require.Equal(t, upstream, c.Publisher.FlexFEC.Enabled)
+				require.Equal(t, downstream, c.Subscriber.FlexFEC.Enabled)
+			}
+		}
+	}
+}
+
+func TestSinglePCDownstreamFlexFEC(t *testing.T) {
+	codecs := []*livekit.Codec{{Mime: "video/VP8"}, {Mime: "video/rtx"}}
+	for _, direction := range []webrtc.RTPTransceiverDirection{webrtc.RTPTransceiverDirectionSendonly, webrtc.RTPTransceiverDirectionSendrecv, webrtc.RTPTransceiverDirectionRecvonly} {
+		t.Run(direction.String(), func(t *testing.T) {
+			conf := &WebRTCConfig{Subscriber: DirectionConfig{FlexFEC: FlexFECDirectionConfig{Enabled: true}}}
+			server, err := NewPCTransport(TransportParams{
+				Config: conf, IsSendSide: true, Handler: &transportfakes.FakeHandler{},
+				EnabledPublishCodecs: codecs, EnabledSubscribeCodecs: codecs,
+			})
+			require.NoError(t, err)
+			defer server.Close()
+			tr, err := server.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: direction})
+			require.NoError(t, err)
+			if direction != webrtc.RTPTransceiverDirectionRecvonly {
+				server.queueOrConfigureSender(tr, codecs, RTCPFeedbackConfig{}, false, true)
+				require.Len(t, server.sendersPendingConfig, 1)
+				require.True(t, server.sendersPendingConfig[0].enableFlexFEC)
+				configureSender(server.sendersPendingConfig[0], nil)
+			}
+			if direction == webrtc.RTPTransceiverDirectionRecvonly {
+				// receiver codecs are only restricted once negotiation assigned a mid
+				require.NoError(t, tr.SetMid("0"))
+			}
+			server.restrictReceiverCodecsToPublishList()
+			offer, err := server.pc.CreateOffer(nil)
+			require.NoError(t, err)
+			if direction == webrtc.RTPTransceiverDirectionRecvonly {
+				require.NotContains(t, offer.SDP, "flexfec-03")
+			} else {
+				require.Contains(t, offer.SDP, "flexfec-03/90000")
+				require.Contains(t, offer.SDP, "ssrc-group:FEC-FR")
+			}
+		})
+	}
+}
+
+func TestSinglePCUpstreamFlexFECWithSubscription(t *testing.T) {
+	codecs := []*livekit.Codec{{Mime: "video/VP8"}, {Mime: "video/rtx"}}
+	conf := &WebRTCConfig{Publisher: DirectionConfig{FlexFEC: FlexFECDirectionConfig{Enabled: true}}}
+	server, err := NewPCTransport(TransportParams{
+		Config: conf, DirectionConfig: conf.Publisher, IsSendSide: true,
+		Handler:              &transportfakes.FakeHandler{},
+		EnabledPublishCodecs: codecs, EnabledSubscribeCodecs: codecs,
+	})
+	require.NoError(t, err)
+	defer server.Close()
+	tr, err := server.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendrecv})
+	require.NoError(t, err)
+	server.queueOrConfigureSender(tr, codecs, RTCPFeedbackConfig{}, false, true)
+	require.Len(t, server.sendersPendingConfig, 1)
+	configureSender(server.sendersPendingConfig[0], nil)
+	server.restrictReceiverCodecsToPublishList()
+	offer, err := server.pc.CreateOffer(nil)
+	require.NoError(t, err)
+	require.Contains(t, offer.SDP, "flexfec-03/90000", "subscribing on a shared m-section must retain upstream FEC when downstream FEC is disabled")
 }
