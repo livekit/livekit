@@ -65,6 +65,8 @@ type MediaTrack struct {
 
 	rttFromXR atomic.Bool
 
+	retainOnTransportClose atomic.Bool
+
 	backupCodecPolicy livekit.BackupCodecPolicy
 	// immutable after construction
 	regressionTargetCodec mime.MimeType
@@ -403,6 +405,12 @@ func (t *MediaTrack) AddReceiver(receiver *webrtc.RTPReceiver, track sfu.TrackRe
 			sfu.WithForwardStats(t.params.ForwardStats),
 			sfu.WithEnableRTPStreamRestartDetection(t.params.EnableRTPStreamRestartDetection),
 		)
+		newWR.OnStreamEndedHandler(func() {
+			// a track kept for migration outlives the transport of its receivers
+			if !t.retainOnTransportClose.Load() {
+				newWR.Close("stream-ended", false)
+			}
+		})
 		newWR.OnCloseHandler(func() {
 			t.MediaTrackReceiver.SetClosing(false)
 			t.MediaTrackReceiver.ClearReceiver(mimeType, false)
@@ -611,11 +619,24 @@ func (t *MediaTrack) Restart() {
 }
 
 func (t *MediaTrack) Close(isExpectedToResume bool) {
+	receivers := webrtcReceivers(t.MediaTrackReceiver.loadReceivers())
+
 	t.MediaTrackReceiver.SetClosing(isExpectedToResume)
 	if t.dynacastManager != nil {
 		t.dynacastManager.Close()
 	}
 	t.MediaTrackReceiver.Close(isExpectedToResume)
+
+	// close after the subscribers are removed, a receiver closes its down tracks as not expected to resume
+	for _, receiver := range receivers {
+		// a receiver waits on the flush of the down tracks it closes
+		go receiver.Close("track-close", false)
+	}
+}
+
+// RetainOnTransportClose keeps the track published when the transport of its receivers closes.
+func (t *MediaTrack) RetainOnTransportClose() {
+	t.retainOnTransportClose.Store(true)
 }
 
 func (t *MediaTrack) SetMuted(muted bool) {
@@ -723,4 +744,18 @@ func codecPriority(ti *livekit.TrackInfo, mimeType string) int {
 		}
 	}
 	return -1
+}
+
+func webrtcReceivers(receivers []*simulcastReceiver) []*sfu.WebRTCReceiver {
+	var webrtcReceivers []*sfu.WebRTCReceiver
+	for _, r := range receivers {
+		receiver := r.TrackReceiver
+		if dr, ok := receiver.(*DummyReceiver); ok {
+			receiver = dr.Receiver()
+		}
+		if wr, ok := receiver.(*sfu.WebRTCReceiver); ok {
+			webrtcReceivers = append(webrtcReceivers, wr)
+		}
+	}
+	return webrtcReceivers
 }

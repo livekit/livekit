@@ -288,6 +288,8 @@ type ParticipantImpl struct {
 	// timer that's set when disconnect is detected on primary PC
 	disconnectTimer *time.Timer
 	migrationTimer  *time.Timer
+	// closes the publisher peer connection of a migration out, then cleans up a migration that does not complete
+	publisherCloseTimer *time.Timer
 	// re-send of the subscribed qualities pending after publisher answers
 	dynacastResendTimer    *time.Timer
 	dynacastResendDeadline time.Time
@@ -1620,6 +1622,7 @@ func (p *ParticipantImpl) Close(sendLeave bool, reason types.ParticipantCloseRea
 	p.closeReason.Store(reason)
 	p.clearDisconnectTimer()
 	p.clearMigrationTimer()
+	p.clearPublisherCloseTimer()
 
 	if sendLeave {
 		p.sendLeaveRequest(
@@ -1806,12 +1809,59 @@ func (p *ParticipantImpl) NotifyMigration() {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
-	if p.migrationTimer != nil {
-		// already set up
+	if p.migrationTimer == nil {
+		p.setupMigrationTimerLocked()
+	}
+
+	p.setupPublisherCloseTimerLocked()
+}
+
+func (p *ParticipantImpl) clearPublisherCloseTimer() {
+	p.lock.Lock()
+	if p.publisherCloseTimer != nil {
+		p.publisherCloseTimer.Stop()
+		p.publisherCloseTimer = nil
+	}
+	p.lock.Unlock()
+}
+
+func (p *ParticipantImpl) setupPublisherCloseTimerLocked() {
+	if p.params.UseSinglePeerConnection || p.publisherCloseTimer != nil {
 		return
 	}
 
-	p.setupMigrationTimerLocked()
+	//
+	// The remote side keeps a working ICE candidate pair. As long as this
+	// node answers on the publisher peer connection, a client can stay on
+	// the pre-migration pair and not connect the publisher to the node
+	// it is migrating to.
+	//
+	// Closing the publisher peer connection stops media to all subscribers
+	// of this participant. So, start the wait only when the other node
+	// has picked up the participant.
+	//
+	p.publisherCloseTimer = time.AfterFunc(max(p.params.MigrationWaitDuration, migrationWaitDuration), func() {
+		if p.IsClosed() || p.IsDisconnected() {
+			return
+		}
+		p.pubLogger.Debugw("closing publisher peer connection to aid migration")
+
+		// the migration needs the published tracks till the participant closes
+		for _, track := range p.GetPublishedTracks() {
+			if mt, ok := track.(*MediaTrack); ok {
+				mt.RetainOnTransportClose()
+			}
+		}
+
+		p.TransportManager.PublisherClose()
+
+		// no transport is left to fail, a migration that does not complete is cleaned up as a transport failure
+		p.lock.Lock()
+		if !p.IsClosed() {
+			p.publisherCloseTimer = time.AfterFunc(iceFailedTimeoutTotal, p.onAnyTransportFailed)
+		}
+		p.lock.Unlock()
+	})
 }
 
 func (p *ParticipantImpl) SetMigrateState(s types.MigrateState) {
@@ -1899,6 +1949,7 @@ func (p *ParticipantImpl) ICERestart(iceConfig *livekit.ICEConfig) {
 
 	p.clearDisconnectTimer()
 	p.clearMigrationTimer()
+	p.clearPublisherCloseTimer()
 
 	for _, t := range p.GetPublishedTracks() {
 		t.(types.LocalMediaTrack).Restart()

@@ -659,17 +659,7 @@ func (c *RTCClient) handleSignalResponse(res *livekit.SignalResponse) error {
 		c.lock.Unlock()
 
 	case *livekit.SignalResponse_TrackUnpublished:
-		sid := msg.TrackUnpublished.TrackSid
-		c.lock.Lock()
-		if sender := c.trackSenders[sid]; sender != nil {
-			if err := c.publisher.RemoveTrack(sender); err != nil {
-				logger.Errorw("Could not unpublish track", err)
-			}
-			c.publisher.Negotiate(false)
-		}
-		delete(c.trackSenders, sid)
-		delete(c.localTracks, sid)
-		c.lock.Unlock()
+		c.UnpublishTrack(msg.TrackUnpublished.TrackSid)
 
 	case *livekit.SignalResponse_Pong:
 		c.pongReceivedAt.Store(msg.Pong)
@@ -1139,6 +1129,20 @@ func (c *RTCClient) PublishDataTrack() (writer TrackWriter, err error) {
 		c.pendingDataTrackWriters = append(c.pendingDataTrackWriters, writer)
 	}
 	return
+}
+
+// UnpublishTrack removes the track from the publisher peer connection and renegotiates.
+func (c *RTCClient) UnpublishTrack(sid string) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if sender := c.trackSenders[sid]; sender != nil {
+		if err := c.publisher.RemoveTrack(sender); err != nil {
+			logger.Errorw("Could not unpublish track", err)
+		}
+		c.publisher.Negotiate(false)
+	}
+	delete(c.trackSenders, sid)
+	delete(c.localTracks, sid)
 }
 
 func (c *RTCClient) GetPublishedTrackIDs() []string {

@@ -1861,3 +1861,120 @@ func TestSingleNodeDataBlobDisabled(t *testing.T) {
 		})
 	}
 }
+
+// A track that the client removes from its publisher peer connection is unpublished.
+func TestClientUnpublishTrack(t *testing.T) {
+	if testing.Short() {
+		t.SkipNow()
+		return
+	}
+
+	_, finish := setupSingleNodeTest("TestClientUnpublishTrack")
+	defer finish()
+
+	c1 := createRTCClient("c1", defaultServerPort, testRTCServicePathv0, nil)
+	c2 := createRTCClient("c2", defaultServerPort, testRTCServicePathv0, nil)
+	defer stopClients(c1, c2)
+	waitUntilConnected(t, c1, c2)
+
+	writers := publishTracksForClients(t, c1)
+	defer stopWriters(writers...)
+
+	testutils.WithTimeout(t, func() string {
+		if len(c2.SubscribedTracks()[c1.ID()]) != 2 {
+			return "c2 did not subscribe to both tracks of c1"
+		}
+		return ""
+	})
+
+	trackIDs := c1.GetPublishedTrackIDs()
+	require.Len(t, trackIDs, 2)
+	c1.UnpublishTrack(trackIDs[0])
+
+	testutils.WithTimeout(t, func() string {
+		remoteC1 := c2.GetRemoteParticipant(c1.ID())
+		if remoteC1 == nil || len(remoteC1.Tracks) != 1 || remoteC1.Tracks[0].Sid != trackIDs[1] {
+			return "c2 still sees the unpublished track of c1"
+		}
+		return ""
+	})
+}
+
+// The publisher peer connection of a migrating out participant closes after the migration wait,
+// its tracks stay published till the participant closes. The participant closes as on a
+// transport failure when the migration does not complete.
+func TestMigrationOutPublisherClose(t *testing.T) {
+	if testing.Short() {
+		t.SkipNow()
+		return
+	}
+
+	s, finish := setupSingleNodeTest("TestMigrationOutPublisherClose")
+	defer finish()
+
+	c1 := createRTCClient("c1", defaultServerPort, testRTCServicePathv0, nil)
+	c2 := createRTCClient("c2", defaultServerPort, testRTCServicePathv0, nil)
+	defer stopClients(c1, c2)
+	waitUntilConnected(t, c1, c2)
+
+	writers := publishTracksForClients(t, c1)
+	defer stopWriters(writers...)
+
+	testutils.WithTimeout(t, func() string {
+		if len(c2.SubscribedTracks()[c1.ID()]) != 2 {
+			return "c2 did not subscribe to both tracks of c1"
+		}
+		return ""
+	})
+
+	room := s.RoomManager().GetRoom(context.Background(), testRoom)
+	pub := room.GetParticipant("c1")
+	require.NotNil(t, pub)
+	sub := room.GetParticipant("c2")
+	require.NotNil(t, sub)
+
+	var receivers []*sfu.WebRTCReceiver
+	for _, track := range pub.GetPublishedTracks() {
+		for _, receiver := range track.Receivers() {
+			receivers = append(receivers, receiver.(*rtc.DummyReceiver).Receiver().(*sfu.WebRTCReceiver))
+		}
+	}
+	require.Len(t, receivers, 2)
+
+	receivedInWindow := func() uint64 {
+		bytes := c2.BytesReceived()
+		time.Sleep(500 * time.Millisecond)
+		return c2.BytesReceived() - bytes
+	}
+	require.NotZero(t, receivedInWindow())
+
+	pub.NotifyMigration()
+
+	// media of c1 stops when its publisher peer connection closes
+	testutils.WithTimeout(t, func() string {
+		if receivedInWindow() != 0 {
+			return "c2 still receives media of c1"
+		}
+		return ""
+	}, 10*time.Second)
+
+	require.False(t, pub.IsClosed())
+	require.Len(t, pub.ToProto().Tracks, 2)
+	require.Len(t, sub.GetSubscribedTracks(), 2)
+	require.Len(t, c2.SubscribedTracks()[c1.ID()], 2)
+	for _, receiver := range receivers {
+		require.False(t, receiver.IsClosed())
+	}
+
+	testutils.WithTimeout(t, func() string {
+		if !pub.IsClosed() {
+			return "c1 did not close"
+		}
+		for _, receiver := range receivers {
+			if !receiver.IsClosed() {
+				return "receiver of c1 did not close"
+			}
+		}
+		return ""
+	}, 30*time.Second)
+}

@@ -37,8 +37,9 @@ var _ TrackReceiver = (*WebRTCReceiver)(nil)
 type WebRTCReceiver struct {
 	*ReceiverBase
 
-	receiver       *webrtc.RTPReceiver
-	onCloseHandler func()
+	receiver             *webrtc.RTPReceiver
+	onStreamEndedHandler func()
+	onCloseHandler       func()
 
 	onRTCP func([]rtcp.Packet)
 
@@ -118,7 +119,7 @@ func NewWebRTCReceiver(
 			Logger:                       logger,
 			StreamTrackerManagerConfig:   streamTrackerManagerConfig,
 			StreamTrackerManagerListener: w,
-			IsSelfClosing:                true,
+			OnStreamEnded:                w.onStreamEnded,
 			OnClosed:                     w.onClosed,
 		},
 		trackInfo,
@@ -286,6 +287,11 @@ func (w *WebRTCReceiver) OnBitrateReport(availableLayers []int32, bitrates Bitra
 	w.connectionStats.AddLayerTransition(w.ReceiverBase.StreamTrackerManager().DistanceToDesired())
 }
 
+// OnStreamEndedHandler sets the handler for the end of a received stream, the handler decides if the receiver closes
+func (w *WebRTCReceiver) OnStreamEndedHandler(fn func()) {
+	w.onStreamEndedHandler = fn
+}
+
 // OnCloseHandler method to be called on remote track removed
 func (w *WebRTCReceiver) OnCloseHandler(fn func()) {
 	w.onCloseHandler = fn
@@ -340,6 +346,12 @@ func (w *WebRTCReceiver) GetLastSenderReportTime() time.Time {
 	}
 
 	return latestSRTime
+}
+
+func (w *WebRTCReceiver) onStreamEnded() {
+	if w.onStreamEndedHandler != nil {
+		w.onStreamEndedHandler()
+	}
 }
 
 func (w *WebRTCReceiver) onClosed() {

@@ -111,7 +111,7 @@ type ReceiverBaseParams struct {
 	Logger                       logger.Logger
 	StreamTrackerManagerConfig   StreamTrackerManagerConfig
 	StreamTrackerManagerListener StreamTrackerManagerListener
-	IsSelfClosing                bool
+	OnStreamEnded                func()
 	OnNewBufferNeeded            func(int32, *livekit.TrackInfo) (buffer.BufferProvider, error)
 	OnClosed                     func()
 }
@@ -200,6 +200,7 @@ func (r *ReceiverBase) Close(reason string, clearBuffers bool) {
 	if clearBuffers {
 		r.ClearAllBuffers(reason)
 	}
+	r.streamTrackerManager.RemoveAllTrackers()
 	r.streamTrackerManager.Close()
 
 	closeTrackSenders(r.downTrackSpreader.CloseAndGetDownTracks())
@@ -910,15 +911,8 @@ func (r *ReceiverBase) forwardRTP(
 	numPacketsForwarded := 0
 	numPacketsDropped := 0
 	defer func() {
-		if err == io.EOF {
-			if r.params.IsSelfClosing {
-				r.Close("forwarder-done", false)
-
-				r.streamTrackerManager.RemoveTracker(layer)
-				if r.videoLayerMode == livekit.VideoLayer_MULTIPLE_SPATIAL_LAYERS_PER_STREAM {
-					r.streamTrackerManager.RemoveAllTrackers()
-				}
-			}
+		if err == io.EOF && r.params.OnStreamEnded != nil {
+			r.params.OnStreamEnded()
 		}
 
 		r.params.Logger.Debugw(
