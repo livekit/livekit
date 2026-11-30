@@ -1,6 +1,6 @@
 module github.com/livekit/livekit-server
 
-go 1.26.0
+go 1.26.9
 
 require (
 	github.com/bep/debounce v1.2.1
@@ -43,7 +43,7 @@ require (
 	github.com/pion/transport/v5 v5.1.5
 	github.com/pion/turn/v5 v5.1.3
 	github.com/pion/webrtc/v4 v4.2.26
-	github.com/pires/go-proxyproto v0.15.0
+	github.com/pires/go-proxyproto v0.16.0
 	github.com/pkg/errors v0.9.1
 	github.com/prometheus/client_golang v1.25.0
 	github.com/quic-go/quic-go v0.64.1
