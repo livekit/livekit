@@ -170,6 +170,7 @@ func TestDependencyDescriptorMarshalTemplateOfFrameLayer(t *testing.T) {
 			{SpatialId: 0, TemporalId: 0, DecodeTargetIndications: all},
 			{SpatialId: 0, TemporalId: 1, DecodeTargetIndications: all, FrameDiffs: []int{1}},
 			{SpatialId: 1, TemporalId: 0, DecodeTargetIndications: upper, FrameDiffs: []int{1}},
+			{SpatialId: 1, TemporalId: 0, DecodeTargetIndications: upper, FrameDiffs: []int{2}},
 		},
 	}
 
@@ -191,4 +192,12 @@ func TestDependencyDescriptorMarshalTemplateOfFrameLayer(t *testing.T) {
 		require.Equal(t, frame.SpatialId, parsed.FrameDependencies.SpatialId)
 		require.Equal(t, frame.TemporalId, parsed.FrameDependencies.TemporalId)
 	}
+
+	// the last layer's second template matches, so only the mandatory fields are written
+	buf, err := (&DependencyDescriptorExtension{
+		Descriptor: &DependencyDescriptor{FrameDependencies: &FrameDependencyTemplate{SpatialId: 1, TemporalId: 0, DecodeTargetIndications: upper, FrameDiffs: []int{2}}},
+		Structure:  structure,
+	}).Marshal()
+	require.NoError(t, err)
+	require.Len(t, buf, 3)
 }
