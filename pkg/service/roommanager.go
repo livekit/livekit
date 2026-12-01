@@ -298,7 +298,7 @@ func (r *RoomManager) StartSession(
 	sessionStartTime := time.Now()
 
 	if pi.Identity != "" && pi.Grants != nil {
-		if err := CheckConnectLimits(r.config.Limit, string(pi.Identity), livekit.RoomName(pi.CreateRoom.GetName()), pi.Grants); err != nil {
+		if err := CheckConnectLimits(sutils.GetLogger(ctx), r.config.Limit, string(pi.Identity), livekit.RoomName(pi.CreateRoom.GetName()), pi.Grants); err != nil {
 			return err
 		}
 	}
@@ -379,6 +379,7 @@ func (r *RoomManager) StartSession(
 					return r.resumeICE(room.Name(), participant, apiKey, pi.CandidateProtocol)
 				},
 				pi.ReconnectReason,
+				pi.LastPongTimestamp,
 			); err != nil {
 				participant.GetLogger().Warnw("could not resume participant", err)
 				prometheus.IncrementParticipantRtcCanceled(1, participant.IsWarpEnabled(), participant.GetClientInfo().GetSdk())
@@ -1309,6 +1310,10 @@ func (h *roomManagerParticipantHelper) ShouldRegressCodec() bool {
 
 func (h *roomManagerParticipantHelper) GetCachedReliableDataMessage(seqs map[livekit.ParticipantID]uint32) []*types.DataMessageCache {
 	return h.room.GetCachedReliableDataMessage(seqs)
+}
+
+func (h *roomManagerParticipantHelper) IsMigratingOut(lp types.LocalParticipant) bool {
+	return false
 }
 
 // resumeCandidateProtocol uses the preference sent on resume, and the one from join when none was sent.

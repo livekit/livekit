@@ -1218,7 +1218,7 @@ func TestResumeUsesFallbackLearnedOnReconnect(t *testing.T) {
 			p.SetSignalSourceValid(false)
 
 			sink := &routingfakes.FakeMessageSink{}
-			require.NoError(t, room.ResumeParticipant(p, &routingfakes.FakeMessageSource{}, sink, resolveICE, livekit.ReconnectReason_RR_SUBSCRIBER_FAILED))
+			require.NoError(t, room.ResumeParticipant(p, &routingfakes.FakeMessageSource{}, sink, resolveICE, livekit.ReconnectReason_RR_SUBSCRIBER_FAILED, 0))
 
 			var res *livekit.ReconnectResponse
 			for i := range sink.WriteMessageCallCount() {

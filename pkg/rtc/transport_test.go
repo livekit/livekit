@@ -1271,6 +1271,93 @@ func TestRemoteOfferParsedFollowsICERestartFragment(t *testing.T) {
 	require.Equal(t, "restartPwd0123456789abcdef", pwd)
 }
 
+// in an ICE restart offer, libwebrtc gives a rejected section (port 0, outside BUNDLE) its own credentials
+func TestICERestartOfferWithRejectedSection(t *testing.T) {
+	codecs := []*livekit.Codec{{Mime: mime.MimeTypeOpus.String()}, {Mime: mime.MimeTypeVP8.String()}}
+	handler := &transportfakes.FakeHandler{}
+	tr, err := NewPCTransport(TransportParams{
+		Config: &WebRTCConfig{
+			BufferFactory: buffer.NewFactoryOfBufferFactory(500, 200).CreateBufferFactory(),
+		},
+		EnabledPublishCodecs: codecs,
+		IsOfferer:            false,
+		Handler:              handler,
+	})
+	require.NoError(t, err)
+	defer tr.Close()
+
+	var clientME webrtc.MediaEngine
+	require.NoError(t, registerCodecs(&clientME, codecs, RTCPFeedbackConfig{}, false))
+	client, err := webrtc.NewAPI(webrtc.WithMediaEngine(&clientME)).NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	defer client.Close()
+
+	_, err = client.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
+	require.NoError(t, err)
+	video, err := client.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
+	require.NoError(t, err)
+
+	handler.OnAnswerCalls(func(sd webrtc.SessionDescription, _ uint32, _ map[string]string) error {
+		return client.SetRemoteDescription(sd)
+	})
+	offer, err := client.CreateOffer(nil)
+	require.NoError(t, err)
+	require.NoError(t, client.SetLocalDescription(offer))
+	require.NoError(t, tr.HandleRemoteDescription(offer, 1))
+	require.Eventually(t, func() bool {
+		return client.SignalingState() == webrtc.SignalingStateStable
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// the restart offer the client would send after stopping its video transceiver
+	restart, err := client.CreateOffer(&webrtc.OfferOptions{ICERestart: true})
+	require.NoError(t, err)
+	parsed, err := restart.Unmarshal()
+	require.NoError(t, err)
+	var bundle []string
+	var restartUfrag string
+	for _, m := range parsed.MediaDescriptions {
+		mid := lksdp.GetMidValue(m)
+		if mid != video.Mid() {
+			bundle = append(bundle, mid)
+			if restartUfrag == "" {
+				restartUfrag, _ = m.Attribute("ice-ufrag")
+			}
+			continue
+		}
+		m.MediaName.Port.Value = 0
+		for i, a := range m.Attributes {
+			switch a.Key {
+			case "ice-ufrag":
+				m.Attributes[i].Value = "rejectedUfrag"
+			case "ice-pwd":
+				m.Attributes[i].Value = "rejectedPwd0123456789abcd"
+			case webrtc.RTPTransceiverDirectionSendonly.String():
+				m.Attributes[i].Key = webrtc.RTPTransceiverDirectionInactive.String()
+			}
+		}
+	}
+	for i, a := range parsed.Attributes {
+		if a.Key == sdp.AttrKeyGroup {
+			parsed.Attributes[i].Value = "BUNDLE " + strings.Join(bundle, " ")
+		}
+	}
+	require.NotEmpty(t, restartUfrag)
+	restartSDP, err := parsed.Marshal()
+	require.NoError(t, err)
+
+	answers := handler.OnAnswerCallCount()
+	handler.OnAnswerCalls(func(webrtc.SessionDescription, uint32, map[string]string) error { return nil })
+	require.NoError(t, tr.HandleRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: string(restartSDP)}, 2))
+	require.Eventually(t, func() bool {
+		return handler.OnAnswerCallCount() > answers || handler.OnNegotiationFailedCallCount() > 0
+	}, 5*time.Second, 10*time.Millisecond)
+	require.Zero(t, handler.OnNegotiationFailedCallCount())
+
+	ufrag, _, err := lksdp.ExtractICECredential(tr.RemoteOfferParsed())
+	require.NoError(t, err)
+	require.Equal(t, restartUfrag, ufrag)
+}
+
 func TestAnsweringDTLSRole(t *testing.T) {
 	sdkInfo := func(sdk livekit.ClientInfo_SDK) ClientInfo {
 		return ClientInfo{ClientInfo: &livekit.ClientInfo{Sdk: sdk}}
@@ -1323,12 +1410,15 @@ func TestICELitePlacement(t *testing.T) {
 		name       string
 		configLite bool // server use_ice_lite
 		isOfferer  bool // true = subscriber (SFU offers); false = publisher (SFU answers)
+		migration  bool
 		expectLite bool
 	}{
 		{name: "subscriber honors lite", configLite: true, isOfferer: true, expectLite: true},
 		{name: "subscriber full when off", configLite: false, isOfferer: true, expectLite: false},
 		{name: "publisher stays full despite lite", configLite: true, isOfferer: false, expectLite: false},
 		{name: "publisher full when off", configLite: false, isOfferer: false, expectLite: false},
+		{name: "migrated publisher honors lite", configLite: true, isOfferer: false, migration: true, expectLite: true},
+		{name: "migrated publisher lite when off", configLite: false, isOfferer: false, migration: true, expectLite: true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1339,6 +1429,7 @@ func TestICELitePlacement(t *testing.T) {
 				ProtocolVersion: 16,
 				ClientInfo:      js,
 				IsOfferer:       c.isOfferer,
+				Migration:       c.migration,
 				Handler:         &transportfakes.FakeHandler{},
 			})
 			require.NoError(t, err)

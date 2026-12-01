@@ -278,7 +278,7 @@ func NewRoom(
 		launchedParticipantEgress:            make(map[livekit.ParticipantIdentity]bool),
 		launchedTrackEgresses:                make(map[livekit.ParticipantIdentity][]livekit.TrackID),
 		agentParticpants:                     make(map[livekit.ParticipantIdentity]*agentJob),
-		bufferFactory:                        buffer.NewFactoryOfBufferFactory(config.Receiver.PacketBufferSizeVideo, config.Receiver.PacketBufferSizeAudio),
+		bufferFactory:                        buffer.NewFactoryOfBufferFactory(config.Receiver.PacketBufferSizeVideo, config.Receiver.PacketBufferSizeAudio).WithFlexFEC(config.Publisher.FlexFEC.Enabled),
 		batchedUpdates:                       make(map[livekit.ParticipantIdentity]*ParticipantUpdate),
 		closed:                               make(chan struct{}),
 		trailer:                              []byte(utils.RandomSecret()),
@@ -555,6 +555,7 @@ func (r *Room) ResumeParticipant(
 	responseSink routing.MessageSink,
 	resolveICE func() (*livekit.ICEConfig, []*livekit.ICEServer),
 	reason livekit.ReconnectReason,
+	lastPongTimestamp int64,
 ) error {
 	r.ReplaceParticipantRequestSource(p.Identity(), requestSource)
 	// close previous sink, and link to new one
@@ -591,7 +592,7 @@ func (r *Room) ResumeParticipant(
 		ClientConfiguration: p.GetClientConfiguration(),
 		ServerInfo:          r.serverInfo,
 		LastMessageSeq:      p.GetLastReliableSequence(false),
-	}, nil); err != nil {
+	}, nil, lastPongTimestamp); err != nil {
 		return err
 	}
 
