@@ -238,6 +238,10 @@ func (t *TransportManager) SubscriberClose() {
 	t.subscriber.Close()
 }
 
+func (t *TransportManager) PublisherShutdownICE() {
+	t.publisher.ShutdownICE()
+}
+
 func (t *TransportManager) HasPublisherICEEverConnected() bool {
 	return t.publisher.ICEHasEverConnected()
 }

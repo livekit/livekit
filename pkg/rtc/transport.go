@@ -123,6 +123,7 @@ const (
 	signalSendOffer
 	signalRemoteDescriptionReceived
 	signalICERestart
+	signalShutdownICE
 )
 
 func (s signal) String() string {
@@ -139,6 +140,8 @@ func (s signal) String() string {
 		return "REMOTE_DESCRIPTION_RECEIVED"
 	case signalICERestart:
 		return "ICE_RESTART"
+	case signalShutdownICE:
+		return "SHUTDOWN_ICE"
 	default:
 		return fmt.Sprintf("%d", int(s))
 	}
@@ -231,6 +234,7 @@ type PCTransport struct {
 	tcpICETimer                    *time.Timer
 	connectAfterICETimer           *time.Timer // timer to wait for pc to connect after ice connected
 	resetShortConnOnICERestart     atomic.Bool
+	iceShutdown                    atomic.Bool
 	signalingRTT                   atomic.Uint32 // milliseconds
 
 	hasFullyEstablishedRecorded bool
@@ -874,6 +878,10 @@ func (t *PCTransport) onICECandidateTrickle(c *webrtc.ICECandidate) {
 }
 
 func (t *PCTransport) handleConnectionFailed(forceShortConn bool) {
+	if t.iceShutdown.Load() {
+		return
+	}
+
 	isShort := forceShortConn
 	if !isShort {
 		var duration time.Duration
@@ -2078,6 +2086,12 @@ func (t *PCTransport) ICERestart() error {
 	return nil
 }
 
+func (t *PCTransport) ShutdownICE() {
+	t.postEvent(event{
+		signal: signalShutdownICE,
+	})
+}
+
 func (t *PCTransport) ResetShortConnOnICERestart() {
 	t.resetShortConnOnICERestart.Store(true)
 }
@@ -2369,6 +2383,10 @@ func (t *PCTransport) parseTrackMid(sd webrtc.SessionDescription, senders map[st
 func (t *PCTransport) postEvent(e event) {
 	e.PCTransport = t
 	t.eventsQueue.Enqueue(func(e event) {
+		if e.iceShutdown.Load() {
+			return
+		}
+
 		var err error
 		switch e.signal {
 		case signalICEGatheringComplete:
@@ -2383,6 +2401,8 @@ func (t *PCTransport) postEvent(e event) {
 			err = e.handleRemoteDescriptionReceived(e)
 		case signalICERestart:
 			err = e.handleICERestart(e)
+		case signalShutdownICE:
+			e.handleShutdownICE()
 		}
 		if err != nil {
 			if !e.isClosed.Load() {
@@ -3098,6 +3118,16 @@ func (t *PCTransport) doICERestart() error {
 			return t.createAndSendOffer(&webrtc.OfferOptions{ICERestart: true})
 		}
 	}
+}
+
+func (t *PCTransport) handleShutdownICE() {
+	t.iceShutdown.Store(true)
+
+	if _, err := t.pc.CreateOffer(&webrtc.OfferOptions{ICERestart: true}); err != nil {
+		t.params.Logger.Warnw("failed to shut down ICE", err)
+		return
+	}
+	t.params.Logger.Infow("ICE shut down")
 }
 
 func (t *PCTransport) handleICERestart(_ event) error {

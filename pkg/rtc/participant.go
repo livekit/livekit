@@ -1733,20 +1733,17 @@ func (p *ParticipantImpl) clearMigrationTimer() {
 }
 
 func (p *ParticipantImpl) setupMigrationTimerLocked() {
-	if p.params.UseSinglePeerConnection {
-		return
-	}
-
 	//
-	// On subscriber peer connection, remote side will try ICE on both
-	// pre- and post-migration ICE candidates as the migrating out
-	// peer connection leaves itself open to enable transition of
-	// media with as less disruption as possible.
+	// The remote side will try ICE on both pre- and post-migration ICE
+	// candidates as the migrating out peer connections leave themselves
+	// open to enable transition of media with as less disruption as possible.
 	//
 	// But, sometimes clients could delay the migration because of
-	// pinging the incorrect ICE candidates. Give the remote some time
-	// to try and succeed. If not, close the subscriber peer connection
-	// and help the remote side to narrow down its ICE candidate pool.
+	// pinging the incorrect ICE candidates, or keep using a pair to this
+	// node as it keeps answering. Give the remote some time to try and
+	// succeed. If not, stop ICE on the publisher peer connection and close
+	// the subscriber peer connection to help the remote side to narrow
+	// down its ICE candidate pool.
 	//
 	p.migrationTimer = time.AfterFunc(max(p.params.MigrationWaitDuration, migrationWaitDuration), func() {
 		p.clearMigrationTimer()
@@ -1754,6 +1751,15 @@ func (p *ParticipantImpl) setupMigrationTimerLocked() {
 		if p.IsClosed() || p.IsDisconnected() {
 			return
 		}
+
+		// Keeps the published tracks, only stops answering the remote's checks.
+		p.pubLogger.Debugw("shutting down publisher ICE to aid migration")
+		p.TransportManager.PublisherShutdownICE()
+
+		if p.params.UseSinglePeerConnection {
+			return
+		}
+
 		p.subLogger.Debugw("closing subscriber peer connection to aid migration")
 
 		//

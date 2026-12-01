@@ -2413,3 +2413,17 @@ func disconnectExpiry(p *ParticipantImpl) func() {
 		_ = p.Close(true, types.ParticipantCloseReasonPeerConnectionDisconnected, false)
 	}
 }
+
+func TestMigrationTimerShutsDownPublisherICE(t *testing.T) {
+	p := newParticipantForTestWithOpts("test", &participantOpts{publisher: true})
+	defer p.Close(false, types.ParticipantCloseReasonClientRequestLeave, false)
+
+	p.NotifyMigration()
+
+	publisher, subscriber := p.TransportManager.publisher, p.TransportManager.subscriber
+	require.False(t, publisher.iceShutdown.Load())
+	require.Eventually(t, func() bool {
+		return publisher.iceShutdown.Load() && subscriber.isClosed.Load()
+	}, migrationWaitDuration+2*time.Second, 50*time.Millisecond)
+	require.False(t, publisher.isClosed.Load())
+}
