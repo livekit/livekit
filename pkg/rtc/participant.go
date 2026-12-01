@@ -2874,13 +2874,20 @@ func (p *ParticipantImpl) clearDisconnectTimer() {
 	p.lock.Unlock()
 }
 
-func (p *ParticipantImpl) setupDisconnectTimer(cleanupDuration time.Duration, migrationWaitMax time.Duration) {
-	p.clearDisconnectTimer()
-
-	// the longest wait counts from the transport failure, not from the first check
+func (p *ParticipantImpl) setupDisconnectTimer(
+	cleanupDuration time.Duration,
+	migrationWaitMax time.Duration,
+	expire func(),
+) {
+	// the longest wait counts from the first failure, not from the first check
 	migrationWaitDeadline := time.Now().Add(migrationWaitMax)
 
 	p.lock.Lock()
+	// a running timer keeps its longest wait and its expiry
+	if p.disconnectTimer != nil {
+		p.lock.Unlock()
+		return
+	}
 	var timer *time.Timer
 	timer = time.AfterFunc(cleanupDuration, func() {
 		if p.IsClosed() || p.IsDisconnected() {
@@ -2905,7 +2912,7 @@ func (p *ParticipantImpl) setupDisconnectTimer(cleanupDuration time.Duration, mi
 		p.disconnectTimer = nil
 		p.lock.Unlock()
 
-		_ = p.Close(true, types.ParticipantCloseReasonPeerConnectionDisconnected, false)
+		expire()
 	})
 	p.disconnectTimer = timer
 	p.lock.Unlock()
@@ -2929,7 +2936,9 @@ func (p *ParticipantImpl) onAnyTransportFailed() {
 	p.CloseSignalConnection(types.SignallingCloseReasonTransportFailure)
 
 	// detect when participant has actually left.
-	p.setupDisconnectTimer(disconnectCleanupDuration, disconnectMigrationWaitMax)
+	p.setupDisconnectTimer(disconnectCleanupDuration, disconnectMigrationWaitMax, func() {
+		_ = p.Close(true, types.ParticipantCloseReasonPeerConnectionDisconnected, false)
+	})
 }
 
 // subscriberRTCPWorker sends SenderReports periodically when the participant is subscribed to
@@ -4317,6 +4326,15 @@ func (p *ParticipantImpl) onSubscriptionError(trackID livekit.TrackID, fatal boo
 }
 
 func (p *ParticipantImpl) onAnyTransportNegotiationFailed() {
+	// the client signals the node taking over, so no answer can arrive here
+	if p.helper().IsMigratingOut(p) {
+		p.params.Logger.Infow("negotiation failed while migrating out, waiting for migration")
+		p.setupDisconnectTimer(disconnectCleanupDuration, disconnectMigrationWaitMax, func() {
+			p.IssueFullReconnect(types.ParticipantCloseReasonNegotiateFailed)
+		})
+		return
+	}
+
 	if p.TransportManager.SinceLastSignal() < negotiationFailedTimeout/2 {
 		p.params.Logger.Infow("negotiation failed, starting full reconnect")
 	}

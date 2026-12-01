@@ -138,7 +138,10 @@ func TestSupportsTransceiverReuse(t *testing.T) {
 
 func TestSupportsMoving(t *testing.T) {
 	t.Run("current protocol version", func(t *testing.T) {
-		p := newParticipantForTestWithOpts("test", &participantOpts{protocolVersion: types.CurrentProtocol})
+		p := newParticipantForTestWithOpts("test", &participantOpts{
+			protocolVersion: types.CurrentProtocol,
+			clientInfo:      &livekit.ClientInfo{},
+		})
 		require.NoError(t, p.SupportsMoving())
 	})
 
@@ -2271,14 +2274,14 @@ func TestDisconnectTimerWaitsForMigrationOut(t *testing.T) {
 		p, helper := setup(t)
 		helper.IsMigratingOutReturns(false)
 
-		p.setupDisconnectTimer(cleanupDuration, time.Minute)
+		p.setupDisconnectTimer(cleanupDuration, time.Minute, disconnectExpiry(p))
 		requireDisconnected(t, p)
 	})
 
 	t.Run("closes when the migration out ends without a close", func(t *testing.T) {
 		p, helper := setup(t)
 
-		p.setupDisconnectTimer(cleanupDuration, time.Minute)
+		p.setupDisconnectTimer(cleanupDuration, time.Minute, disconnectExpiry(p))
 		requireWaiting(t, p, helper)
 
 		helper.IsMigratingOutReturns(false)
@@ -2288,7 +2291,7 @@ func TestDisconnectTimerWaitsForMigrationOut(t *testing.T) {
 	t.Run("closes when the migration out outlasts the longest wait", func(t *testing.T) {
 		p, helper := setup(t)
 
-		p.setupDisconnectTimer(cleanupDuration, 5*cleanupDuration)
+		p.setupDisconnectTimer(cleanupDuration, 5*cleanupDuration, disconnectExpiry(p))
 		requireDisconnected(t, p)
 		require.GreaterOrEqual(t, helper.IsMigratingOutCallCount(), 2)
 	})
@@ -2296,7 +2299,7 @@ func TestDisconnectTimerWaitsForMigrationOut(t *testing.T) {
 	t.Run("a cleared timer stays cleared", func(t *testing.T) {
 		p, helper := setup(t)
 
-		p.setupDisconnectTimer(cleanupDuration, time.Minute)
+		p.setupDisconnectTimer(cleanupDuration, time.Minute, disconnectExpiry(p))
 		requireWaiting(t, p, helper)
 
 		p.clearDisconnectTimer()
@@ -2315,7 +2318,7 @@ func TestDisconnectTimerWaitsForMigrationOut(t *testing.T) {
 			return false
 		})
 
-		p.setupDisconnectTimer(cleanupDuration, time.Minute)
+		p.setupDisconnectTimer(cleanupDuration, time.Minute, disconnectExpiry(p))
 		<-checking
 		p.clearDisconnectTimer()
 		close(cleared)
@@ -2323,4 +2326,90 @@ func TestDisconnectTimerWaitsForMigrationOut(t *testing.T) {
 		time.Sleep(5 * cleanupDuration)
 		require.False(t, p.IsClosed())
 	})
+
+	t.Run("a running timer keeps its longest wait and expiry", func(t *testing.T) {
+		p, _ := setup(t)
+
+		p.setupDisconnectTimer(cleanupDuration, 5*cleanupDuration, disconnectExpiry(p))
+		p.setupDisconnectTimer(cleanupDuration, time.Minute, func() {
+			_ = p.Close(true, types.ParticipantCloseReasonNegotiateFailed, false)
+		})
+		requireDisconnected(t, p)
+	})
+}
+
+func TestNegotiationFailedWhileMigratingOut(t *testing.T) {
+	setup := func(t *testing.T, migratingOut bool) (*ParticipantImpl, *typesfakes.FakeLocalParticipantHelper) {
+		p := newParticipantForTestWithOpts("test", &participantOpts{
+			protocolVersion: types.CurrentProtocol,
+			clientInfo:      &livekit.ClientInfo{},
+		})
+		t.Cleanup(func() { _ = p.Close(false, types.ParticipantCloseReasonNone, false) })
+		helper := p.params.ParticipantHelper.(*typesfakes.FakeLocalParticipantHelper)
+		helper.IsMigratingOutReturns(migratingOut)
+		return p, helper
+	}
+	disconnectTimer := func(p *ParticipantImpl) *time.Timer {
+		p.lock.RLock()
+		defer p.lock.RUnlock()
+		return p.disconnectTimer
+	}
+	requireReconnectLeave := func(t *testing.T, sink *routingfakes.FakeMessageSink) {
+		var leave *livekit.LeaveRequest
+		for i := range sink.WriteMessageCallCount() {
+			if res, ok := sink.WriteMessageArgsForCall(i).(*livekit.SignalResponse); ok && res.GetLeave() != nil {
+				leave = res.GetLeave()
+			}
+		}
+		require.NotNil(t, leave)
+		require.Equal(t, livekit.LeaveRequest_RECONNECT, leave.Action)
+	}
+
+	t.Run("no migration out issues a full reconnect", func(t *testing.T) {
+		p, _ := setup(t, false)
+
+		p.onAnyTransportNegotiationFailed()
+		require.Equal(t, types.ParticipantCloseReasonNegotiateFailed, p.CloseReason())
+		requireReconnectLeave(t, p.params.Sink.(*routingfakes.FakeMessageSink))
+	})
+
+	t.Run("a migration out that ends without a close issues a full reconnect", func(t *testing.T) {
+		p, helper := setup(t, true)
+		// the migration out detaches the signal connection
+		p.CloseSignalConnection(types.SignallingCloseReasonMigration)
+
+		p.onAnyTransportNegotiationFailed()
+		require.False(t, p.IsClosed())
+		require.NotNil(t, disconnectTimer(p))
+
+		// the client signals this node again and the migration out ends
+		sink := &routingfakes.FakeMessageSink{}
+		p.SwapResponseSink(sink, types.SignallingCloseReasonUnknown)
+		helper.IsMigratingOutReturns(false)
+		require.Eventually(t, func() bool {
+			return p.CloseReason() == types.ParticipantCloseReasonNegotiateFailed
+		}, 2*disconnectCleanupDuration, 50*time.Millisecond)
+		requireReconnectLeave(t, sink)
+	})
+
+	t.Run("a migration out keeps a running disconnect timer", func(t *testing.T) {
+		p, helper := setup(t, true)
+		p.setupDisconnectTimer(20*time.Millisecond, time.Minute, disconnectExpiry(p))
+		timer := disconnectTimer(p)
+
+		p.onAnyTransportNegotiationFailed()
+		require.False(t, p.IsClosed())
+		require.Same(t, timer, disconnectTimer(p))
+
+		helper.IsMigratingOutReturns(false)
+		require.Eventually(t, func() bool {
+			return p.CloseReason() == types.ParticipantCloseReasonPeerConnectionDisconnected
+		}, time.Second, 5*time.Millisecond)
+	})
+}
+
+func disconnectExpiry(p *ParticipantImpl) func() {
+	return func() {
+		_ = p.Close(true, types.ParticipantCloseReasonPeerConnectionDisconnected, false)
+	}
 }
