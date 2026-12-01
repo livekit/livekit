@@ -26,7 +26,6 @@ import (
 
 	"github.com/pion/webrtc/v4/pkg/rtcerr"
 	"go.uber.org/atomic"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
@@ -436,12 +435,20 @@ func (m *SubscriptionManager) UpdateSubscribedTrackSettings(trackID livekit.Trac
 	m.lock.Unlock()
 
 	if settings != nil {
-		// a copy without the client's track list or unknown fields, so neither stays pinned
-		settings = proto.Clone(settings).(*livekit.UpdateTrackSettings)
-		settings.TrackSids = nil
-		settings.ProtoReflect().SetUnknown(nil)
+		// copy field by field, so the client's track list and unknown fields do not stay pinned;
+		// a field added to UpdateTrackSettings or FECProtection must be added here
+		var fec *livekit.FECProtection
 		if settings.Fec != nil {
-			settings.Fec.ProtoReflect().SetUnknown(nil)
+			fec = &livekit.FECProtection{Mode: settings.Fec.Mode, Level: settings.Fec.Level}
+		}
+		settings = &livekit.UpdateTrackSettings{
+			Disabled: settings.Disabled,
+			Quality:  settings.Quality,
+			Width:    settings.Width,
+			Height:   settings.Height,
+			Fps:      settings.Fps,
+			Priority: settings.Priority,
+			Fec:      fec,
 		}
 	}
 	sub.setSettings(settings)
