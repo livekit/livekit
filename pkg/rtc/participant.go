@@ -2874,7 +2874,11 @@ func (p *ParticipantImpl) clearDisconnectTimer() {
 	p.lock.Unlock()
 }
 
-func (p *ParticipantImpl) setupDisconnectTimer(cleanupDuration time.Duration, migrationWaitMax time.Duration) {
+func (p *ParticipantImpl) setupDisconnectTimer(
+	cleanupDuration time.Duration,
+	migrationWaitMax time.Duration,
+	reason types.ParticipantCloseReason,
+) {
 	p.clearDisconnectTimer()
 
 	// the longest wait counts from the transport failure, not from the first check
@@ -2905,7 +2909,7 @@ func (p *ParticipantImpl) setupDisconnectTimer(cleanupDuration time.Duration, mi
 		p.disconnectTimer = nil
 		p.lock.Unlock()
 
-		_ = p.Close(true, types.ParticipantCloseReasonPeerConnectionDisconnected, false)
+		_ = p.Close(true, reason, false)
 	})
 	p.disconnectTimer = timer
 	p.lock.Unlock()
@@ -2929,7 +2933,11 @@ func (p *ParticipantImpl) onAnyTransportFailed() {
 	p.CloseSignalConnection(types.SignallingCloseReasonTransportFailure)
 
 	// detect when participant has actually left.
-	p.setupDisconnectTimer(disconnectCleanupDuration, disconnectMigrationWaitMax)
+	p.setupDisconnectTimer(
+		disconnectCleanupDuration,
+		disconnectMigrationWaitMax,
+		types.ParticipantCloseReasonPeerConnectionDisconnected,
+	)
 }
 
 // subscriberRTCPWorker sends SenderReports periodically when the participant is subscribed to
@@ -4317,6 +4325,23 @@ func (p *ParticipantImpl) onSubscriptionError(trackID livekit.TrackID, fatal boo
 }
 
 func (p *ParticipantImpl) onAnyTransportNegotiationFailed() {
+	// the client signals the node taking over, so no answer can arrive here
+	if p.helper().IsMigratingOut(p) {
+		p.lock.RLock()
+		running := p.disconnectTimer != nil
+		p.lock.RUnlock()
+		// a running timer keeps its longest wait
+		if !running {
+			p.params.Logger.Infow("negotiation failed while migrating out, waiting for migration")
+			p.setupDisconnectTimer(
+				disconnectCleanupDuration,
+				disconnectMigrationWaitMax,
+				types.ParticipantCloseReasonNegotiateFailed,
+			)
+		}
+		return
+	}
+
 	if p.TransportManager.SinceLastSignal() < negotiationFailedTimeout/2 {
 		p.params.Logger.Infow("negotiation failed, starting full reconnect")
 	}

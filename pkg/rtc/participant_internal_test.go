@@ -2271,14 +2271,14 @@ func TestDisconnectTimerWaitsForMigrationOut(t *testing.T) {
 		p, helper := setup(t)
 		helper.IsMigratingOutReturns(false)
 
-		p.setupDisconnectTimer(cleanupDuration, time.Minute)
+		p.setupDisconnectTimer(cleanupDuration, time.Minute, types.ParticipantCloseReasonPeerConnectionDisconnected)
 		requireDisconnected(t, p)
 	})
 
 	t.Run("closes when the migration out ends without a close", func(t *testing.T) {
 		p, helper := setup(t)
 
-		p.setupDisconnectTimer(cleanupDuration, time.Minute)
+		p.setupDisconnectTimer(cleanupDuration, time.Minute, types.ParticipantCloseReasonPeerConnectionDisconnected)
 		requireWaiting(t, p, helper)
 
 		helper.IsMigratingOutReturns(false)
@@ -2288,7 +2288,7 @@ func TestDisconnectTimerWaitsForMigrationOut(t *testing.T) {
 	t.Run("closes when the migration out outlasts the longest wait", func(t *testing.T) {
 		p, helper := setup(t)
 
-		p.setupDisconnectTimer(cleanupDuration, 5*cleanupDuration)
+		p.setupDisconnectTimer(cleanupDuration, 5*cleanupDuration, types.ParticipantCloseReasonPeerConnectionDisconnected)
 		requireDisconnected(t, p)
 		require.GreaterOrEqual(t, helper.IsMigratingOutCallCount(), 2)
 	})
@@ -2296,7 +2296,7 @@ func TestDisconnectTimerWaitsForMigrationOut(t *testing.T) {
 	t.Run("a cleared timer stays cleared", func(t *testing.T) {
 		p, helper := setup(t)
 
-		p.setupDisconnectTimer(cleanupDuration, time.Minute)
+		p.setupDisconnectTimer(cleanupDuration, time.Minute, types.ParticipantCloseReasonPeerConnectionDisconnected)
 		requireWaiting(t, p, helper)
 
 		p.clearDisconnectTimer()
@@ -2315,12 +2315,67 @@ func TestDisconnectTimerWaitsForMigrationOut(t *testing.T) {
 			return false
 		})
 
-		p.setupDisconnectTimer(cleanupDuration, time.Minute)
+		p.setupDisconnectTimer(cleanupDuration, time.Minute, types.ParticipantCloseReasonPeerConnectionDisconnected)
 		<-checking
 		p.clearDisconnectTimer()
 		close(cleared)
 
 		time.Sleep(5 * cleanupDuration)
 		require.False(t, p.IsClosed())
+	})
+
+	t.Run("closes with the given reason", func(t *testing.T) {
+		p, helper := setup(t)
+		helper.IsMigratingOutReturns(false)
+
+		p.setupDisconnectTimer(cleanupDuration, time.Minute, types.ParticipantCloseReasonNegotiateFailed)
+		require.Eventually(t, func() bool {
+			return p.CloseReason() == types.ParticipantCloseReasonNegotiateFailed
+		}, time.Second, 5*time.Millisecond)
+	})
+}
+
+func TestNegotiationFailedWhileMigratingOut(t *testing.T) {
+	setup := func(t *testing.T, migratingOut bool) (*ParticipantImpl, *typesfakes.FakeLocalParticipantHelper) {
+		p := newParticipantForTest("test")
+		t.Cleanup(func() { _ = p.Close(false, types.ParticipantCloseReasonNone, false) })
+		helper := p.params.ParticipantHelper.(*typesfakes.FakeLocalParticipantHelper)
+		helper.IsMigratingOutReturns(migratingOut)
+		return p, helper
+	}
+	disconnectTimer := func(p *ParticipantImpl) *time.Timer {
+		p.lock.RLock()
+		defer p.lock.RUnlock()
+		return p.disconnectTimer
+	}
+
+	t.Run("no migration out issues a full reconnect", func(t *testing.T) {
+		p, _ := setup(t, false)
+
+		p.onAnyTransportNegotiationFailed()
+		require.Equal(t, types.ParticipantCloseReasonNegotiateFailed, p.CloseReason())
+	})
+
+	t.Run("a migration out starts the disconnect timer", func(t *testing.T) {
+		p, _ := setup(t, true)
+
+		p.onAnyTransportNegotiationFailed()
+		require.False(t, p.IsClosed())
+		require.NotNil(t, disconnectTimer(p))
+	})
+
+	t.Run("a migration out keeps a running disconnect timer", func(t *testing.T) {
+		p, helper := setup(t, true)
+		p.setupDisconnectTimer(20*time.Millisecond, time.Minute, types.ParticipantCloseReasonPeerConnectionDisconnected)
+		timer := disconnectTimer(p)
+
+		p.onAnyTransportNegotiationFailed()
+		require.False(t, p.IsClosed())
+		require.Same(t, timer, disconnectTimer(p))
+
+		helper.IsMigratingOutReturns(false)
+		require.Eventually(t, func() bool {
+			return p.CloseReason() == types.ParticipantCloseReasonPeerConnectionDisconnected
+		}, time.Second, 5*time.Millisecond)
 	})
 }
