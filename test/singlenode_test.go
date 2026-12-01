@@ -1909,20 +1909,31 @@ func TestMigrationOutPublisherClose(t *testing.T) {
 		return
 	}
 
+	for _, testRTCServicePath := range []testRTCServicePath{testRTCServicePathv0, testRTCServicePathv0SinglePeerConnection} {
+		t.Run(testRTCServicePath.String(), func(t *testing.T) {
+			testMigrationOutPublisherClose(t, testRTCServicePath)
+		})
+	}
+}
+
+func testMigrationOutPublisherClose(t *testing.T, testRTCServicePath testRTCServicePath) {
 	s, finish := setupSingleNodeTest("TestMigrationOutPublisherClose")
 	defer finish()
 
-	c1 := createRTCClient("c1", defaultServerPort, testRTCServicePathv0, nil)
-	c2 := createRTCClient("c2", defaultServerPort, testRTCServicePathv0, nil)
+	c1 := createRTCClient("c1", defaultServerPort, testRTCServicePath, nil)
+	c2 := createRTCClient("c2", defaultServerPort, testRTCServicePath, nil)
 	defer stopClients(c1, c2)
 	waitUntilConnected(t, c1, c2)
 
-	writers := publishTracksForClients(t, c1)
+	writers := publishTracksForClients(t, c1, c2)
 	defer stopWriters(writers...)
 
 	testutils.WithTimeout(t, func() string {
 		if len(c2.SubscribedTracks()[c1.ID()]) != 2 {
 			return "c2 did not subscribe to both tracks of c1"
+		}
+		if len(c1.SubscribedTracks()[c2.ID()]) != 2 {
+			return "c1 did not subscribe to both tracks of c2"
 		}
 		return ""
 	})
@@ -1941,19 +1952,23 @@ func TestMigrationOutPublisherClose(t *testing.T) {
 	}
 	require.Len(t, receivers, 2)
 
-	receivedInWindow := func() uint64 {
-		bytes := c2.BytesReceived()
+	receivedInWindow := func(c *testclient.RTCClient) uint64 {
+		bytes := c.BytesReceived()
 		time.Sleep(500 * time.Millisecond)
-		return c2.BytesReceived() - bytes
+		return c.BytesReceived() - bytes
 	}
-	require.NotZero(t, receivedInWindow())
+	require.NotZero(t, receivedInWindow(c2))
+	require.NotZero(t, receivedInWindow(c1))
 
 	pub.NotifyMigration()
 
-	// media of c1 stops when its publisher peer connection closes
+	// media of c1 stops when its publisher peer connection closes, media to c1 stops with its subscriber side
 	testutils.WithTimeout(t, func() string {
-		if receivedInWindow() != 0 {
+		if receivedInWindow(c2) != 0 {
 			return "c2 still receives media of c1"
+		}
+		if receivedInWindow(c1) != 0 {
+			return "c1 still receives media of c2"
 		}
 		return ""
 	}, 10*time.Second)

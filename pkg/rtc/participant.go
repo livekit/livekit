@@ -1826,7 +1826,7 @@ func (p *ParticipantImpl) clearPublisherCloseTimer() {
 }
 
 func (p *ParticipantImpl) setupPublisherCloseTimerLocked() {
-	if p.params.UseSinglePeerConnection || p.publisherCloseTimer != nil {
+	if p.publisherCloseTimer != nil {
 		return
 	}
 
@@ -1851,6 +1851,11 @@ func (p *ParticipantImpl) setupPublisherCloseTimerLocked() {
 			if mt, ok := track.(*MediaTrack); ok {
 				mt.RetainOnTransportClose()
 			}
+		}
+
+		// the single peer connection also carries the down tracks, close them before it unbinds them
+		if p.params.UseSinglePeerConnection {
+			p.SubscriptionManager.Close(true)
 		}
 
 		p.TransportManager.PublisherClose()
