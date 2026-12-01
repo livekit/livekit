@@ -2877,6 +2877,7 @@ func (p *ParticipantImpl) clearDisconnectTimer() {
 func (p *ParticipantImpl) setupDisconnectTimer(cleanupDuration time.Duration, migrationWaitMax time.Duration) {
 	p.clearDisconnectTimer()
 
+	// the longest wait counts from the transport failure, not from the first check
 	migrationWaitDeadline := time.Now().Add(migrationWaitMax)
 
 	p.lock.Lock()
@@ -2887,7 +2888,7 @@ func (p *ParticipantImpl) setupDisconnectTimer(cleanupDuration time.Duration, mi
 			return
 		}
 
-		// the node taking over the participant closes it when the migration completes
+		// a completed migration closes the participant
 		wait := p.helper().IsMigratingOut(p) && time.Now().Before(migrationWaitDeadline)
 
 		p.lock.Lock()
