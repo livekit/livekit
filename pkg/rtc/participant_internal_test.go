@@ -2354,8 +2354,7 @@ func TestNegotiationFailedWhileMigratingOut(t *testing.T) {
 		defer p.lock.RUnlock()
 		return p.disconnectTimer
 	}
-	requireReconnectLeave := func(t *testing.T, p *ParticipantImpl) {
-		sink := p.params.Sink.(*routingfakes.FakeMessageSink)
+	requireReconnectLeave := func(t *testing.T, sink *routingfakes.FakeMessageSink) {
 		var leave *livekit.LeaveRequest
 		for i := range sink.WriteMessageCallCount() {
 			if res, ok := sink.WriteMessageArgsForCall(i).(*livekit.SignalResponse); ok && res.GetLeave() != nil {
@@ -2371,21 +2370,26 @@ func TestNegotiationFailedWhileMigratingOut(t *testing.T) {
 
 		p.onAnyTransportNegotiationFailed()
 		require.Equal(t, types.ParticipantCloseReasonNegotiateFailed, p.CloseReason())
-		requireReconnectLeave(t, p)
+		requireReconnectLeave(t, p.params.Sink.(*routingfakes.FakeMessageSink))
 	})
 
 	t.Run("a migration out that ends without a close issues a full reconnect", func(t *testing.T) {
 		p, helper := setup(t, true)
+		// the migration out detaches the signal connection
+		p.CloseSignalConnection(types.SignallingCloseReasonMigration)
 
 		p.onAnyTransportNegotiationFailed()
 		require.False(t, p.IsClosed())
 		require.NotNil(t, disconnectTimer(p))
 
+		// the client signals this node again and the migration out ends
+		sink := &routingfakes.FakeMessageSink{}
+		p.SwapResponseSink(sink, types.SignallingCloseReasonResume)
 		helper.IsMigratingOutReturns(false)
 		require.Eventually(t, func() bool {
 			return p.CloseReason() == types.ParticipantCloseReasonNegotiateFailed
 		}, 2*disconnectCleanupDuration, 50*time.Millisecond)
-		requireReconnectLeave(t, p)
+		requireReconnectLeave(t, sink)
 	})
 
 	t.Run("a migration out keeps a running disconnect timer", func(t *testing.T) {
