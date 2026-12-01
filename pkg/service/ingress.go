@@ -234,7 +234,7 @@ func (s *IngressService) CreateIngressWithUrl(ctx context.Context, urlStr string
 // checkLimits rejects values the ingress participant could not join with, as the join path
 // runs the same check on the token the ingress mints from them.
 func (s *IngressService) checkLimits(roomName, identity, name, metadata string) error {
-	return CheckConnectLimits(s.limitConf, identity, livekit.RoomName(roomName), &auth.ClaimGrants{Name: name, Metadata: metadata})
+	return CheckConnectLimits(logger.GetLogger(), s.limitConf, identity, livekit.RoomName(roomName), &auth.ClaimGrants{Name: name, Metadata: metadata})
 }
 
 func (s *IngressService) LaunchPullIngress(ctx context.Context, info *livekit.IngressInfo) (*livekit.IngressInfo, error) {
