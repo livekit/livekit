@@ -921,6 +921,29 @@ func TestBroadcastSkipsParticipantsTheReceiveFilterDenies(t *testing.T) {
 	require.Zero(t, denied.HandleMetricsCallCount())
 }
 
+func TestJoiningReplayCachesThePacketLiveReceiversGet(t *testing.T) {
+	t.Parallel()
+
+	rm := newRoomWithParticipants(t, testRoomOpts{num: 2})
+	sender := rm.GetParticipant("p0").(*typesfakes.FakeLocalParticipant)
+	rm.onDataMessage(sender, livekit.DataPacket_RELIABLE, &livekit.DataPacket{
+		Sequence: 1,
+		Value: &livekit.DataPacket_User{User: &livekit.UserPacket{
+			ParticipantIdentity:   "p0",
+			DestinationIdentities: []string{"p1"},
+		}},
+	})
+
+	cached := rm.GetCachedReliableDataMessage(map[livekit.ParticipantID]uint32{sender.ID(): 0})
+	require.Len(t, cached, 1)
+	require.Equal(t, []livekit.ParticipantIdentity{"p1"}, cached[0].DestIdentities)
+	var dp livekit.DataPacket
+	require.NoError(t, proto.Unmarshal(cached[0].Data, &dp))
+	require.Equal(t, livekit.DataPacket_RELIABLE, dp.Kind)
+	require.Equal(t, "p0", dp.ParticipantIdentity)
+	require.Equal(t, []string{"p1"}, dp.DestinationIdentities)
+}
+
 func TestHiddenParticipants(t *testing.T) {
 	t.Run("other participants don't receive hidden updates", func(t *testing.T) {
 		rm := newRoomWithParticipants(t, testRoomOpts{num: 2, numHidden: 1})
