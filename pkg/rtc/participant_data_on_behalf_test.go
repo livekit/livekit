@@ -62,6 +62,12 @@ func TestDataPacketOnBehalfOf(t *testing.T) {
 		dp.DataStreamActualSenderIdentity = "forged-sender"
 		return dp
 	}
+	// naming the participant only in data_stream_on_behalf_of_identity, with participant_identity empty
+	onBehalfOnly := func(dp *livekit.DataPacket) *livekit.DataPacket {
+		dp.DataStreamOnBehalfOfIdentity = "user"
+		dp.DataStreamActualSenderIdentity = "forged-sender"
+		return dp
+	}
 
 	testCases := []struct {
 		name               string
@@ -151,7 +157,75 @@ func TestDataPacketOnBehalfOf(t *testing.T) {
 		{
 			name:             "agent encrypted packet without an identity",
 			agent:            true,
-			packet:           forge(&livekit.DataPacket{Value: encrypted()}),
+			packet:           &livekit.DataPacket{Value: encrypted()},
+			expectedIdentity: "sender",
+		},
+		{
+			name:               "agent text stream header naming the participant only in on_behalf_of",
+			agent:              true,
+			packet:             onBehalfOnly(&livekit.DataPacket{Value: textHeader()}),
+			expectedIdentity:   "user",
+			expectedOnBehalfOf: "user",
+			expectedSender:     "sender",
+			expectedGenerated:  true,
+		},
+		{
+			name:               "agent chat message naming the participant only in on_behalf_of",
+			agent:              true,
+			packet:             onBehalfOnly(&livekit.DataPacket{Value: chatMessage()}),
+			expectedIdentity:   "user",
+			expectedOnBehalfOf: "user",
+			expectedSender:     "sender",
+			expectedGenerated:  true,
+		},
+		{
+			name:               "agent encrypted packet naming the participant only in on_behalf_of",
+			agent:              true,
+			packet:             onBehalfOnly(&livekit.DataPacket{Value: encrypted()}),
+			expectedIdentity:   "sender",
+			expectedOnBehalfOf: "user",
+			expectedSender:     "sender",
+		},
+		{
+			name:               "hidden agent text stream header naming the participant only in on_behalf_of",
+			agent:              true,
+			hidden:             true,
+			packet:             onBehalfOnly(&livekit.DataPacket{Value: textHeader()}),
+			expectedIdentity:   "user",
+			expectedOnBehalfOf: "user",
+			expectedSender:     "",
+			expectedGenerated:  true,
+		},
+		{
+			name:             "agent byte stream header cannot be sent on behalf via on_behalf_of",
+			agent:            true,
+			packet:           onBehalfOnly(&livekit.DataPacket{Value: byteHeader()}),
+			expectedIdentity: "sender",
+		},
+		{
+			name:             "agent stream chunk cannot be sent on behalf via on_behalf_of",
+			agent:            true,
+			packet:           onBehalfOnly(&livekit.DataPacket{Value: chunk()}),
+			expectedIdentity: "sender",
+		},
+		{
+			name:             "agent naming itself in on_behalf_of is not sent on behalf",
+			agent:            true,
+			packet:           &livekit.DataPacket{DataStreamOnBehalfOfIdentity: "sender", Value: textHeader()},
+			expectedIdentity: "sender",
+		},
+		{
+			name:               "agent participant_identity takes precedence over on_behalf_of",
+			agent:              true,
+			packet:             forge(&livekit.DataPacket{ParticipantIdentity: "user", Value: textHeader()}),
+			expectedIdentity:   "user",
+			expectedOnBehalfOf: "user",
+			expectedSender:     "sender",
+			expectedGenerated:  true,
+		},
+		{
+			name:             "regular participant cannot claim another identity via on_behalf_of",
+			packet:           onBehalfOnly(&livekit.DataPacket{Value: textHeader()}),
 			expectedIdentity: "sender",
 		},
 		{

@@ -2589,6 +2589,13 @@ func (p *ParticipantImpl) handleReceivedDataMessage(kind livekit.DataPacket_Kind
 	// trust the channel that it came in as the source of truth
 	dp.Kind = kind
 
+	// An agent may name the participant it is sending on behalf of in either participant_identity
+	// or data_stream_on_behalf_of_identity. Treat the latter as the former when participant_identity
+	// is empty, so it goes through the same checks below; the field itself is always recomputed.
+	if p.IsAgent() && dp.ParticipantIdentity == "" {
+		dp.ParticipantIdentity = dp.DataStreamOnBehalfOfIdentity
+	}
+
 	shouldForwardData := true
 	shouldForwardMetrics := false
 	overrideSenderIdentity := true
@@ -2723,7 +2730,9 @@ func (p *ParticipantImpl) handleReceivedDataMessage(kind livekit.DataPacket_Kind
 	}
 
 	// The data stream on-behalf-of fields are only ever set by the SFU, so they are cleared
-	// on every packet, replacing anything the client sent. When an agent sends a packet on
+	// on every packet, replacing anything the client sent (an agent's
+	// data_stream_on_behalf_of_identity was already folded into participant_identity above).
+	// When an agent sends a packet on
 	// behalf of another participant, they record who it was sent on behalf of and who
 	// actually sent it. This is recorded before the identity is overwritten below, which
 	// still happens for encrypted packets.
