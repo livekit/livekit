@@ -357,7 +357,9 @@ func (s *WHIPService) iceTrickle(
 				s.handleError("Patch", w, r, http.StatusInternalServerError, errors.New(pe.Error()))
 			}
 		} else {
-			s.handleError("Patch", w, r, http.StatusInternalServerError, err)
+			// not from the participant, the text may have internal details
+			sutils.GetLogger(r.Context()).Warnw("API WHIP.Patch", err, "status", http.StatusInternalServerError)
+			s.handleError("Patch", w, r, http.StatusInternalServerError, errors.New("internal error"))
 		}
 		return
 	}
@@ -409,7 +411,9 @@ func (s *WHIPService) iceRestart(
 				s.handleError("Patch", w, r, http.StatusInternalServerError, errors.New(pe.Error()))
 			}
 		} else {
-			s.handleError("Patch", w, r, http.StatusInternalServerError, err)
+			// not from the participant, the text may have internal details
+			sutils.GetLogger(r.Context()).Warnw("API WHIP.Patch", err, "status", http.StatusInternalServerError)
+			s.handleError("Patch", w, r, http.StatusInternalServerError, errors.New("internal error"))
 		}
 		return
 	}

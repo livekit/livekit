@@ -109,8 +109,8 @@ func TestWHIPErrorResponse(t *testing.T) {
 		{"create with another content type", http.MethodPost, "/whip/v1", "text/plain", "", joinGrant, http.StatusBadRequest, "unsupported content-type: text/plain"},
 		{"create without an offer", http.MethodPost, "/whip/v1", sdp, "", joinGrant, http.StatusBadRequest, "body does not have SDP offer"},
 		{"patch without an entity tag", http.MethodPatch, "/whip/v1/PA_1", sdpFrag, "", joinGrant, http.StatusPreconditionRequired, "missing entity tag"},
-		{"trickle with a failing rpc", http.MethodPatch, "/whip/v1/PA_1", sdpFrag, "ufrag", joinGrant, http.StatusInternalServerError, rpcErr.Error()},
-		{"restart with a failing rpc", http.MethodPatch, "/whip/v1/PA_1", sdpFrag, "*", joinGrant, http.StatusInternalServerError, rpcErr.Error()},
+		{"trickle with a failing rpc", http.MethodPatch, "/whip/v1/PA_1", sdpFrag, "ufrag", joinGrant, http.StatusInternalServerError, "internal error"},
+		{"restart with a failing rpc", http.MethodPatch, "/whip/v1/PA_1", sdpFrag, "*", joinGrant, http.StatusInternalServerError, "internal error"},
 		{"delete without a grant", http.MethodDelete, "/whip/v1/PA_1", "", "", nil, http.StatusUnauthorized, rtc.ErrPermissionDenied.Error()},
 	}
 	for _, test := range tests {
