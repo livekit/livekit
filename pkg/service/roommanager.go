@@ -1312,6 +1312,10 @@ func (h *roomManagerParticipantHelper) GetCachedReliableDataMessage(seqs map[liv
 	return h.room.GetCachedReliableDataMessage(seqs)
 }
 
+func (h *roomManagerParticipantHelper) IsMigratingOut(lp types.LocalParticipant) bool {
+	return false
+}
+
 // resumeCandidateProtocol uses the preference sent on resume, and the one from join when none was sent.
 func resumeCandidateProtocol(requested, joined livekit.CandidateProtocol) livekit.CandidateProtocol {
 	if requested != livekit.CandidateProtocol_UDP {

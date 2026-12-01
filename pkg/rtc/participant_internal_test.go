@@ -2245,3 +2245,82 @@ func TestICEConfigChangedReportsOnlyLearned(t *testing.T) {
 	p.SimulateICEFallback(&livekit.ICEConfig{PreferenceSubscriber: 99, PreferencePublisher: 99})
 	require.Len(t, reported, 4)
 }
+
+func TestDisconnectTimerWaitsForMigrationOut(t *testing.T) {
+	const cleanupDuration = 20 * time.Millisecond
+
+	setup := func(t *testing.T) (*ParticipantImpl, *typesfakes.FakeLocalParticipantHelper) {
+		p := newParticipantForTest("test")
+		t.Cleanup(func() { _ = p.Close(false, types.ParticipantCloseReasonNone, false) })
+		helper := p.params.ParticipantHelper.(*typesfakes.FakeLocalParticipantHelper)
+		helper.IsMigratingOutReturns(true)
+		return p, helper
+	}
+	// the wait spans more than one timer period
+	requireWaiting := func(t *testing.T, p *ParticipantImpl, helper *typesfakes.FakeLocalParticipantHelper) {
+		require.Eventually(t, func() bool { return helper.IsMigratingOutCallCount() >= 3 }, time.Second, 5*time.Millisecond)
+		require.False(t, p.IsClosed())
+	}
+	requireDisconnected := func(t *testing.T, p *ParticipantImpl) {
+		require.Eventually(t, func() bool {
+			return p.CloseReason() == types.ParticipantCloseReasonPeerConnectionDisconnected
+		}, time.Second, 5*time.Millisecond)
+	}
+
+	t.Run("no migration out closes after the cleanup duration", func(t *testing.T) {
+		p, helper := setup(t)
+		helper.IsMigratingOutReturns(false)
+
+		p.setupDisconnectTimer(cleanupDuration, time.Minute)
+		requireDisconnected(t, p)
+	})
+
+	t.Run("closes when the migration out ends without a close", func(t *testing.T) {
+		p, helper := setup(t)
+
+		p.setupDisconnectTimer(cleanupDuration, time.Minute)
+		requireWaiting(t, p, helper)
+
+		helper.IsMigratingOutReturns(false)
+		requireDisconnected(t, p)
+	})
+
+	t.Run("closes when the migration out outlasts the longest wait", func(t *testing.T) {
+		p, helper := setup(t)
+
+		p.setupDisconnectTimer(cleanupDuration, 5*cleanupDuration)
+		requireDisconnected(t, p)
+		require.GreaterOrEqual(t, helper.IsMigratingOutCallCount(), 2)
+	})
+
+	t.Run("a cleared timer stays cleared", func(t *testing.T) {
+		p, helper := setup(t)
+
+		p.setupDisconnectTimer(cleanupDuration, time.Minute)
+		requireWaiting(t, p, helper)
+
+		p.clearDisconnectTimer()
+		helper.IsMigratingOutReturns(false)
+		time.Sleep(5 * cleanupDuration)
+		require.False(t, p.IsClosed())
+	})
+
+	t.Run("a timer cleared during the migration check stays cleared", func(t *testing.T) {
+		p, helper := setup(t)
+		checking := make(chan struct{})
+		cleared := make(chan struct{})
+		helper.IsMigratingOutCalls(func(types.LocalParticipant) bool {
+			close(checking)
+			<-cleared
+			return false
+		})
+
+		p.setupDisconnectTimer(cleanupDuration, time.Minute)
+		<-checking
+		p.clearDisconnectTimer()
+		close(cleared)
+
+		time.Sleep(5 * cleanupDuration)
+		require.False(t, p.IsClosed())
+	})
+}
