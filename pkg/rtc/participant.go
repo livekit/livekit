@@ -290,6 +290,7 @@ type ParticipantImpl struct {
 	migrationTimer  *time.Timer
 	// closes the publisher peer connection of a migration out, then cleans up a migration that does not complete
 	publisherCloseTimer *time.Timer
+	publisherClosed     atomic.Bool
 	// re-send of the subscribed qualities pending after publisher answers
 	dynacastResendTimer    *time.Timer
 	dynacastResendDeadline time.Time
@@ -1845,6 +1846,7 @@ func (p *ParticipantImpl) setupPublisherCloseTimerLocked() {
 			return
 		}
 		p.pubLogger.Debugw("closing publisher peer connection to aid migration")
+		p.publisherClosed.Store(true)
 
 		// the migration needs the published tracks till the participant closes
 		for _, track := range p.GetPublishedTracks() {
@@ -1949,6 +1951,12 @@ func (p *ParticipantImpl) MigrateState() types.MigrateState {
 // ICERestart restarts subscriber ICE connections
 func (p *ParticipantImpl) ICERestart(iceConfig *livekit.ICEConfig) {
 	if p.params.UseOneShotSignallingMode {
+		return
+	}
+
+	// a resume cannot bring back the peer connection closed for migration
+	if p.publisherClosed.Load() {
+		p.IssueFullReconnect(types.ParticipantCloseReasonPeerConnectionDisconnected)
 		return
 	}
 

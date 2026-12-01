@@ -2408,6 +2408,17 @@ func TestNegotiationFailedWhileMigratingOut(t *testing.T) {
 	})
 }
 
+func TestICERestartAfterPublisherCloseReconnects(t *testing.T) {
+	p := newParticipantForTest("test")
+	t.Cleanup(func() { _ = p.Close(false, types.ParticipantCloseReasonNone, false) })
+
+	p.publisherClosed.Store(true)
+	p.ICERestart(nil)
+
+	require.True(t, p.IsClosed())
+	require.Equal(t, types.ParticipantCloseReasonPeerConnectionDisconnected, p.CloseReason())
+}
+
 func disconnectExpiry(p *ParticipantImpl) func() {
 	return func() {
 		_ = p.Close(true, types.ParticipantCloseReasonPeerConnectionDisconnected, false)

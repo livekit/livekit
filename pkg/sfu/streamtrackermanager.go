@@ -221,7 +221,7 @@ func (s *StreamTrackerManager) AddDependencyDescriptorTrackers() {
 	}
 	s.lock.Lock()
 	var addAllTrackers bool
-	if s.ddTracker == nil {
+	if s.ddTracker == nil && !s.closed.IsBroken() {
 		s.ddTracker = streamtracker.NewStreamTrackerDependencyDescriptor(streamtracker.StreamTrackerParams{
 			BitrateReportInterval: bitrateInterval,
 			Logger:                s.logger.WithValues("layer", 0),
@@ -294,6 +294,11 @@ func (s *StreamTrackerManager) AddTracker(layer int32) streamtracker.StreamTrack
 	})
 
 	s.lock.Lock()
+	// a closed manager already stopped its trackers, a tracker added now would never stop
+	if s.closed.IsBroken() {
+		s.lock.Unlock()
+		return nil
+	}
 	paused := s.trackInfo.GetMuted()
 	s.trackers[layer] = tracker
 

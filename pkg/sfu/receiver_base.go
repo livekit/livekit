@@ -200,8 +200,9 @@ func (r *ReceiverBase) Close(reason string, clearBuffers bool) {
 	if clearBuffers {
 		r.ClearAllBuffers(reason)
 	}
-	r.streamTrackerManager.RemoveAllTrackers()
+	// close first, so a forwarder still running cannot add a tracker after the removal
 	r.streamTrackerManager.Close()
+	r.streamTrackerManager.RemoveAllTrackers()
 
 	closeTrackSenders(r.downTrackSpreader.CloseAndGetDownTracks())
 
