@@ -2384,7 +2384,7 @@ func TestNegotiationFailedWhileMigratingOut(t *testing.T) {
 
 		// the client signals this node again and the migration out ends
 		sink := &routingfakes.FakeMessageSink{}
-		p.SwapResponseSink(sink, types.SignallingCloseReasonResume)
+		p.SwapResponseSink(sink, types.SignallingCloseReasonUnknown)
 		helper.IsMigratingOutReturns(false)
 		require.Eventually(t, func() bool {
 			return p.CloseReason() == types.ParticipantCloseReasonNegotiateFailed
