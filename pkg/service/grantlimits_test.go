@@ -112,6 +112,13 @@ func ConnectLimitCases() []ConnectLimitCase {
 			Err: ErrAttributeExceedsLimits,
 		},
 		{
+			Name: "room config agent invalid thread id",
+			Grant: grantWith(func(g *auth.ClaimGrants) {
+				g.RoomConfig = &auth.RoomConfiguration{Agents: []*livekit.RoomAgentDispatch{{ThreadId: "not-a-thread-id"}}}
+			}),
+			Err: ErrInvalidAgentThreadID,
+		},
+		{
 			Name:  "lk attributes exceeds",
 			Limit: config.LimitConfig{MaxAttributesSize: 100, MaxLKAttributesSize: 5},
 			Grant: grantWith(func(g *auth.ClaimGrants) { g.Attributes = map[string]string{"lk.k": "abcdefg"} }),
@@ -176,7 +183,7 @@ func TestConnectLimits(t *testing.T) {
 		g := baseGrant()
 		g.RoomConfig = &auth.RoomConfiguration{Agents: []*livekit.RoomAgentDispatch{nil}}
 		limit := config.LimitConfig{MaxMetadataSize: 5, MaxAttributesSize: 5}
-		require.NoError(t, CheckConnectLimits(limit, g.Identity, livekit.RoomName(g.Video.Room), g))
+		require.NoError(t, CheckConnectLimits(logger.GetLogger(), limit, g.Identity, livekit.RoomName(g.Video.Room), g))
 	})
 
 	t.Run("lk attributes do not count against attributes limit", func(t *testing.T) {
