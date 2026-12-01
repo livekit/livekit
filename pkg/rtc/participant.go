@@ -1752,7 +1752,6 @@ func (p *ParticipantImpl) setupMigrationTimerLocked() {
 			return
 		}
 
-		// Keeps the published tracks, only stops answering the remote's checks.
 		p.pubLogger.Debugw("shutting down publisher ICE to aid migration")
 		p.TransportManager.PublisherShutdownICE()
 
