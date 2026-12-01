@@ -808,15 +808,15 @@ func (s *SIPService) TransferSIPParticipant(ctx context.Context, req *livekit.Tr
 	}, nil
 }
 
-func (s *SIPService) StartSIPSecureInput(context.Context, *livekit.StartSIPSecureInputRequest) (*livekit.SecureInputInfo, error) {
+func (s *SIPService) StartSIPSensitiveInput(context.Context, *livekit.StartSIPSensitiveInputRequest) (*livekit.SensitiveInputInfo, error) {
 	return nil, psrpc.ErrUnimplemented
 }
 
-func (s *SIPService) StopSIPSecureInput(context.Context, *livekit.StopSIPSecureInputRequest) (*livekit.StopSecureInputResponse, error) {
+func (s *SIPService) StopSIPSensitiveInput(context.Context, *livekit.StopSIPSensitiveInputRequest) (*livekit.StopSensitiveInputResponse, error) {
 	return nil, psrpc.ErrUnimplemented
 }
 
-func (s *SIPService) ListSIPSecureInputs(context.Context, *livekit.ListSIPSecureInputsRequest) (*livekit.ListSecureInputsResponse, error) {
+func (s *SIPService) ListSIPSensitiveInputs(context.Context, *livekit.ListSIPSensitiveInputsRequest) (*livekit.ListSensitiveInputsResponse, error) {
 	return nil, psrpc.ErrUnimplemented
 }
 

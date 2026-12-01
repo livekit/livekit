@@ -107,9 +107,9 @@ func init() {
 	reg[livekit.DeleteSIPDispatchRuleRequest, livekit.SIPDispatchRuleInfo]("livekit.SIP/DeleteSIPDispatchRule")
 	reg[livekit.CreateSIPParticipantRequest, livekit.SIPParticipantInfo]("livekit.SIP/CreateSIPParticipant")
 	reg[livekit.TransferSIPParticipantRequest, livekit.TransferSIPParticipantResponse]("livekit.SIP/TransferSIPParticipant")
-	reg[livekit.StartSIPSecureInputRequest, livekit.SecureInputInfo]("livekit.SIP/StartSIPSecureInput")
-	reg[livekit.StopSIPSecureInputRequest, livekit.StopSecureInputResponse]("livekit.SIP/StopSIPSecureInput")
-	reg[livekit.ListSIPSecureInputsRequest, livekit.ListSecureInputsResponse]("livekit.SIP/ListSIPSecureInputs")
+	reg[livekit.StartSIPSensitiveInputRequest, livekit.SensitiveInputInfo]("livekit.SIP/StartSIPSensitiveInput")
+	reg[livekit.StopSIPSensitiveInputRequest, livekit.StopSensitiveInputResponse]("livekit.SIP/StopSIPSensitiveInput")
+	reg[livekit.ListSIPSensitiveInputsRequest, livekit.ListSensitiveInputsResponse]("livekit.SIP/ListSIPSensitiveInputs")
 
 	// Connector
 	reg[livekit.DialWhatsAppCallRequest, livekit.DialWhatsAppCallResponse]("livekit.Connector/DialWhatsAppCall")
@@ -117,9 +117,9 @@ func init() {
 	reg[livekit.ConnectWhatsAppCallRequest, livekit.ConnectWhatsAppCallResponse]("livekit.Connector/ConnectWhatsAppCall")
 	reg[livekit.AcceptWhatsAppCallRequest, livekit.AcceptWhatsAppCallResponse]("livekit.Connector/AcceptWhatsAppCall")
 	reg[livekit.ConnectTwilioCallRequest, livekit.ConnectTwilioCallResponse]("livekit.Connector/ConnectTwilioCall")
-	reg[livekit.StartConnectorSecureInputRequest, livekit.SecureInputInfo]("livekit.Connector/StartConnectorSecureInput")
-	reg[livekit.StopConnectorSecureInputRequest, livekit.StopSecureInputResponse]("livekit.Connector/StopConnectorSecureInput")
-	reg[livekit.ListConnectorSecureInputsRequest, livekit.ListSecureInputsResponse]("livekit.Connector/ListConnectorSecureInputs")
+	reg[livekit.StartConnectorSensitiveInputRequest, livekit.SensitiveInputInfo]("livekit.Connector/StartConnectorSensitiveInput")
+	reg[livekit.StopConnectorSensitiveInputRequest, livekit.StopSensitiveInputResponse]("livekit.Connector/StopConnectorSensitiveInput")
+	reg[livekit.ListConnectorSensitiveInputsRequest, livekit.ListSensitiveInputsResponse]("livekit.Connector/ListConnectorSensitiveInputs")
 }
 
 // serveAPI handles a Twirp call end to end: decode the request, enforce the
