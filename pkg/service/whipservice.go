@@ -346,6 +346,9 @@ func (s *WHIPService) iceTrickle(
 			case psrpc.NotFound:
 				s.handleError("Patch", w, r, http.StatusNotFound, errors.New(pe.Error()))
 
+			case psrpc.FailedPrecondition:
+				s.handleError("Patch", w, r, http.StatusPreconditionFailed, errors.New(pe.Error()))
+
 			case psrpc.InvalidArgument:
 				switch pe.Error() {
 				case rtc.ErrInvalidSDPFragment.Error(), rtc.ErrMidMismatch.Error(), rtc.ErrICECredentialMismatch.Error():
@@ -357,7 +360,7 @@ func (s *WHIPService) iceTrickle(
 				s.handleError("Patch", w, r, http.StatusInternalServerError, errors.New(pe.Error()))
 			}
 		} else {
-			s.handleError("Patch", w, r, http.StatusInternalServerError, nil)
+			s.handleError("Patch", w, r, http.StatusInternalServerError, err)
 		}
 		return
 	}
@@ -409,7 +412,7 @@ func (s *WHIPService) iceRestart(
 				s.handleError("Patch", w, r, http.StatusInternalServerError, errors.New(pe.Error()))
 			}
 		} else {
-			s.handleError("Patch", w, r, http.StatusInternalServerError, nil)
+			s.handleError("Patch", w, r, http.StatusInternalServerError, err)
 		}
 		return
 	}
