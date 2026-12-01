@@ -3127,7 +3127,7 @@ func (t *PCTransport) handleShutdownICE() {
 		t.params.Logger.Warnw("failed to shut down ICE", err)
 		return
 	}
-	t.params.Logger.Infow("ICE shut down")
+	t.params.Logger.Debugw("ICE shut down")
 }
 
 func (t *PCTransport) handleICERestart(_ event) error {
