@@ -1580,18 +1580,19 @@ func (s denySequence) CanReceiveDataPacket(_ *auth.ClaimGrants, dp *livekit.Data
 	return dp.Sequence != uint32(s)
 }
 
-type requireSecureGrant struct{}
+type requireMetricsGrant struct{}
 
-func (requireSecureGrant) CanReceiveDataPacket(grants *auth.ClaimGrants, _ *livekit.DataPacket) bool {
-	return len(grants.Video.GetCanReceiveSecure()) > 0
+func (requireMetricsGrant) CanReceiveDataPacket(grants *auth.ClaimGrants, _ *livekit.DataPacket) bool {
+	return grants.Video.GetCanSubscribeMetrics()
 }
 
 func TestReceiveFilterSeesPermissionUpdates(t *testing.T) {
 	p := newParticipantForTest("receiver")
-	p.params.ReceiveFilter = requireSecureGrant{}
+	p.params.ReceiveFilter = requireMetricsGrant{}
 	granted := p.ClaimGrants().Video.ToPermission()
-	granted.CanReceiveSecure = []livekit.SecureClass{livekit.SecureClass_SECURE_CLASS_CALL_INPUT}
+	granted.CanSubscribeMetrics = true
 	revoked := p.ClaimGrants().Video.ToPermission()
+	revoked.CanSubscribeMetrics = false
 
 	require.True(t, p.SetPermission(granted))
 	require.True(t, p.CanReceiveDataPacket(&livekit.DataPacket{}))
