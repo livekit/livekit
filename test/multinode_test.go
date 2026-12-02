@@ -196,6 +196,20 @@ func TestMultiNodeCloseNonRTCRoom(t *testing.T) {
 	closeNonRTCRoom(t)
 }
 
+func TestMultiNodeJoinRacingDeleteRoom(t *testing.T) {
+	if testing.Short() {
+		t.SkipNow()
+		return
+	}
+
+	_, _, finish := setupMultiNodeTestWithConfig("TestMultiNodeJoinRacingDeleteRoom", func(conf *config.Config) {
+		conf.Room.AutoCreate = false
+	})
+	defer finish()
+
+	scenarioJoinRacingDeleteRoom(t, defaultServerPort, secondServerPort)
+}
+
 // ensure that token accurately reflects out of band updates
 func TestMultiNodeRefreshToken(t *testing.T) {
 	_, _, finish := setupMultiNodeTest("TestMultiNodeJoinAfterClose")

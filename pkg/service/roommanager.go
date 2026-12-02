@@ -193,11 +193,16 @@ func (r *RoomManager) GetRoom(_ context.Context, roomName livekit.RoomName) *rtc
 }
 
 // deleteRoom completely deletes all room information, including active sessions, room store, and routing info
-func (r *RoomManager) deleteRoom(ctx context.Context, roomName livekit.RoomName) error {
+func (r *RoomManager) deleteRoom(ctx context.Context, roomName livekit.RoomName, room *rtc.Room) error {
 	logger.Infow("deleting room state", "room", roomName)
-	r.lock.Lock()
-	delete(r.rooms, roomName)
-	r.lock.Unlock()
+	// unregister last, so a join never finds the room gone while it is still stored
+	defer func() {
+		r.lock.Lock()
+		if r.rooms[roomName] == room {
+			delete(r.rooms, roomName)
+		}
+		r.lock.Unlock()
+	}()
 
 	var err, err2 error
 	wg := sync.WaitGroup{}
@@ -278,7 +283,7 @@ func (r *RoomManager) Stop() {
 }
 
 func (r *RoomManager) CreateRoom(ctx context.Context, req *livekit.CreateRoomRequest) (*livekit.Room, error) {
-	room, err := r.getOrCreateRoom(ctx, req)
+	room, err := r.getOrCreateRoom(ctx, req, true)
 	if err != nil {
 		return nil, err
 	}
@@ -304,7 +309,8 @@ func (r *RoomManager) StartSession(
 	}
 
 	createRoom := pi.CreateRoom
-	room, err := r.getOrCreateRoom(ctx, createRoom)
+	mayCreate := r.roomAllocator.AutoCreateEnabled(ctx) || (pi.Grants != nil && pi.Grants.Video != nil && pi.Grants.Video.RoomCreate)
+	room, err := r.getOrCreateRoom(ctx, createRoom, mayCreate)
 	if err != nil {
 		if pi.Identity != "" {
 			prometheus.IncrementParticipantRtcCanceled(1, false, pi.Client.GetSdk())
@@ -647,7 +653,7 @@ func (r *RoomManager) StartSession(
 }
 
 // create the actual room object, to be used on RTC node
-func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.CreateRoomRequest) (*rtc.Room, error) {
+func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.CreateRoomRequest, mayCreate bool) (*rtc.Room, error) {
 	roomName := livekit.RoomName(createRoom.Name)
 
 	r.lock.RLock()
@@ -658,10 +664,14 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 		return lastSeenRoom, nil
 	}
 
+	if lastSeenRoom != nil && !mayCreate {
+		return nil, ErrRoomNotFound
+	}
+
 	// create new room, get details first
 	// createRoom is reassigned to the request with the room preset applied, so that a room
 	// composite egress from the preset, which RoomInternal has no field for, is started
-	ri, internal, createRoom, created, err := r.roomAllocator.CreateRoom(ctx, createRoom, true)
+	ri, internal, createRoom, created, err := r.roomAllocator.CreateRoom(ctx, createRoom, mayCreate)
 	if err != nil {
 		return nil, err
 	}
@@ -673,6 +683,9 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 		r.lock.Unlock()
 		if currentRoom != nil && currentRoom.Hold() {
 			return currentRoom, nil
+		}
+		if currentRoom != nil && !mayCreate {
+			return nil, ErrRoomNotFound
 		}
 
 		lastSeenRoom = currentRoom
@@ -708,7 +721,7 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 		r.telemetry.RoomEnded(ctx, roomInfo, reason.ToProto())
 		prometheus.RoomEnded(time.Unix(roomInfo.CreationTime, 0))
 		prometheus.RoomIncludedEnded(roomName)
-		if err := r.deleteRoom(ctx, roomName); err != nil {
+		if err := r.deleteRoom(ctx, roomName, newRoom); err != nil {
 			newRoom.Logger().Errorw("could not delete room", err)
 		}
 
