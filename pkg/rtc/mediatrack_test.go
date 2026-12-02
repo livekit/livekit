@@ -20,11 +20,14 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/livekit/livekit-server/pkg/rtc/types"
-	"github.com/livekit/livekit-server/pkg/sfu"
+	"github.com/livekit/mediatransportutil/pkg/codec"
 	"github.com/livekit/protocol/codecs/mime"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
+
+	"github.com/livekit/livekit-server/pkg/rtc/types"
+	"github.com/livekit/livekit-server/pkg/sfu"
+	"github.com/livekit/livekit-server/pkg/sfu/sfufakes"
 )
 
 func TestTrackInfo(t *testing.T) {
@@ -330,4 +333,106 @@ func BenchmarkMediaTrackReceiverRevokeDisallowedSubscribers(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestUpdateVideoSize(t *testing.T) {
+	newTrack := func() *MediaTrack {
+		return NewMediaTrack(MediaTrackParams{
+			Logger:            logger.GetLogger(),
+			ParticipantID:     func() livekit.ParticipantID { return "PA_test" },
+			TelemetryListener: func() types.ParticipantTelemetryListener { return types.NullParticipantTelemetryListener{} },
+		}, &livekit.TrackInfo{
+			Type:   livekit.TrackType_VIDEO,
+			Source: livekit.TrackSource_SCREEN_SHARE,
+			Width:  1920,
+			Height: 1080,
+			Layers: []*livekit.VideoLayer{
+				{Quality: livekit.VideoQuality_LOW, Width: 960, Height: 540},
+				{Quality: livekit.VideoQuality_HIGH, Width: 1920, Height: 1080},
+			},
+			Codecs: []*livekit.SimulcastCodecInfo{
+				{
+					MimeType: mime.MimeTypeVP8.String(),
+					Layers: []*livekit.VideoLayer{
+						{Quality: livekit.VideoQuality_LOW, Width: 960, Height: 540},
+						{Quality: livekit.VideoQuality_HIGH, Width: 1920, Height: 1080},
+					},
+				},
+			},
+		})
+	}
+
+	setupReceiver := func(mt *MediaTrack, sizes ...codec.VideoSize) *sfufakes.FakeTrackReceiver {
+		receiver := &sfufakes.FakeTrackReceiver{}
+		receiver.MimeReturns(mime.MimeTypeVP8)
+		receiver.VideoSizesReturns(sizes)
+		mt.SetupReceiver(receiver, 0, "")
+		return receiver
+	}
+
+	t.Run("measured sizes replace the announced ones", func(t *testing.T) {
+		mt := newTrack()
+		require.Equal(t, livekit.VideoQuality_LOW, mt.GetQualityForDimension(mime.MimeTypeVP8, 889, 500))
+
+		setupReceiver(mt, codec.VideoSize{Width: 834, Height: 407}, codec.VideoSize{Width: 1668, Height: 814})
+
+		mt.UpdateVideoSize(mime.MimeTypeVP8)
+
+		info := mt.ToProto()
+		require.Equal(t, uint32(1668), info.Width)
+		require.Equal(t, uint32(814), info.Height)
+		require.Equal(t, uint32(834), info.Codecs[0].Layers[0].Width)
+		require.Equal(t, uint32(407), info.Codecs[0].Layers[0].Height)
+		require.Equal(t, uint32(834), info.Layers[0].Width)
+		require.Equal(t, uint32(407), info.Layers[0].Height)
+		require.Equal(t, uint32(1668), info.Layers[1].Width)
+		require.Equal(t, uint32(814), info.Layers[1].Height)
+		require.Equal(t, livekit.VideoQuality_MEDIUM, mt.GetQualityForDimension(mime.MimeTypeVP8, 889, 500))
+	})
+
+	t.Run("fewer measured sizes than announced layers change nothing", func(t *testing.T) {
+		mt := newTrack()
+
+		setupReceiver(mt, codec.VideoSize{Width: 834, Height: 407})
+
+		mt.UpdateVideoSize(mime.MimeTypeVP8)
+
+		info := mt.ToProto()
+		require.Equal(t, uint32(1920), info.Width)
+		require.Equal(t, uint32(1080), info.Height)
+		require.Equal(t, uint32(960), info.Codecs[0].Layers[0].Width)
+		require.Equal(t, uint32(540), info.Codecs[0].Layers[0].Height)
+	})
+
+	t.Run("the receiver sizes are read while holding the track lock", func(t *testing.T) {
+		mt := newTrack()
+		receiver := setupReceiver(mt, codec.VideoSize{Width: 834, Height: 407}, codec.VideoSize{Width: 1668, Height: 814})
+		lockHeld := false
+		receiver.VideoSizesCalls(func() []codec.VideoSize {
+			// from another goroutine, the lock detector reports a recursive lock otherwise
+			acquired := make(chan bool)
+			go func() {
+				ok := mt.MediaTrackReceiver.lock.TryLock()
+				if ok {
+					mt.MediaTrackReceiver.lock.Unlock()
+				}
+				acquired <- ok
+			}()
+			lockHeld = !<-acquired
+			return []codec.VideoSize{{Width: 834, Height: 407}, {Width: 1668, Height: 814}}
+		})
+
+		mt.UpdateVideoSize(mime.MimeTypeVP8)
+
+		require.True(t, lockHeld)
+	})
+
+	t.Run("an unknown codec changes nothing", func(t *testing.T) {
+		mt := newTrack()
+		setupReceiver(mt, codec.VideoSize{Width: 834, Height: 407}, codec.VideoSize{Width: 1668, Height: 814})
+
+		mt.UpdateVideoSize(mime.MimeTypeVP9)
+
+		require.Equal(t, uint32(960), mt.ToProto().Codecs[0].Layers[0].Width)
+	})
 }
