@@ -1493,8 +1493,14 @@ func TestShutdownICE(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, pair)
 	bAddr := &net.UDPAddr{IP: net.ParseIP(pair.Local.Address), Port: int(pair.Local.Port)}
-	bUfrag, bPwd := iceCredentials(t, transportB.pc.LocalDescription())
-	aUfrag, _ := iceCredentials(t, transportA.pc.LocalDescription())
+	blocalSDPParsed, err := transportB.pc.LocalDescription().Unmarshal()
+	require.NoError(t, err)
+	bUfrag, bPwd, err := lksdp.ExtractICECredential(blocalSDPParsed)
+	require.NoError(t, err)
+	alocalSDPParsed, err := transportA.pc.LocalDescription().Unmarshal()
+	require.NoError(t, err)
+	aUfrag, _, err := lksdp.ExtractICECredential(alocalSDPParsed)
+	require.NoError(t, err)
 
 	// a check from A's ufrag at a new address, as a remote would send on a new pair to this node
 	conn, err := net.ListenUDP("udp", nil)
@@ -1541,20 +1547,4 @@ func TestShutdownICE(t *testing.T) {
 	require.Equal(t, answerCount, handlerB.OnAnswerCallCount())
 	require.Zero(t, handlerB.OnOfferCallCount())
 	require.Zero(t, handlerB.OnFailedCallCount())
-}
-
-func iceCredentials(t *testing.T, desc *webrtc.SessionDescription) (string, string) {
-	require.NotNil(t, desc)
-	var ufrag, pwd string
-	for _, line := range strings.Split(desc.SDP, "\r\n") {
-		if v, ok := strings.CutPrefix(line, "a=ice-ufrag:"); ok && ufrag == "" {
-			ufrag = v
-		}
-		if v, ok := strings.CutPrefix(line, "a=ice-pwd:"); ok && pwd == "" {
-			pwd = v
-		}
-	}
-	require.NotEmpty(t, ufrag)
-	require.NotEmpty(t, pwd)
-	return ufrag, pwd
 }

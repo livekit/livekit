@@ -100,6 +100,7 @@ var (
 	ErrNoICETransport                    = errors.New("no ICE transport")
 	ErrIceRestartWithoutLocalSDP         = errors.New("ICE restart without local SDP settled")
 	ErrIceRestartOnClosedPeerConnection  = errors.New("ICE restart on closed peer connection")
+	ErrIceRestartAfterShutdown           = errors.New("ICE restart after ICE shutdown")
 	ErrNoTransceiver                     = errors.New("no transceiver")
 	ErrNoSender                          = errors.New("no sender")
 	ErrMidNotFound                       = errors.New("mid not found")
@@ -2087,9 +2088,14 @@ func (t *PCTransport) ICERestart() error {
 }
 
 func (t *PCTransport) ShutdownICE() {
+	t.iceShutdown.Store(true)
 	t.postEvent(event{
 		signal: signalShutdownICE,
 	})
+}
+
+func (t *PCTransport) IsICEShutdown() bool {
+	return t.iceShutdown.Load()
 }
 
 func (t *PCTransport) ResetShortConnOnICERestart() {
@@ -2383,7 +2389,7 @@ func (t *PCTransport) parseTrackMid(sd webrtc.SessionDescription, senders map[st
 func (t *PCTransport) postEvent(e event) {
 	e.PCTransport = t
 	t.eventsQueue.Enqueue(func(e event) {
-		if e.iceShutdown.Load() {
+		if e.iceShutdown.Load() && e.signal != signalShutdownICE {
 			return
 		}
 
@@ -3121,8 +3127,6 @@ func (t *PCTransport) doICERestart() error {
 }
 
 func (t *PCTransport) handleShutdownICE() {
-	t.iceShutdown.Store(true)
-
 	if _, err := t.pc.CreateOffer(&webrtc.OfferOptions{ICERestart: true}); err != nil {
 		t.params.Logger.Warnw("failed to shut down ICE", err)
 		return
