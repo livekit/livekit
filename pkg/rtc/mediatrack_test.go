@@ -27,6 +27,7 @@ import (
 
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/sfu"
+	"github.com/livekit/livekit-server/pkg/sfu/sfufakes"
 )
 
 func TestTrackInfo(t *testing.T) {
@@ -361,15 +362,21 @@ func TestUpdateVideoSize(t *testing.T) {
 		})
 	}
 
-	sizesOf := func(sizes ...codec.VideoSize) func() []codec.VideoSize {
-		return func() []codec.VideoSize { return sizes }
+	setupReceiver := func(mt *MediaTrack, sizes ...codec.VideoSize) *sfufakes.FakeTrackReceiver {
+		receiver := &sfufakes.FakeTrackReceiver{}
+		receiver.MimeReturns(mime.MimeTypeVP8)
+		receiver.VideoSizesReturns(sizes)
+		mt.SetupReceiver(receiver, 0, "")
+		return receiver
 	}
 
 	t.Run("measured sizes replace the announced ones", func(t *testing.T) {
 		mt := newTrack()
 		require.Equal(t, livekit.VideoQuality_LOW, mt.GetQualityForDimension(mime.MimeTypeVP8, 889, 500))
 
-		mt.UpdateVideoSize(mime.MimeTypeVP8, sizesOf(codec.VideoSize{Width: 834, Height: 407}, codec.VideoSize{Width: 1668, Height: 814}))
+		setupReceiver(mt, codec.VideoSize{Width: 834, Height: 407}, codec.VideoSize{Width: 1668, Height: 814})
+
+		mt.UpdateVideoSize(mime.MimeTypeVP8)
 
 		info := mt.ToProto()
 		require.Equal(t, uint32(1668), info.Width)
@@ -386,7 +393,9 @@ func TestUpdateVideoSize(t *testing.T) {
 	t.Run("fewer measured sizes than announced layers change nothing", func(t *testing.T) {
 		mt := newTrack()
 
-		mt.UpdateVideoSize(mime.MimeTypeVP8, sizesOf(codec.VideoSize{Width: 834, Height: 407}))
+		setupReceiver(mt, codec.VideoSize{Width: 834, Height: 407})
+
+		mt.UpdateVideoSize(mime.MimeTypeVP8)
 
 		info := mt.ToProto()
 		require.Equal(t, uint32(1920), info.Width)
@@ -395,23 +404,30 @@ func TestUpdateVideoSize(t *testing.T) {
 		require.Equal(t, uint32(540), info.Codecs[0].Layers[0].Height)
 	})
 
-	t.Run("a delayed update reads the latest sizes instead of an older snapshot", func(t *testing.T) {
+	t.Run("the receiver sizes are read while holding the track lock", func(t *testing.T) {
 		mt := newTrack()
-		current := []codec.VideoSize{{Width: 960, Height: 540}, {Width: 1668, Height: 814}}
-		readCurrent := func() []codec.VideoSize { return current }
+		receiver := setupReceiver(mt, codec.VideoSize{Width: 834, Height: 407}, codec.VideoSize{Width: 1668, Height: 814})
+		lockHeld := false
+		receiver.VideoSizesCalls(func() []codec.VideoSize {
+			if mt.MediaTrackReceiver.lock.TryLock() {
+				mt.MediaTrackReceiver.lock.Unlock()
+			} else {
+				lockHeld = true
+			}
+			return []codec.VideoSize{{Width: 834, Height: 407}, {Width: 1668, Height: 814}}
+		})
 
-		// the high layer notifies first and its update is delayed
-		delayed := func() { mt.UpdateVideoSize(mime.MimeTypeVP8, readCurrent) }
+		mt.UpdateVideoSize(mime.MimeTypeVP8)
 
-		// the low layer then notifies and applies the full resize
-		current = []codec.VideoSize{{Width: 834, Height: 407}, {Width: 1668, Height: 814}}
-		mt.UpdateVideoSize(mime.MimeTypeVP8, readCurrent)
-		delayed()
+		require.True(t, lockHeld)
+	})
 
-		info := mt.ToProto()
-		require.Equal(t, uint32(834), info.Codecs[0].Layers[0].Width)
-		require.Equal(t, uint32(407), info.Codecs[0].Layers[0].Height)
-		require.Equal(t, uint32(834), info.Layers[0].Width)
-		require.Equal(t, livekit.VideoQuality_MEDIUM, mt.GetQualityForDimension(mime.MimeTypeVP8, 889, 500))
+	t.Run("an unknown codec changes nothing", func(t *testing.T) {
+		mt := newTrack()
+		setupReceiver(mt, codec.VideoSize{Width: 834, Height: 407}, codec.VideoSize{Width: 1668, Height: 814})
+
+		mt.UpdateVideoSize(mime.MimeTypeVP9)
+
+		require.Equal(t, uint32(960), mt.ToProto().Codecs[0].Layers[0].Width)
 	})
 }

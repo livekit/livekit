@@ -981,10 +981,15 @@ func (t *MediaTrackReceiver) UpdateVideoTrack(update *livekit.UpdateLocalVideoTr
 	t.params.Logger.Debugw("updated video track", "before", logger.Proto(trackInfo), "after", logger.Proto(clonedInfo))
 }
 
-func (t *MediaTrackReceiver) UpdateVideoSize(mimeType mime.MimeType, getSizes func() []codec.VideoSize) {
+func (t *MediaTrackReceiver) UpdateVideoSize(mimeType mime.MimeType) {
+	receiver := t.Receiver(mimeType)
+	if receiver == nil {
+		return
+	}
+
 	var changed bool
 	t.lock.Lock()
-	sizes := getSizes()
+	sizes := receiver.VideoSizes()
 	trackInfo := t.TrackInfo()
 	if announced := buffer.GetVideoLayersForMimeType(mimeType, trackInfo); len(announced) > len(sizes) {
 		t.lock.Unlock()
