@@ -357,7 +357,7 @@ func (s *WHIPService) iceTrickle(
 				s.handleError("Patch", w, r, http.StatusInternalServerError, errors.New(pe.Error()))
 			}
 		} else {
-			s.handleError("Patch", w, r, http.StatusInternalServerError, nil)
+			s.handleError("Patch", w, r, http.StatusInternalServerError, err)
 		}
 		return
 	}
@@ -409,7 +409,7 @@ func (s *WHIPService) iceRestart(
 				s.handleError("Patch", w, r, http.StatusInternalServerError, errors.New(pe.Error()))
 			}
 		} else {
-			s.handleError("Patch", w, r, http.StatusInternalServerError, nil)
+			s.handleError("Patch", w, r, http.StatusInternalServerError, err)
 		}
 		return
 	}
@@ -539,6 +539,8 @@ func (s *WHIPService) handleError(method string, w http.ResponseWriter, r *http.
 		fmt.Sprintf("API WHIP.%s", method), err,
 		"status", status,
 	)
+	// replaces the type that the handler set for its successful response
+	w.Header().Set("Content-type", "application/json")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(struct {
 		Error string `json:"error"`
