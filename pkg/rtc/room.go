@@ -1294,6 +1294,8 @@ func (r *Room) onStateChange(p types.LocalParticipant) {
 }
 
 func (r *Room) onDataMessage(source types.LocalParticipant, kind livekit.DataPacket_Kind, dp *livekit.DataPacket) {
+	// Before caching, so a joiner's replay gets the packet that live receivers get.
+	normalizeDataPacket(kind, dp)
 	if kind == livekit.DataPacket_RELIABLE && source != nil && dp.GetSequence() > 0 {
 		data, err := proto.Marshal(dp)
 		if err != nil {
@@ -2130,6 +2132,24 @@ func (l participantTelemetryListener) OnTrackStats(key telemetry.StatsKey, stat 
 
 // ------------------------------------------------------------
 
+func normalizeDataPacket(kind livekit.DataPacket_Kind, dp *livekit.DataPacket) {
+	dp.Kind = kind // backward compatibility
+	u := dp.GetUser()
+	if u == nil {
+		return
+	}
+	if len(dp.DestinationIdentities) == 0 {
+		dp.DestinationIdentities = u.DestinationIdentities
+	} else {
+		u.DestinationIdentities = dp.DestinationIdentities
+	}
+	if dp.ParticipantIdentity != "" {
+		u.ParticipantIdentity = dp.ParticipantIdentity
+	} else {
+		dp.ParticipantIdentity = u.ParticipantIdentity
+	}
+}
+
 func BroadcastDataPacketForRoom(
 	r types.Room,
 	source types.LocalParticipant,
@@ -2137,23 +2157,11 @@ func BroadcastDataPacketForRoom(
 	dp *livekit.DataPacket,
 	logger logger.Logger,
 ) {
-	dp.Kind = kind // backward compatibility
+	normalizeDataPacket(kind, dp)
 	dest := dp.GetUser().GetDestinationSids()
-	if u := dp.GetUser(); u != nil {
-		if r.IsDataMessageUserPacketDuplicate(u) {
-			logger.Infow("dropping duplicate data message", "nonce", u.Nonce)
-			return
-		}
-		if len(dp.DestinationIdentities) == 0 {
-			dp.DestinationIdentities = u.DestinationIdentities
-		} else {
-			u.DestinationIdentities = dp.DestinationIdentities
-		}
-		if dp.ParticipantIdentity != "" {
-			u.ParticipantIdentity = dp.ParticipantIdentity
-		} else {
-			dp.ParticipantIdentity = u.ParticipantIdentity
-		}
+	if u := dp.GetUser(); u != nil && r.IsDataMessageUserPacketDuplicate(u) {
+		logger.Infow("dropping duplicate data message", "nonce", u.Nonce)
+		return
 	}
 	destIdentities := dp.DestinationIdentities
 
@@ -2176,6 +2184,9 @@ func BroadcastDataPacketForRoom(
 			if !slices.Contains(dest, string(op.ID())) && !slices.Contains(destIdentities, string(op.Identity())) {
 				continue
 			}
+		}
+		if !op.CanReceiveDataPacket(dp) {
+			continue
 		}
 		if dpData == nil {
 			var err error
@@ -2227,6 +2238,9 @@ func BroadcastMetricsForRoom(r types.Room, source types.Participant, dp *livekit
 	switch payload := dp.Value.(type) {
 	case *livekit.DataPacket_Metrics:
 		utils.ParallelExec(r.GetLocalParticipants(), dataForwardLoadBalanceThreshold, 1, func(op types.LocalParticipant) {
+			if !op.CanReceiveDataPacket(dp) {
+				return
+			}
 			// echoing back to sender too
 			op.HandleMetrics(source.ID(), payload.Metrics)
 		})
