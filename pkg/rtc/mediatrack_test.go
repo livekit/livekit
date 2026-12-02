@@ -409,11 +409,16 @@ func TestUpdateVideoSize(t *testing.T) {
 		receiver := setupReceiver(mt, codec.VideoSize{Width: 834, Height: 407}, codec.VideoSize{Width: 1668, Height: 814})
 		lockHeld := false
 		receiver.VideoSizesCalls(func() []codec.VideoSize {
-			if mt.MediaTrackReceiver.lock.TryLock() {
-				mt.MediaTrackReceiver.lock.Unlock()
-			} else {
-				lockHeld = true
-			}
+			// from another goroutine, the lock detector reports a recursive lock otherwise
+			acquired := make(chan bool)
+			go func() {
+				ok := mt.MediaTrackReceiver.lock.TryLock()
+				if ok {
+					mt.MediaTrackReceiver.lock.Unlock()
+				}
+				acquired <- ok
+			}()
+			lockHeld = !<-acquired
 			return []codec.VideoSize{{Width: 834, Height: 407}, {Width: 1668, Height: 814}}
 		})
 
