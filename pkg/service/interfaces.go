@@ -83,6 +83,7 @@ type RoomAllocator interface {
 	SelectRoomNode(ctx context.Context, roomName livekit.RoomName, nodeID livekit.NodeID) error
 	// CreateRoom also returns the request with its room preset applied,
 	// or req unchanged when the implementation does not resolve presets
+	// when isExplicit is false, a missing room is not created unless auto create is enabled
 	CreateRoom(ctx context.Context, req *livekit.CreateRoomRequest, isExplicit bool) (*livekit.Room, *livekit.RoomInternal, *livekit.CreateRoomRequest, bool, error)
 	ValidateCreateRoom(ctx context.Context, roomName livekit.RoomName) error
 }

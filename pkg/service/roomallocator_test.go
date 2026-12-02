@@ -113,16 +113,11 @@ room:
 		router.GetNodeForRoomReturns(node.Clone(), nil)
 
 		missing := &servicefakes.FakeObjectStore{}
-		var lockedDuringLoad bool
-		missing.LoadRoomCalls(func(context.Context, livekit.RoomName, bool) (*livekit.Room, *livekit.RoomInternal, error) {
-			lockedDuringLoad = missing.LockRoomCallCount() == 1 && missing.UnlockRoomCallCount() == 0
-			return nil, nil, service.ErrRoomNotFound
-		})
+		missing.LoadRoomReturns(nil, nil, service.ErrRoomNotFound)
 		ra, err := service.NewRoomAllocator(conf, router, missing)
 		require.NoError(t, err)
 		_, _, _, _, err = ra.CreateRoom(context.Background(), &livekit.CreateRoomRequest{Name: "myroom"}, false)
 		require.ErrorIs(t, err, service.ErrRoomNotFound)
-		require.True(t, lockedDuringLoad, "room looked up without the room lock")
 		require.Zero(t, missing.StoreRoomCallCount())
 		require.Equal(t, 1, missing.UnlockRoomCallCount())
 

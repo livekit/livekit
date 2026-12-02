@@ -404,6 +404,7 @@ func startSessionWithGrant(rm *service.RoomManager, room livekit.RoomName, grant
 
 // startClosingRoom returns once DeleteRoom is blocked closing a participant, until release is closed
 func startClosingRoom(t *testing.T, rm *service.RoomManager, room *rtc.Room, release <-chan struct{}) <-chan error {
+	t.Helper()
 	p := rtc.NewMockParticipant("slow", types.CurrentProtocol, false, false, room.LocalParticipantListener())
 	closing := make(chan struct{})
 	var once sync.Once
@@ -428,6 +429,7 @@ func startClosingRoom(t *testing.T, rm *service.RoomManager, room *rtc.Room, rel
 }
 
 func requireRoomGone(t *testing.T, rm *service.RoomManager, store *service.LocalStore, room livekit.RoomName) {
+	t.Helper()
 	if r := rm.GetRoom(context.Background(), room); r != nil {
 		t.Fatalf("room is still open, sid %s", r.ToProto().Sid)
 	}
@@ -436,6 +438,7 @@ func requireRoomGone(t *testing.T, rm *service.RoomManager, store *service.Local
 }
 
 func requireNotReplaced(t *testing.T, rm *service.RoomManager, closingRoom *rtc.Room) {
+	t.Helper()
 	if r := rm.GetRoom(context.Background(), livekit.RoomName(closingRoom.ToProto().Name)); r != nil {
 		require.Same(t, closingRoom, r, "a new room replaced the closing room")
 	}
