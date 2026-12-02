@@ -385,14 +385,16 @@ func (c *agentClient) Stop() error {
 	return nil
 }
 
-// isRetriableJobError returns true for psrpc error codes that indicate a
-// transient failure where retrying with a fresh affinity bid may succeed.
+// isRetriableJobError returns true for psrpc error codes that guarantee
+// no assignment was made, so retrying with a fresh affinity bid is safe.
+// DeadlineExceeded is intentionally excluded: a timeout does not prove
+// the worker never received the assignment (the RPC response may have
+// been lost after AssignJob delivered the job).
 func isRetriableJobError(err error) bool {
 	code, _ := psrpc.GetErrorCode(err)
 	switch code {
 	case psrpc.ResourceExhausted, // all workers at capacity (server-side timeout)
-		psrpc.Unavailable,     // no server subscribed to topic, or transport error
-		psrpc.DeadlineExceeded: // per-attempt timeout exceeded
+		psrpc.Unavailable: // no server subscribed to topic, or transport error
 		return true
 	default:
 		return false
