@@ -24,6 +24,7 @@ import (
 
 	"github.com/pion/dtls/v4/pkg/protocol/handshake"
 	"github.com/pion/sdp/v3"
+	"github.com/pion/stun/v4"
 	"github.com/pion/webrtc/v4"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
@@ -1460,4 +1461,90 @@ func TestICELitePlacement(t *testing.T) {
 			require.Equal(t, c.expectLite, hasLite, "a=ice-lite presence")
 		})
 	}
+}
+
+func TestShutdownICE(t *testing.T) {
+	params := TransportParams{
+		Config:    &WebRTCConfig{},
+		IsOfferer: true,
+	}
+
+	handlerA := &transportfakes.FakeHandler{}
+	paramsA := params
+	paramsA.Handler = handlerA
+	transportA, err := NewPCTransport(paramsA)
+	require.NoError(t, err)
+	defer transportA.Close()
+	_, err = transportA.pc.CreateDataChannel(ReliableDataChannel, nil)
+	require.NoError(t, err)
+
+	handlerB := &transportfakes.FakeHandler{}
+	paramsB := params
+	paramsB.Handler = handlerB
+	paramsB.IsOfferer = false
+	transportB, err := NewPCTransport(paramsB)
+	require.NoError(t, err)
+	defer transportB.Close()
+
+	handleICEExchange(t, transportA, transportB, handlerA, handlerB)
+	connectTransports(t, transportA, transportB, handlerA, handlerB, false, 1, 1)
+
+	pair, err := transportB.iceTransport.GetSelectedCandidatePair()
+	require.NoError(t, err)
+	require.NotNil(t, pair)
+	bAddr := &net.UDPAddr{IP: net.ParseIP(pair.Local.Address), Port: int(pair.Local.Port)}
+	blocalSDPParsed, err := transportB.pc.LocalDescription().Unmarshal()
+	require.NoError(t, err)
+	bUfrag, bPwd, err := lksdp.ExtractICECredential(blocalSDPParsed)
+	require.NoError(t, err)
+	alocalSDPParsed, err := transportA.pc.LocalDescription().Unmarshal()
+	require.NoError(t, err)
+	aUfrag, _, err := lksdp.ExtractICECredential(alocalSDPParsed)
+	require.NoError(t, err)
+
+	// a check from A's ufrag at a new address, as a remote would send on a new pair to this node
+	conn, err := net.ListenUDP("udp", nil)
+	require.NoError(t, err)
+	defer conn.Close()
+	probe := func() bool {
+		req, err := stun.Build(
+			stun.BindingRequest,
+			stun.TransactionID,
+			stun.NewUsername(bUfrag+":"+aUfrag),
+			stun.RawAttribute{Type: stun.AttrPriority, Value: []byte{0x6e, 0x00, 0x00, 0xff}},
+			stun.NewShortTermIntegrity(bPwd),
+			stun.Fingerprint,
+		)
+		require.NoError(t, err)
+		if _, err := conn.WriteToUDP(req.Raw, bAddr); err != nil {
+			return false
+		}
+
+		buf := make([]byte, 1500)
+		_ = conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		for {
+			n, _, err := conn.ReadFromUDP(buf)
+			if err != nil {
+				return false
+			}
+			res := &stun.Message{Raw: append([]byte{}, buf[:n]...)}
+			if res.Decode() == nil && res.Type == stun.BindingSuccess && res.TransactionID == req.TransactionID {
+				return true
+			}
+		}
+	}
+	require.Eventually(t, probe, 5*time.Second, 10*time.Millisecond, "check not answered before shutdown")
+
+	candidateCount := handlerB.OnICECandidateCallCount()
+	answerCount := handlerB.OnAnswerCallCount()
+
+	transportB.ShutdownICE()
+	require.Eventually(t, func() bool { return !probe() }, 5*time.Second, 10*time.Millisecond, "check still answered after shutdown")
+	require.Never(t, probe, 2*time.Second, 100*time.Millisecond, "check answered after shutdown")
+
+	// the restart's offer and candidates are dropped, and the stalled ICE is not reported
+	require.Equal(t, candidateCount, handlerB.OnICECandidateCallCount())
+	require.Equal(t, answerCount, handlerB.OnAnswerCallCount())
+	require.Zero(t, handlerB.OnOfferCallCount())
+	require.Zero(t, handlerB.OnFailedCallCount())
 }
