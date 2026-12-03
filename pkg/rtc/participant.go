@@ -251,6 +251,7 @@ type ParticipantParams struct {
 	MigrationWaitDuration             time.Duration
 	ExcludeIPv6LocalCandidates        bool
 	EnableWarp                        bool
+	EnableDTLSPQC                     bool
 	MediaBatchIOEnabled               bool
 	ReceiveFilter                     types.ReceiveFilter
 }
@@ -2272,6 +2273,7 @@ func (p *ParticipantImpl) setupTransportManager() error {
 		EnableDataTracks:                  p.params.EnableDataTracks,
 		ExcludeIPv6LocalCandidates:        p.params.ExcludeIPv6LocalCandidates,
 		EnableWarp:                        p.params.EnableWarp,
+		EnableDTLSPQC:                     p.params.EnableDTLSPQC,
 	}
 	if p.params.SyncStreams && p.params.PlayoutDelay.GetEnabled() && p.params.ClientInfo.isFirefox() {
 		// we will disable playout delay for Firefox if the user is expecting

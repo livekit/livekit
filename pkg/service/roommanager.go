@@ -546,6 +546,7 @@ func (r *RoomManager) StartSession(
 		EnableParticipantDataBlob:         r.config.EnableParticipantDataBlob,
 		EnableRTPStreamRestartDetection:   r.config.RTC.EnableRTPStreamRestartDetection,
 		EnableWarp:                        enableWarp,
+		EnableDTLSPQC:                     true,
 		MediaBatchIOEnabled: r.config.RTC.BatchIO.BatchSize > 0 &&
 			(r.config.RTC.ICEPortRangeStart == 0 || r.config.RTC.ICEPortRangeEnd == 0) &&
 			r.config.RTC.UDPPort.Valid(),
