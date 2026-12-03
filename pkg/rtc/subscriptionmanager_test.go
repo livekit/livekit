@@ -48,6 +48,25 @@ const (
 )
 
 func TestSubscribe(t *testing.T) {
+	t.Run("track already bound", func(t *testing.T) {
+		sm := newTestSubscriptionManager()
+		defer sm.Close(false)
+		resolver := newTestResolver(true, true, "pub", "pubID")
+		resolver.bound = true
+		sm.params.TrackResolver = resolver.Resolve
+		tl := sm.params.Participant.GetTelemetryListener().(*typesfakes.FakeParticipantTelemetryListener)
+
+		sm.SubscribeToTrack("track", false)
+		s := sm.subscriptions["track"]
+		require.Eventually(t, func() bool {
+			return s.getSubscribedTrack() != nil
+		}, subSettleTimeout, subCheckInterval, "track was not subscribed")
+		require.Eventually(t, func() bool {
+			return tl.OnTrackSubscribedCallCount() == 1
+		}, subSettleTimeout, subCheckInterval, "success was not recorded")
+		require.False(t, s.needsBind())
+	})
+
 	t.Run("happy path subscribe", func(t *testing.T) {
 		sm := newTestSubscriptionManager()
 		defer sm.Close(false)
@@ -1332,6 +1351,8 @@ type testResolver struct {
 	pubID         livekit.ParticipantID
 
 	paused bool
+	// the subscribed track is already bound, so AddOnBind runs the callback at once
+	bound bool
 }
 
 func newTestResolver(hasPermission bool, hasTrack bool, pubIdentity livekit.ParticipantIdentity, pubID livekit.ParticipantID) *testResolver {
@@ -1369,6 +1390,9 @@ func (t *testResolver) Resolve(_subscriber types.LocalParticipant, trackID livek
 		mt := &typesfakes.FakeMediaTrack{}
 		st := &typesfakes.FakeSubscribedTrack{}
 		st.IDReturns(trackID)
+		if t.bound {
+			st.AddOnBindCalls(func(f func(error)) { f(nil) })
+		}
 		st.PublisherIDReturns(t.pubID)
 		st.PublisherIdentityReturns(t.pubIdentity)
 		mt.AddSubscriberCalls(func(sub types.LocalParticipant) (types.SubscribedTrack, error) {
