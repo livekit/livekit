@@ -941,6 +941,48 @@ func TestFailTrackBind(t *testing.T) {
 	require.Equal(t, 1, tl.OnTrackSubscribeFailedCallCount())
 }
 
+func TestSubscribeFailureAfterResubscribe(t *testing.T) {
+	sm := newTestSubscriptionManager()
+	defer sm.Close(false)
+	sm.params.Participant.(*typesfakes.FakeLocalParticipant).ActiveAtReturns(time.Now())
+	resolver := newTestResolver(true, true, "pub", "pubID")
+	sm.params.TrackResolver = resolver.Resolve
+
+	sm.SubscribeToTrack("track", false)
+	s := sm.subscriptions["track"]
+	require.Eventually(t, func() bool {
+		return s.getSubscribedTrack() != nil
+	}, subSettleTimeout, subCheckInterval, "track was not subscribed")
+	setTestSubscribedTrackBound(t, s.getSubscribedTrack())
+	require.Eventually(t, func() bool {
+		return !s.needsBind()
+	}, subSettleTimeout, subCheckInterval, "track was not bound")
+
+	// the subscription works for longer than the timeout, then its track closes
+	time.Sleep(subscriptionTimeout * 2)
+	first := s.getSubscribedTrack()
+	setTestSubscribedTrackClosed(t, first, false)
+	require.Eventually(t, func() bool {
+		st := s.getSubscribedTrack()
+		return st != nil && st != first
+	}, subSettleTimeout, subCheckInterval, "track was not subscribed again")
+
+	// the new attempt is counted and gets its own timeout
+	tl := sm.params.Participant.GetTelemetryListener().(*typesfakes.FakeParticipantTelemetryListener)
+	require.Equal(t, 2, tl.OnTrackSubscribeRequestedCallCount())
+	time.Sleep(subscriptionTimeout / 2)
+	require.Zero(t, tl.OnTrackSubscribeFailedCallCount())
+
+	// the new track never binds, so the second attempt fails
+	require.Eventually(t, func() bool {
+		return tl.OnTrackSubscribeFailedCallCount() == 1
+	}, subSettleTimeout, subCheckInterval, "failure of the second attempt was not recorded")
+	_, trackID, err, isUserError := tl.OnTrackSubscribeFailedArgsForCall(0)
+	require.Equal(t, livekit.TrackID("track"), trackID)
+	require.ErrorIs(t, err, ErrTrackNotBound)
+	require.False(t, isUserError)
+}
+
 func TestSubscribeDataTrack(t *testing.T) {
 	t.Run("no track permission", func(t *testing.T) {
 		sm := newTestSubscriptionManager()

@@ -539,6 +539,12 @@ func (m *SubscriptionManager) reconcileSubscription(s *mediaTrackSubscription) {
 
 		numAttempts := s.getNumAttempts()
 		if numAttempts == 0 {
+			if s.outcomeRecorded.Swap(false) {
+				// a new attempt after an earlier one ended, time it from now
+				t := time.Now()
+				s.subStartedAt.Store(&t)
+				s.subscribeAt.Store(&t)
+			}
 			m.params.Participant.GetTelemetryListener().OnTrackSubscribeRequested(
 				s.subscriberID,
 				&livekit.TrackInfo{
@@ -1540,6 +1546,8 @@ type mediaTrackSubscription struct {
 	settings        *livekit.UpdateTrackSettings
 	subscribedTrack types.SubscribedTrack
 	eventSent       atomic.Bool
+	// set once the current attempt records a success or a failure, reset when a new attempt starts
+	outcomeRecorded atomic.Bool
 	bound           bool
 	kind            atomic.Pointer[livekit.TrackType]
 
@@ -1619,11 +1627,20 @@ func (s *mediaTrackSubscription) isBound() bool {
 }
 
 func (s *mediaTrackSubscription) maybeRecordError(tl types.ParticipantTelemetryListener, err error, isUserError bool) {
-	if s.eventSent.Swap(true) {
+	if s.outcomeRecorded.Swap(true) {
 		return
 	}
+	s.eventSent.Store(true)
 
 	tl.OnTrackSubscribeFailed(s.subscriberID, s.trackID, err, isUserError)
+
+	// shortcut: an attempt that binds after its not-bound failure also records a stream start success; gate it if that shows up
+	if !isUserError {
+		if kind, ok := s.getKind(); ok {
+			prometheus.RecordPubSubOutcome("subscribe", kind, false, subscriptionTimeout)
+			prometheus.RecordPubSubOutcome("subscribe-stream-start", kind, false, subscriptionTimeout)
+		}
+	}
 }
 
 func (s *mediaTrackSubscription) maybeRecordSuccess(tl types.ParticipantTelemetryListener) {
@@ -1648,6 +1665,9 @@ func (s *mediaTrackSubscription) maybeRecordSuccess(tl types.ParticipantTelemetr
 		subscriber.Kind(),
 		int(s.succRecordCounter.Inc()),
 	)
+	if !s.outcomeRecorded.Swap(true) {
+		prometheus.RecordPubSubOutcome("subscribe", mediaTrack.Kind(), true, d)
+	}
 
 	eventSent := s.eventSent.Swap(true)
 
@@ -1678,6 +1698,7 @@ func (s *mediaTrackSubscription) recordStreamStartLatency(elapsed time.Duration)
 		subscriber.GetClientInfo().GetSdk(),
 		subscriber.Kind(),
 	)
+	prometheus.RecordPubSubOutcome("subscribe-stream-start", mediaTrack.Kind(), true, elapsed)
 }
 
 func (s *mediaTrackSubscription) isCanceled() bool {

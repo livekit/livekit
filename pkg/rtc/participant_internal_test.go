@@ -1851,12 +1851,17 @@ func TestLeaveJoinSession(t *testing.T) {
 	require.Equal(t, 1, tl.OnTrackPublishedCallCount())
 	_, _, _, shouldSend = tl.OnTrackPublishedArgsForCall(0)
 	require.True(t, shouldSend)
+	// each re-report pairs with a publish request that sends no event
+	require.Equal(t, 1, tl.OnTrackPublishRequestedCallCount())
+	_, _, _, shouldSend = tl.OnTrackPublishRequestedArgsForCall(0)
+	require.False(t, shouldSend)
 
 	// nil callbacks are fine
 	p.LeaveSession(nil)
 	p.JoinSession(nil)
 	require.Equal(t, 2, tl.OnTrackUnpublishedCallCount())
 	require.Equal(t, 2, tl.OnTrackPublishedCallCount())
+	require.Equal(t, 2, tl.OnTrackPublishRequestedCallCount())
 }
 
 func TestReleasePendingTrackOnUnknownCodec(t *testing.T) {
