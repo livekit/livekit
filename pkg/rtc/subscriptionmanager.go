@@ -308,6 +308,27 @@ func (m *SubscriptionManager) FailTrackBind(trackID livekit.TrackID, err error) 
 	}
 }
 
+func (m *SubscriptionManager) recordSubscribeRequested(s *mediaTrackSubscription) {
+	m.params.Participant.GetTelemetryListener().OnTrackSubscribeRequested(
+		s.subscriberID,
+		&livekit.TrackInfo{
+			Sid: string(s.trackID),
+		},
+	)
+}
+
+// startAttemptAfterUserError starts a new attempt once a subscribe that waited on the user succeeds
+func (m *SubscriptionManager) startAttemptAfterUserError(s *mediaTrackSubscription) {
+	// held to the end, so the caller that loses the race waits until the new attempt is set up
+	s.attemptLock.Lock()
+	defer s.attemptLock.Unlock()
+	if s.outcomeUserError.Swap(false) {
+		s.outcomeRecorded.Store(false)
+		s.restartAttemptTimers()
+		m.recordSubscribeRequested(s)
+	}
+}
+
 func (m *SubscriptionManager) handleBindFailure(sub *mediaTrackSubscription, err error) {
 	sub.logger.Infow("failed to bind track", "err", err)
 	sub.maybeRecordError(m.params.Participant.GetTelemetryListener(), err, true)
@@ -539,12 +560,12 @@ func (m *SubscriptionManager) reconcileSubscription(s *mediaTrackSubscription) {
 
 		numAttempts := s.getNumAttempts()
 		if numAttempts == 0 {
-			m.params.Participant.GetTelemetryListener().OnTrackSubscribeRequested(
-				s.subscriberID,
-				&livekit.TrackInfo{
-					Sid: string(s.trackID),
-				},
-			)
+			if s.outcomeRecorded.Swap(false) {
+				// a new attempt after an earlier one ended, time it from now
+				s.restartAttemptTimers()
+			}
+			s.outcomeUserError.Store(false)
+			m.recordSubscribeRequested(s)
 		}
 		if err := m.subscribe(s); err != nil {
 			s.recordAttempt(false)
@@ -590,6 +611,7 @@ func (m *SubscriptionManager) reconcileSubscription(s *mediaTrackSubscription) {
 				}
 			}
 		} else {
+			m.startAttemptAfterUserError(s)
 			s.recordAttempt(true)
 		}
 
@@ -925,6 +947,8 @@ func (m *SubscriptionManager) addSubscriber(sub *mediaTrackSubscription, track t
 				m.handleBindFailure(sub, err)
 				return
 			}
+			// a bind can land before subscribe returns, so it can be the first to see the new attempt
+			m.startAttemptAfterUserError(sub)
 			sub.setBound()
 			sub.maybeRecordSuccess(m.params.Participant.GetTelemetryListener())
 		})
@@ -1436,6 +1460,12 @@ func (s *trackSubscription) recordAttempt(success bool) {
 	}
 }
 
+func (s *trackSubscription) restartAttemptTimers() {
+	t := time.Now()
+	s.subStartedAt.Store(&t)
+	s.subscribeAt.Store(&t)
+}
+
 func (s *trackSubscription) getNumAttempts() int32 {
 	return s.numAttempts.Load()
 }
@@ -1540,8 +1570,13 @@ type mediaTrackSubscription struct {
 	settings        *livekit.UpdateTrackSettings
 	subscribedTrack types.SubscribedTrack
 	eventSent       atomic.Bool
-	bound           bool
-	kind            atomic.Pointer[livekit.TrackType]
+	// set once the current attempt records a success or a failure, reset when a new attempt starts
+	outcomeRecorded atomic.Bool
+	// the recorded outcome is a user error, so a later successful subscribe starts a new attempt
+	outcomeUserError atomic.Bool
+	attemptLock      sync.Mutex
+	bound            bool
+	kind             atomic.Pointer[livekit.TrackType]
 
 	succRecordCounter atomic.Int32
 }
@@ -1619,11 +1654,21 @@ func (s *mediaTrackSubscription) isBound() bool {
 }
 
 func (s *mediaTrackSubscription) maybeRecordError(tl types.ParticipantTelemetryListener, err error, isUserError bool) {
-	if s.eventSent.Swap(true) {
+	if s.outcomeRecorded.Swap(true) {
 		return
 	}
+	s.outcomeUserError.Store(isUserError)
+	s.eventSent.Store(true)
 
 	tl.OnTrackSubscribeFailed(s.subscriberID, s.trackID, err, isUserError)
+
+	// shortcut: an attempt that binds after its not-bound failure also records a stream start success; gate it if that shows up
+	if !isUserError {
+		if kind, ok := s.getKind(); ok {
+			prometheus.RecordPubSubOutcome("subscribe", kind, false, subscriptionTimeout)
+			prometheus.RecordPubSubOutcome("subscribe-stream-start", kind, false, subscriptionTimeout)
+		}
+	}
 }
 
 func (s *mediaTrackSubscription) maybeRecordSuccess(tl types.ParticipantTelemetryListener) {
@@ -1648,6 +1693,9 @@ func (s *mediaTrackSubscription) maybeRecordSuccess(tl types.ParticipantTelemetr
 		subscriber.Kind(),
 		int(s.succRecordCounter.Inc()),
 	)
+	if !s.outcomeRecorded.Swap(true) {
+		prometheus.RecordPubSubOutcome("subscribe", mediaTrack.Kind(), true, d)
+	}
 
 	eventSent := s.eventSent.Swap(true)
 
@@ -1678,6 +1726,7 @@ func (s *mediaTrackSubscription) recordStreamStartLatency(elapsed time.Duration)
 		subscriber.GetClientInfo().GetSdk(),
 		subscriber.Kind(),
 	)
+	prometheus.RecordPubSubOutcome("subscribe-stream-start", mediaTrack.Kind(), true, elapsed)
 }
 
 func (s *mediaTrackSubscription) isCanceled() bool {

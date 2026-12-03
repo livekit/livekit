@@ -1574,11 +1574,17 @@ func (p *ParticipantImpl) IsMigration() bool {
 }
 
 func (p *ParticipantImpl) recordRTCState(closeReason types.ParticipantCloseReason) {
+	canceled := p.IsConnectionCanceled(closeReason)
+	// a session that never reached primary transport connected records its time at close
+	if !canceled && !p.sessionStartRecorded.Swap(true) {
+		prometheus.RecordSessionStartTime(int(p.ProtocolVersion()), p.params.EnableWarp, p.GetClientInfo().GetSdk(), time.Since(p.params.SessionStartTime))
+	}
+
 	if p.HasICEConnected() {
 		return
 	}
 
-	if p.IsConnectionCanceled(closeReason) {
+	if canceled {
 		prometheus.IncrementParticipantRtcCanceled(1, p.params.EnableWarp, p.GetClientInfo().GetSdk())
 	} else {
 		prometheus.IncrementParticipantRtcFailure(1, p.params.EnableWarp, p.GetClientInfo().GetSdk())
@@ -1650,17 +1656,21 @@ func (p *ParticipantImpl) Close(sendLeave bool, reason types.ParticipantCloseRea
 		// this will inflate publish time and can signal a node wide issue if
 		// enough participants are closing without publishing tracks.
 		for _, pti := range p.pendingTracks {
-			if len(pti.trackInfos) == 0 || pti.migrated {
+			if len(pti.trackInfos) == 0 {
 				continue
 			}
-			prometheus.RecordPublishTime(
-				p.params.Country,
-				pti.trackInfos[0].Source,
-				pti.trackInfos[0].Type,
-				time.Since(pti.createdAt),
-				sdk,
-				p.Kind(),
-			)
+			prometheus.RecordTrackPublishFailures(pti.trackInfos[0].Type.String(), len(pti.trackInfos))
+			for _, ti := range pti.trackInfos {
+				prometheus.RecordPubSubOutcome("publish", ti.Type, false, time.Since(pti.createdAt))
+				prometheus.RecordPublishTime(
+					p.params.Country,
+					ti.Source,
+					ti.Type,
+					time.Since(pti.createdAt),
+					sdk,
+					p.Kind(),
+				)
+			}
 		}
 	}
 	p.pendingTracks = make(map[string]*pendingTrackInfo)
@@ -3177,7 +3187,8 @@ func (p *ParticipantImpl) releasePendingTrackOnUnknownCodecLocked(signalCid stri
 		return false
 	}
 	// a replacement queued on the cid shares the track id, releasing would drop it too
-	if pti := p.pendingTracks[signalCid]; pti != nil && len(pti.trackInfos) > 1 {
+	pti := p.pendingTracks[signalCid]
+	if pti != nil && len(pti.trackInfos) > 1 {
 		p.pubLogger.Warnw(
 			"not releasing pending track with a queued replacement, received codec is not in track info", nil,
 			"trackID", ti.Sid,
@@ -3194,6 +3205,10 @@ func (p *ParticipantImpl) releasePendingTrackOnUnknownCodecLocked(signalCid stri
 		"mime", mimeType,
 		"trackInfo", logger.Proto(ti),
 	)
+	prometheus.RecordTrackPublishFailures(ti.Type.String(), 1)
+	if pti != nil {
+		prometheus.RecordPubSubOutcome("publish", ti.Type, false, time.Since(pti.createdAt))
+	}
 	// later layers of this webrtc track must not claim another pending track, a new request
 	// for the track clears the webrtc track id along with its other cids
 	p.releasePendingTrackLocked(livekit.TrackID(ti.Sid), webrtcTrackID)
@@ -3799,6 +3814,7 @@ func (p *ParticipantImpl) mediaTrackReceived(
 				p.GetClientInfo().GetSdk(),
 				p.Kind(),
 			)
+			prometheus.RecordPubSubOutcome("publish", mt.Kind(), true, pubTime)
 
 			p.handleTrackPublished(mt, isMigrated, false)
 		}()
@@ -4759,12 +4775,10 @@ func (p *ParticipantImpl) JoinSession(join func()) {
 	}
 
 	for _, track := range p.GetPublishedTracks() {
-		p.GetTelemetryListener().OnTrackPublished(
-			p.ID(),
-			p.Identity(),
-			track.ToProto(),
-			true,
-		)
+		ti := track.ToProto()
+		// no AddTrack on a re-report, so record a synthetic publish request to pair with the success
+		p.GetTelemetryListener().OnTrackPublishRequested(p.ID(), p.Identity(), ti, false)
+		p.GetTelemetryListener().OnTrackPublished(p.ID(), p.Identity(), ti, true)
 	}
 }
 
