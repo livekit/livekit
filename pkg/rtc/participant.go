@@ -1662,18 +1662,15 @@ func (p *ParticipantImpl) Close(sendLeave bool, reason types.ParticipantCloseRea
 			prometheus.RecordTrackPublishFailures(pti.trackInfos[0].Type.String(), len(pti.trackInfos))
 			for _, ti := range pti.trackInfos {
 				prometheus.RecordPubSubOutcome("publish", ti.Type, false, time.Since(pti.createdAt))
+				prometheus.RecordPublishTime(
+					p.params.Country,
+					ti.Source,
+					ti.Type,
+					time.Since(pti.createdAt),
+					sdk,
+					p.Kind(),
+				)
 			}
-			if pti.migrated {
-				continue
-			}
-			prometheus.RecordPublishTime(
-				p.params.Country,
-				pti.trackInfos[0].Source,
-				pti.trackInfos[0].Type,
-				time.Since(pti.createdAt),
-				sdk,
-				p.Kind(),
-			)
 		}
 	}
 	p.pendingTracks = make(map[string]*pendingTrackInfo)

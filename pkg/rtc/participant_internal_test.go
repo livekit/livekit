@@ -2488,6 +2488,8 @@ func TestCloseRecordsUnfinishedPublishesAndSessionStart(t *testing.T) {
 	failures := promSum(t, "livekit_track_publish_counter", failureLabels)
 	failureSamples := promSum(t, "livekit_pubsub_outcome_ms", sampleLabels)
 	startSamples := promSum(t, "livekit_session_start_time_ms", nil)
+	legacyLabels := map[string]string{"direction": "publish", "type": "VIDEO"}
+	legacySamples := promSum(t, "livekit_pubsubtime_ms", legacyLabels)
 
 	// a pending camera with a queued request behind it, and a migrated track that never published again
 	require.NotNil(t, p.addPendingTrack(&livekit.AddTrackRequest{Cid: "camera", Name: "camera", Type: livekit.TrackType_VIDEO}))
@@ -2507,6 +2509,7 @@ func TestCloseRecordsUnfinishedPublishesAndSessionStart(t *testing.T) {
 	require.Equal(t, failures+3, promSum(t, "livekit_track_publish_counter", failureLabels))
 	require.Equal(t, failureSamples+3, promSum(t, "livekit_pubsub_outcome_ms", sampleLabels))
 	require.Equal(t, startSamples+1, promSum(t, "livekit_session_start_time_ms", nil))
+	require.Equal(t, legacySamples+3, promSum(t, "livekit_pubsubtime_ms", legacyLabels))
 }
 
 // promSum adds the values of the counters, or the sample counts of the histograms, named name

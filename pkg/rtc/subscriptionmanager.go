@@ -319,6 +319,9 @@ func (m *SubscriptionManager) recordSubscribeRequested(s *mediaTrackSubscription
 
 // startAttemptAfterUserError starts a new attempt once a subscribe that waited on the user succeeds
 func (m *SubscriptionManager) startAttemptAfterUserError(s *mediaTrackSubscription) {
+	// held to the end, so the caller that loses the race waits until the new attempt is set up
+	s.attemptLock.Lock()
+	defer s.attemptLock.Unlock()
 	if s.outcomeUserError.Swap(false) {
 		s.outcomeRecorded.Store(false)
 		s.restartAttemptTimers()
@@ -1571,6 +1574,7 @@ type mediaTrackSubscription struct {
 	outcomeRecorded atomic.Bool
 	// the recorded outcome is a user error, so a later successful subscribe starts a new attempt
 	outcomeUserError atomic.Bool
+	attemptLock      sync.Mutex
 	bound            bool
 	kind             atomic.Pointer[livekit.TrackType]
 
