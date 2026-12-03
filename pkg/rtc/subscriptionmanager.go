@@ -917,6 +917,9 @@ func (m *SubscriptionManager) addSubscriber(sub *mediaTrackSubscription, track t
 				m.lock.Unlock()
 			}
 		})
+		// install the track first: an already bound track runs the bind callback at once,
+		// and installing after it would clear the bound state and lose the success
+		sub.setSubscribedTrack(subTrack)
 		subTrack.AddOnBind(func(err error) {
 			if err != nil {
 				m.handleBindFailure(sub, err)
@@ -925,7 +928,6 @@ func (m *SubscriptionManager) addSubscriber(sub *mediaTrackSubscription, track t
 			sub.setBound()
 			sub.maybeRecordSuccess(m.params.Participant.GetTelemetryListener())
 		})
-		sub.setSubscribedTrack(subTrack)
 
 		switch track.Kind() {
 		case livekit.TrackType_VIDEO:
