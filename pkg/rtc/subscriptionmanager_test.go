@@ -985,53 +985,80 @@ func TestSubscribeFailureAfterResubscribe(t *testing.T) {
 }
 
 func TestSubscribeAfterUserErrorStartsNewAttempt(t *testing.T) {
-	sm := newTestSubscriptionManagerWithParams(testSubscriptionParams{
-		SubscriptionLimitAudio: 1,
-		SubscriptionLimitVideo: 1,
-	})
-	defer sm.Close(false)
-	sm.params.Participant.(*typesfakes.FakeLocalParticipant).ActiveAtReturns(time.Now())
-	resolver := newTestResolver(true, true, "pub", "pubID")
-	sm.params.TrackResolver = resolver.Resolve
-	tl := sm.params.Participant.GetTelemetryListener().(*typesfakes.FakeParticipantTelemetryListener)
+	successLabels := map[string]string{"direction": "subscribe", "outcome": "success"}
 
-	sm.SubscribeToTrack("track", false)
-	s := sm.subscriptions["track"]
-	require.Eventually(t, func() bool {
-		return s.getSubscribedTrack() != nil
-	}, subSettleTimeout, subCheckInterval, "track was not subscribed")
-	require.Eventually(t, func() bool {
-		setTestSubscribedTrackBound(t, s.getSubscribedTrack())
-		return !s.needsBind()
-	}, subSettleTimeout, subCheckInterval, "track was not bound")
+	for _, bindDuringSubscribe := range []bool{false, true} {
+		t.Run(fmt.Sprintf("bindDuringSubscribe=%v", bindDuringSubscribe), func(t *testing.T) {
+			sm := newTestSubscriptionManagerWithParams(testSubscriptionParams{
+				SubscriptionLimitAudio: 1,
+				SubscriptionLimitVideo: 1,
+			})
+			defer sm.Close(false)
+			p := sm.params.Participant.(*typesfakes.FakeLocalParticipant)
+			p.ActiveAtReturns(time.Now())
+			resolver := newTestResolver(true, true, "pub", "pubID")
+			sm.params.TrackResolver = resolver.Resolve
+			tl := sm.params.Participant.GetTelemetryListener().(*typesfakes.FakeParticipantTelemetryListener)
 
-	// the second track waits on the limit and records a user error
-	sm.SubscribeToTrack("track2", false)
-	s2 := sm.subscriptions["track2"]
-	require.Eventually(t, func() bool {
-		return tl.OnTrackSubscribeFailedCallCount() == 1
-	}, subSettleTimeout, subCheckInterval, "limit failure was not recorded")
-	_, _, err, isUserError := tl.OnTrackSubscribeFailedArgsForCall(0)
-	require.ErrorIs(t, err, ErrSubscriptionLimitExceeded)
-	require.True(t, isUserError)
-	require.Equal(t, 2, tl.OnTrackSubscribeRequestedCallCount())
+			sm.SubscribeToTrack("track", false)
+			s := sm.subscriptions["track"]
+			require.Eventually(t, func() bool {
+				return s.getSubscribedTrack() != nil
+			}, subSettleTimeout, subCheckInterval, "track was not subscribed")
+			require.Eventually(t, func() bool {
+				setTestSubscribedTrackBound(t, s.getSubscribedTrack())
+				return !s.needsBind()
+			}, subSettleTimeout, subCheckInterval, "track was not bound")
 
-	// a slot opens: the subscribe that follows is a new attempt
-	sm.UnsubscribeFromTrack("track")
-	time.Sleep(reconcileInterval)
-	setTestSubscribedTrackClosed(t, s.getSubscribedTrack(), false)
-	require.Eventually(t, func() bool {
-		return s2.getSubscribedTrack() != nil
-	}, subSettleTimeout, subCheckInterval, "track2 was not subscribed")
-	require.Equal(t, 3, tl.OnTrackSubscribeRequestedCallCount())
+			// the second track waits on the limit and records a user error
+			sm.SubscribeToTrack("track2", false)
+			s2 := sm.subscriptions["track2"]
+			require.Eventually(t, func() bool {
+				return tl.OnTrackSubscribeFailedCallCount() == 1
+			}, subSettleTimeout, subCheckInterval, "limit failure was not recorded")
+			_, _, err, isUserError := tl.OnTrackSubscribeFailedArgsForCall(0)
+			require.ErrorIs(t, err, ErrSubscriptionLimitExceeded)
+			require.True(t, isUserError)
+			require.Equal(t, 2, tl.OnTrackSubscribeRequestedCallCount())
 
-	// the new attempt never binds, so it records its own failure
-	require.Eventually(t, func() bool {
-		return tl.OnTrackSubscribeFailedCallCount() == 2
-	}, subSettleTimeout, subCheckInterval, "bind failure of the new attempt was not recorded")
-	_, _, err, isUserError = tl.OnTrackSubscribeFailedArgsForCall(1)
-	require.ErrorIs(t, err, ErrTrackNotBound)
-	require.False(t, isUserError)
+			if bindDuringSubscribe {
+				// the permission check runs after the track is set and before subscribe returns
+				var bound atomic.Bool
+				p.CanSubscribeCalls(func() bool {
+					if st := s2.getSubscribedTrack(); st != nil && !bound.Swap(true) {
+						setTestSubscribedTrackBound(t, st)
+					}
+					return true
+				})
+			}
+			successes := promSum(t, "livekit_pubsub_outcome_ms", successLabels)
+
+			// a slot opens: the subscribe that follows is a new attempt
+			sm.UnsubscribeFromTrack("track")
+			time.Sleep(reconcileInterval)
+			setTestSubscribedTrackClosed(t, s.getSubscribedTrack(), false)
+			if bindDuringSubscribe {
+				// the new attempt records its success, after it counts the request
+				require.Eventually(t, func() bool {
+					return promSum(t, "livekit_pubsub_outcome_ms", successLabels) == successes+1
+				}, subSettleTimeout, subCheckInterval, "success of the new attempt was not recorded")
+				require.Equal(t, 3, tl.OnTrackSubscribeRequestedCallCount())
+				require.Equal(t, 1, tl.OnTrackSubscribeFailedCallCount())
+				return
+			}
+			require.Eventually(t, func() bool {
+				return tl.OnTrackSubscribeRequestedCallCount() == 3
+			}, subSettleTimeout, subCheckInterval, "new attempt was not counted")
+
+			// the new attempt never binds, so it records its own failure
+			require.Eventually(t, func() bool {
+				return tl.OnTrackSubscribeFailedCallCount() == 2
+			}, subSettleTimeout, subCheckInterval, "bind failure of the new attempt was not recorded")
+			_, _, err, isUserError = tl.OnTrackSubscribeFailedArgsForCall(1)
+			require.ErrorIs(t, err, ErrTrackNotBound)
+			require.False(t, isUserError)
+		})
+	}
 }
 
 func TestSubscribeDataTrack(t *testing.T) {

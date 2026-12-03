@@ -317,6 +317,15 @@ func (m *SubscriptionManager) recordSubscribeRequested(s *mediaTrackSubscription
 	)
 }
 
+// startAttemptAfterUserError starts a new attempt once a subscribe that waited on the user succeeds
+func (m *SubscriptionManager) startAttemptAfterUserError(s *mediaTrackSubscription) {
+	if s.outcomeUserError.Swap(false) {
+		s.outcomeRecorded.Store(false)
+		s.restartAttemptTimers()
+		m.recordSubscribeRequested(s)
+	}
+}
+
 func (m *SubscriptionManager) handleBindFailure(sub *mediaTrackSubscription, err error) {
 	sub.logger.Infow("failed to bind track", "err", err)
 	sub.maybeRecordError(m.params.Participant.GetTelemetryListener(), err, true)
@@ -599,12 +608,7 @@ func (m *SubscriptionManager) reconcileSubscription(s *mediaTrackSubscription) {
 				}
 			}
 		} else {
-			if s.outcomeUserError.Swap(false) {
-				// the wait on the user ended, so this subscribe starts a new attempt
-				s.outcomeRecorded.Store(false)
-				s.restartAttemptTimers()
-				m.recordSubscribeRequested(s)
-			}
+			m.startAttemptAfterUserError(s)
 			s.recordAttempt(true)
 		}
 
@@ -940,6 +944,8 @@ func (m *SubscriptionManager) addSubscriber(sub *mediaTrackSubscription, track t
 				m.handleBindFailure(sub, err)
 				return
 			}
+			// a bind can land before subscribe returns, so it can be the first to see the new attempt
+			m.startAttemptAfterUserError(sub)
 			sub.setBound()
 			sub.maybeRecordSuccess(m.params.Participant.GetTelemetryListener())
 		})
