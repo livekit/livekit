@@ -308,6 +308,15 @@ func (m *SubscriptionManager) FailTrackBind(trackID livekit.TrackID, err error) 
 	}
 }
 
+func (m *SubscriptionManager) recordSubscribeRequested(s *mediaTrackSubscription) {
+	m.params.Participant.GetTelemetryListener().OnTrackSubscribeRequested(
+		s.subscriberID,
+		&livekit.TrackInfo{
+			Sid: string(s.trackID),
+		},
+	)
+}
+
 func (m *SubscriptionManager) handleBindFailure(sub *mediaTrackSubscription, err error) {
 	sub.logger.Infow("failed to bind track", "err", err)
 	sub.maybeRecordError(m.params.Participant.GetTelemetryListener(), err, true)
@@ -541,16 +550,10 @@ func (m *SubscriptionManager) reconcileSubscription(s *mediaTrackSubscription) {
 		if numAttempts == 0 {
 			if s.outcomeRecorded.Swap(false) {
 				// a new attempt after an earlier one ended, time it from now
-				t := time.Now()
-				s.subStartedAt.Store(&t)
-				s.subscribeAt.Store(&t)
+				s.restartAttemptTimers()
 			}
-			m.params.Participant.GetTelemetryListener().OnTrackSubscribeRequested(
-				s.subscriberID,
-				&livekit.TrackInfo{
-					Sid: string(s.trackID),
-				},
-			)
+			s.outcomeUserError.Store(false)
+			m.recordSubscribeRequested(s)
 		}
 		if err := m.subscribe(s); err != nil {
 			s.recordAttempt(false)
@@ -596,6 +599,12 @@ func (m *SubscriptionManager) reconcileSubscription(s *mediaTrackSubscription) {
 				}
 			}
 		} else {
+			if s.outcomeUserError.Swap(false) {
+				// the wait on the user ended, so this subscribe starts a new attempt
+				s.outcomeRecorded.Store(false)
+				s.restartAttemptTimers()
+				m.recordSubscribeRequested(s)
+			}
 			s.recordAttempt(true)
 		}
 
@@ -1442,6 +1451,12 @@ func (s *trackSubscription) recordAttempt(success bool) {
 	}
 }
 
+func (s *trackSubscription) restartAttemptTimers() {
+	t := time.Now()
+	s.subStartedAt.Store(&t)
+	s.subscribeAt.Store(&t)
+}
+
 func (s *trackSubscription) getNumAttempts() int32 {
 	return s.numAttempts.Load()
 }
@@ -1548,8 +1563,10 @@ type mediaTrackSubscription struct {
 	eventSent       atomic.Bool
 	// set once the current attempt records a success or a failure, reset when a new attempt starts
 	outcomeRecorded atomic.Bool
-	bound           bool
-	kind            atomic.Pointer[livekit.TrackType]
+	// the recorded outcome is a user error, so a later successful subscribe starts a new attempt
+	outcomeUserError atomic.Bool
+	bound            bool
+	kind             atomic.Pointer[livekit.TrackType]
 
 	succRecordCounter atomic.Int32
 }
@@ -1630,6 +1647,7 @@ func (s *mediaTrackSubscription) maybeRecordError(tl types.ParticipantTelemetryL
 	if s.outcomeRecorded.Swap(true) {
 		return
 	}
+	s.outcomeUserError.Store(isUserError)
 	s.eventSent.Store(true)
 
 	tl.OnTrackSubscribeFailed(s.subscriberID, s.trackID, err, isUserError)

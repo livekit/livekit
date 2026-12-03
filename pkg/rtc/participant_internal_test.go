@@ -27,6 +27,7 @@ import (
 
 	"github.com/pion/sdp/v3"
 	"github.com/pion/webrtc/v4"
+	promclient "github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"github.com/twitchtv/twirp"
 	"go.uber.org/atomic"
@@ -1890,9 +1891,13 @@ func TestReleasePendingTrackOnUnknownCodec(t *testing.T) {
 	require.False(t, p.releasePendingTrackOnUnknownCodecLocked("camera", ti, "webrtc-camera", mime.MimeTypeVP8.String()))
 	require.NotNil(t, p.pendingTracks["camera"])
 
-	// a codec the track does not list releases it and tells the client
+	// a codec the track does not list releases it, counts a failed publish and tells the client
+	failures := promSum(t, "livekit_track_publish_counter", map[string]string{"kind": "VIDEO", "state": "failure"})
+	failureSamples := promSum(t, "livekit_pubsub_outcome_ms", map[string]string{"direction": "publish", "type": "VIDEO", "outcome": "failure"})
 	written := sink.WriteMessageCallCount()
 	require.True(t, p.releasePendingTrackOnUnknownCodecLocked("camera", ti, "webrtc-camera", mime.MimeTypeH265.String()))
+	require.Equal(t, failures+1, promSum(t, "livekit_track_publish_counter", map[string]string{"kind": "VIDEO", "state": "failure"}))
+	require.Equal(t, failureSamples+1, promSum(t, "livekit_pubsub_outcome_ms", map[string]string{"direction": "publish", "type": "VIDEO", "outcome": "failure"}))
 	require.Nil(t, p.pendingTracks["camera"])
 	require.Equal(t, written+1, sink.WriteMessageCallCount())
 	res := sink.WriteMessageArgsForCall(written).(*livekit.SignalResponse)
@@ -2474,4 +2479,62 @@ func TestMigrationTimerShutsDownPublisherICE(t *testing.T) {
 		return publisher.iceShutdown.Load() && subscriber.isClosed.Load()
 	}, migrationWaitDuration+2*time.Second, 50*time.Millisecond)
 	require.False(t, publisher.isClosed.Load())
+}
+
+func TestCloseRecordsUnfinishedPublishesAndSessionStart(t *testing.T) {
+	p := newParticipantForTest("close-unfinished")
+	failureLabels := map[string]string{"kind": "VIDEO", "state": "failure"}
+	sampleLabels := map[string]string{"direction": "publish", "type": "VIDEO", "outcome": "failure"}
+	failures := promSum(t, "livekit_track_publish_counter", failureLabels)
+	failureSamples := promSum(t, "livekit_pubsub_outcome_ms", sampleLabels)
+	startSamples := promSum(t, "livekit_session_start_time_ms", nil)
+
+	// a pending camera with a queued request behind it, and a migrated track that never published again
+	require.NotNil(t, p.addPendingTrack(&livekit.AddTrackRequest{Cid: "camera", Name: "camera", Type: livekit.TrackType_VIDEO}))
+	require.Nil(t, p.addPendingTrack(&livekit.AddTrackRequest{Cid: "camera", Name: "camera", Type: livekit.TrackType_VIDEO}))
+	p.pendingTracksLock.Lock()
+	p.pendingTracks["migrated"] = &pendingTrackInfo{
+		trackInfos: []*livekit.TrackInfo{{Sid: "TR_migrated", Type: livekit.TrackType_VIDEO}},
+		migrated:   true,
+		createdAt:  time.Now(),
+	}
+	p.pendingTracksLock.Unlock()
+
+	// a close that is not a cancel, before the connection came up
+	require.NoError(t, p.Close(false, types.ParticipantCloseReasonJoinTimeout, false))
+
+	// each pending request is one failure and one sample, and the session start is recorded once
+	require.Equal(t, failures+3, promSum(t, "livekit_track_publish_counter", failureLabels))
+	require.Equal(t, failureSamples+3, promSum(t, "livekit_pubsub_outcome_ms", sampleLabels))
+	require.Equal(t, startSamples+1, promSum(t, "livekit_session_start_time_ms", nil))
+}
+
+// promSum adds the values of the counters, or the sample counts of the histograms, named name
+// whose labels include labels.
+func promSum(t *testing.T, name string, labels map[string]string) float64 {
+	mfs, err := promclient.DefaultGatherer.Gather()
+	require.NoError(t, err)
+	var sum float64
+	for _, mf := range mfs {
+		if mf.GetName() != name {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			matched := 0
+			for _, l := range m.GetLabel() {
+				if v, ok := labels[l.GetName()]; ok && v == l.GetValue() {
+					matched++
+				}
+			}
+			if matched != len(labels) {
+				continue
+			}
+			if h := m.GetHistogram(); h != nil {
+				sum += float64(h.GetSampleCount())
+			} else {
+				sum += m.GetCounter().GetValue()
+			}
+		}
+	}
+	return sum
 }
