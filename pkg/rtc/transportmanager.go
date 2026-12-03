@@ -101,6 +101,7 @@ type TransportManagerParams struct {
 	EnableDataTracks                  bool
 	ExcludeIPv6LocalCandidates        bool
 	EnableWarp                        bool
+	EnableDTLSPQC                     bool
 }
 
 type TransportManager struct {
@@ -175,6 +176,7 @@ func NewTransportManager(params TransportManagerParams) (*TransportManager, erro
 		EnableDataTracks:                  params.EnableDataTracks,
 		ExcludeIPv6LocalCandidates:        params.ExcludeIPv6LocalCandidates,
 		EnableWarp:                        params.EnableWarp,
+		EnableDTLSPQC:                     params.EnableDTLSPQC,
 	})
 	if err != nil {
 		return nil, err
@@ -204,6 +206,7 @@ func NewTransportManager(params TransportManagerParams) (*TransportManager, erro
 			EnableDataTracks:                  params.EnableDataTracks,
 			ExcludeIPv6LocalCandidates:        params.ExcludeIPv6LocalCandidates,
 			EnableWarp:                        params.EnableWarp,
+			EnableDTLSPQC:                     params.EnableDTLSPQC,
 		})
 		if err != nil {
 			return nil, err
