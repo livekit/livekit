@@ -16,6 +16,7 @@ package test
 
 import (
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -325,6 +326,60 @@ func closeNonRTCRoom(t *testing.T) {
 		Room: testRoom,
 	})
 	require.NoError(t, err)
+}
+
+// with auto create off, joins racing DeleteRoom, and joins after it, must not bring the room back
+func scenarioJoinRacingDeleteRoom(t *testing.T, ports ...int) {
+	for round := range 5 {
+		roomName := fmt.Sprintf("delete-race-%d", round)
+		_, err := roomClient.CreateRoom(contextWithToken(createRoomToken()), &livekit.CreateRoomRequest{Name: roomName})
+		require.NoError(t, err)
+
+		var deleted atomic.Bool
+		var joinedAfterDelete atomic.Int32
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		for j := range 3 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for n := 0; ; n++ {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					afterDelete := deleted.Load()
+					conn, err := testclient.NewWebSocketConn(
+						fmt.Sprintf("ws://localhost:%d", ports[(j+n)%len(ports)]),
+						joinToken(roomName, fmt.Sprintf("racer-%d-%d", j, n), nil),
+						nil,
+					)
+					if err != nil {
+						continue
+					}
+					if afterDelete {
+						joinedAfterDelete.Inc()
+					}
+					_ = conn.Close()
+				}
+			}()
+		}
+
+		time.Sleep(100 * time.Millisecond)
+		_, err = roomClient.DeleteRoom(contextWithToken(createRoomToken()), &livekit.DeleteRoomRequest{Room: roomName})
+		require.NoError(t, err)
+		deleted.Store(true)
+		time.Sleep(300 * time.Millisecond)
+		close(stop)
+		wg.Wait()
+
+		time.Sleep(time.Second)
+		res, err := roomClient.ListRooms(contextWithToken(listRoomToken()), &livekit.ListRoomsRequest{Names: []string{roomName}})
+		require.NoError(t, err)
+		require.Zero(t, joinedAfterDelete.Load(), "round %d: joins after DeleteRoom were accepted", round)
+		require.Empty(t, res.Rooms, "round %d: the deleted room came back", round)
+	}
 }
 
 func publishTracksForClients(t *testing.T, clients ...*testclient.RTCClient) []testclient.TrackWriter {

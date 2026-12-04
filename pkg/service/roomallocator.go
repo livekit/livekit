@@ -72,6 +72,9 @@ func (r *StandardRoomAllocator) CreateRoom(ctx context.Context, req *livekit.Cre
 	var created bool
 	rm, internal, err := r.roomStore.LoadRoom(ctx, livekit.RoomName(req.Name), true)
 	if errors.Is(err, ErrRoomNotFound) {
+		if !isExplicit && !r.AutoCreateEnabled(ctx) {
+			return nil, nil, nil, false, ErrRoomNotFound
+		}
 		created = true
 		now := time.Now()
 		rm = &livekit.Room{
