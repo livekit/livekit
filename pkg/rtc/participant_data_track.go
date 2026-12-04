@@ -218,12 +218,23 @@ func (p *ParticipantImpl) maybeRevokeDataTrackSubscriptions() {
 }
 
 func (p *ParticipantImpl) GetNextSubscribedDataTrackHandle() uint16 {
+	subscribedDataTracks := p.SubscriptionManager.GetSubscribedDataTracks()
+	inUse := make(map[uint16]struct{}, len(subscribedDataTracks))
+	for _, dataDownTrack := range subscribedDataTracks {
+		inUse[dataDownTrack.Handle()] = struct{}{}
+	}
+
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
-	p.nextSubscribedDataTrackHandle++
-	if p.nextSubscribedDataTrackHandle == 0 {
+	for range 65535 {
 		p.nextSubscribedDataTrackHandle++
+		if p.nextSubscribedDataTrackHandle == 0 {
+			p.nextSubscribedDataTrackHandle++
+		}
+		if _, ok := inUse[p.nextSubscribedDataTrackHandle]; !ok {
+			break
+		}
 	}
 
 	return p.nextSubscribedDataTrackHandle
