@@ -16,6 +16,7 @@ package rtc
 
 import (
 	"fmt"
+	"net"
 	"regexp"
 	"runtime"
 	"slices"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/pion/sdp/v3"
 	"github.com/pion/webrtc/v4"
+	promclient "github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"github.com/twitchtv/twirp"
 	"go.uber.org/atomic"
@@ -47,6 +49,7 @@ import (
 	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/routing"
 	"github.com/livekit/livekit-server/pkg/routing/routingfakes"
+	rtcsignalling "github.com/livekit/livekit-server/pkg/rtc/signalling"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/rtc/types/typesfakes"
 	"github.com/livekit/livekit-server/pkg/testutils"
@@ -116,9 +119,30 @@ func TestPublishCodecFallbackSkipsRTX(t *testing.T) {
 	})
 }
 
+func TestSupportsTransceiverReuse(t *testing.T) {
+	// Browser / Os values are what the server's user agent parser sets for desktop Safari
+	safari := &livekit.ClientInfo{Browser: "Safari", Os: "Mac OS X"}
+	track := &typesfakes.FakeMediaTrack{}
+
+	// a one shot client, i. e. WHIP, cannot negotiate again, so the transceivers of its offer are
+	// the only place for a subscribed track, also on a client that does not re-use otherwise
+	t.Run("one shot signalling re-uses on Safari", func(t *testing.T) {
+		p := newParticipantForTestWithOpts("test", &participantOpts{clientInfo: safari, oneShot: true})
+		require.True(t, p.SupportsTransceiverReuse(track))
+	})
+
+	t.Run("regular signalling does not re-use on Safari", func(t *testing.T) {
+		p := newParticipantForTestWithOpts("test", &participantOpts{clientInfo: safari})
+		require.False(t, p.SupportsTransceiverReuse(track))
+	})
+}
+
 func TestSupportsMoving(t *testing.T) {
 	t.Run("current protocol version", func(t *testing.T) {
-		p := newParticipantForTestWithOpts("test", &participantOpts{protocolVersion: types.CurrentProtocol})
+		p := newParticipantForTestWithOpts("test", &participantOpts{
+			protocolVersion: types.CurrentProtocol,
+			clientInfo:      &livekit.ClientInfo{},
+		})
 		require.NoError(t, p.SupportsMoving())
 	})
 
@@ -589,7 +613,7 @@ func TestRecentlyDisconnectedKeepsUpdateOrder(t *testing.T) {
 		}}))
 	}
 
-	disconnected := p.GetRecentlyDisconnectedParticipants()
+	disconnected := p.GetRecentlyDisconnectedParticipants(0)
 	require.Len(t, disconnected, 1)
 	require.Equal(t, "PA_127", disconnected[0].Sid)
 
@@ -602,9 +626,47 @@ func TestRecentlyDisconnectedKeepsUpdateOrder(t *testing.T) {
 		State:    livekit.ParticipantInfo_ACTIVE,
 	}}))
 
-	disconnected = p.GetRecentlyDisconnectedParticipants()
+	disconnected = p.GetRecentlyDisconnectedParticipants(0)
 	require.Len(t, disconnected, 1)
 	require.Equal(t, "PA_127", disconnected[0].Sid)
+}
+
+func TestRecentlyDisconnectedSinceLastPong(t *testing.T) {
+	p := newParticipantForTest("test")
+
+	require.NoError(t, p.SendParticipantUpdate([]*livekit.ParticipantInfo{{
+		Sid:      "PA_before",
+		Identity: "before",
+		Version:  1,
+		State:    livekit.ParticipantInfo_DISCONNECTED,
+	}}))
+
+	// the disconnect is 10 seconds old when requests buffered by the offline client
+	// arrive and move last signal receive time to just before the resume
+	p.updateLock.Lock()
+	info, _ := p.updateCache.Peek("PA_before")
+	info.updatedAt = info.updatedAt.Add(-10 * time.Second)
+	p.updateCache.Add("PA_before", info)
+	p.updateLock.Unlock()
+	p.UpdateLastSeenSignal()
+
+	require.Empty(t, p.GetRecentlyDisconnectedParticipants(0))
+
+	// the client processed its last pong 500 ms after the disconnect, which is within the look back
+	disconnected := p.GetRecentlyDisconnectedParticipants(info.updatedAt.Add(500 * time.Millisecond).UnixMilli())
+	require.Len(t, disconnected, 1)
+	require.Equal(t, "PA_before", disconnected[0].Sid)
+
+	// a last pong time later than last signal receive time does not shorten the look back
+	require.NoError(t, p.SendParticipantUpdate([]*livekit.ParticipantInfo{{
+		Sid:      "PA_now",
+		Identity: "now",
+		Version:  1,
+		State:    livekit.ParticipantInfo_DISCONNECTED,
+	}}))
+	disconnected = p.GetRecentlyDisconnectedParticipants(time.Now().Add(time.Minute).UnixMilli())
+	require.Len(t, disconnected, 1)
+	require.Equal(t, "PA_now", disconnected[0].Sid)
 }
 
 // after disconnection, things should continue to function and not panic
@@ -651,6 +713,38 @@ func TestCloseDone(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("close not done after its callbacks finished")
 	}
+}
+
+func TestCheckMetadataLimitsLKAttributes(t *testing.T) {
+	p := newParticipantForTest("test")
+	p.params.LimitConfig = config.LimitConfig{MaxAttributesSize: 5, MaxLKAttributesSize: 10}
+
+	require.NoError(t, p.checkMetadataLimits("", "", map[string]string{"k": "vvvv", "lk.k": "vvvvvv"}))
+
+	err := p.checkMetadataLimits("", "", map[string]string{"lk.k": "vvvvvvv"})
+	require.Equal(t, errLKAttributesExceedsLimits, err)
+	require.ErrorIs(t, err, rtcsignalling.ErrAttributesExceedsLimits)
+}
+
+func TestUpdateMetadataChecksMergedAttributes(t *testing.T) {
+	p := newParticipantForTest("test")
+	p.params.LimitConfig = config.LimitConfig{MaxAttributesSize: 5, MaxLKAttributesSize: 10}
+
+	// each update fits the lk. limit alone, but the stored total would not
+	require.NoError(t, p.UpdateMetadata(&livekit.UpdateParticipantMetadata{Attributes: map[string]string{"lk.a": "vvvv"}}, true))
+	err := p.UpdateMetadata(&livekit.UpdateParticipantMetadata{Attributes: map[string]string{"lk.b": "vvvv"}}, true)
+	require.ErrorIs(t, err, rtcsignalling.ErrAttributesExceedsLimits)
+	require.Equal(t, map[string]string{"lk.a": "vvvv"}, p.ClaimGrants().Attributes)
+
+	// replacing a key counts its new value only, and an empty value deletes the key
+	require.NoError(t, p.UpdateMetadata(&livekit.UpdateParticipantMetadata{Attributes: map[string]string{"lk.a": "vvvvvv"}}, true))
+	require.NoError(t, p.UpdateMetadata(&livekit.UpdateParticipantMetadata{Attributes: map[string]string{"lk.a": "", "lk.b": "vvvvvv"}}, true))
+	require.Equal(t, map[string]string{"lk.b": "vvvvvv"}, p.ClaimGrants().Attributes)
+
+	// customer attributes accumulate against their own limit the same way
+	require.NoError(t, p.UpdateMetadata(&livekit.UpdateParticipantMetadata{Attributes: map[string]string{"a": "vv"}}, true))
+	err = p.UpdateMetadata(&livekit.UpdateParticipantMetadata{Attributes: map[string]string{"b": "vv"}}, true)
+	require.Equal(t, rtcsignalling.ErrAttributesExceedsLimits, err)
 }
 
 func TestCorrectJoinedAt(t *testing.T) {
@@ -1522,6 +1616,49 @@ func TestUnsequencedReliableDataBufferedWhileJoining(t *testing.T) {
 	})
 }
 
+type denySequence uint32
+
+func (s denySequence) CanReceiveDataPacket(_ *auth.ClaimGrants, dp *livekit.DataPacket) bool {
+	return dp.Sequence != uint32(s)
+}
+
+type requireMetricsGrant struct{}
+
+func (requireMetricsGrant) CanReceiveDataPacket(grants *auth.ClaimGrants, _ *livekit.DataPacket) bool {
+	return grants.Video.GetCanSubscribeMetrics()
+}
+
+func TestReceiveFilterSeesPermissionUpdates(t *testing.T) {
+	p := newParticipantForTest("receiver")
+	p.params.ReceiveFilter = requireMetricsGrant{}
+	granted := p.ClaimGrants().Video.ToPermission()
+	granted.CanSubscribeMetrics = true
+	revoked := p.ClaimGrants().Video.ToPermission()
+	revoked.CanSubscribeMetrics = false
+
+	require.True(t, p.SetPermission(granted))
+	require.True(t, p.CanReceiveDataPacket(&livekit.DataPacket{}))
+	require.True(t, p.SetPermission(revoked))
+	require.False(t, p.CanReceiveDataPacket(&livekit.DataPacket{}))
+}
+
+func TestJoiningReplaySkipsPacketsTheReceiveFilterDenies(t *testing.T) {
+	const sender = livekit.ParticipantID("PA_sender")
+	var cached []*types.DataMessageCache
+	for seq := uint32(1); seq <= 2; seq++ {
+		data, err := proto.Marshal(&livekit.DataPacket{Sequence: seq})
+		require.NoError(t, err)
+		cached = append(cached, &types.DataMessageCache{SenderID: sender, Seq: seq, Data: data})
+	}
+	p := newParticipantForTest("joiner")
+	p.params.ReceiveFilter = denySequence(2)
+	p.params.ParticipantHelper.(*typesfakes.FakeLocalParticipantHelper).GetCachedReliableDataMessageReturns(cached)
+
+	p.replayJoiningReliableMessages()
+
+	require.Equal(t, uint32(1), p.reliableDataInfo.joiningMessageLastWrittenSeqs[sender])
+}
+
 func TestMigratingInParticipantWaitsForReconnectResponse(t *testing.T) {
 	// a migrating in participant resumes on a ReconnectResponse, the client takes it only
 	// as the first message on the resumed signal connection, so everything else waits
@@ -1539,9 +1676,9 @@ func TestMigratingInParticipantWaitsForReconnectResponse(t *testing.T) {
 		require.False(t, p.IsReady())
 
 		require.NoError(t, p.HandleReconnectAndSendResponse(
-			livekit.ReconnectReason_RR_UNKNOWN,
 			&livekit.ReconnectResponse{LastMessageSeq: 21},
 			nil,
+			0,
 		))
 		require.True(t, p.IsReady())
 
@@ -1565,9 +1702,9 @@ func TestMigratingInParticipantWaitsForReconnectResponse(t *testing.T) {
 		require.Zero(t, sink.WriteMessageCallCount())
 
 		require.NoError(t, p.HandleReconnectAndSendResponse(
-			livekit.ReconnectReason_RR_UNKNOWN,
 			&livekit.ReconnectResponse{},
 			nil,
+			0,
 		))
 
 		require.Equal(t, 2, sink.WriteMessageCallCount())
@@ -1588,9 +1725,9 @@ func TestMigratingInParticipantWaitsForReconnectResponse(t *testing.T) {
 		sink := p.params.Sink.(*routingfakes.FakeMessageSink)
 
 		require.NoError(t, p.HandleReconnectAndSendResponse(
-			livekit.ReconnectReason_RR_UNKNOWN,
 			&livekit.ReconnectResponse{},
 			nil,
+			0,
 		))
 		require.True(t, p.IsReady())
 		require.Zero(t, sink.WriteMessageCallCount())
@@ -1629,9 +1766,9 @@ func TestResumedParticipantWaitsForReconnectResponse(t *testing.T) {
 		require.Zero(t, sink.WriteMessageCallCount())
 
 		require.NoError(t, p.HandleReconnectAndSendResponse(
-			livekit.ReconnectReason_RR_SIGNAL_DISCONNECTED,
 			&livekit.ReconnectResponse{LastMessageSeq: 7},
 			nil,
+			0,
 		))
 
 		require.Equal(t, 2, sink.WriteMessageCallCount())
@@ -1666,9 +1803,9 @@ func TestResumedParticipantWaitsForReconnectResponse(t *testing.T) {
 		p, sink := newResumedParticipant("1.6.2")
 
 		require.NoError(t, p.HandleReconnectAndSendResponse(
-			livekit.ReconnectReason_RR_SIGNAL_DISCONNECTED,
 			&livekit.ReconnectResponse{},
 			nil,
+			0,
 		))
 		require.Zero(t, sink.WriteMessageCallCount())
 
@@ -1715,12 +1852,91 @@ func TestLeaveJoinSession(t *testing.T) {
 	require.Equal(t, 1, tl.OnTrackPublishedCallCount())
 	_, _, _, shouldSend = tl.OnTrackPublishedArgsForCall(0)
 	require.True(t, shouldSend)
+	// each re-report pairs with a publish request that sends no event
+	require.Equal(t, 1, tl.OnTrackPublishRequestedCallCount())
+	_, _, _, shouldSend = tl.OnTrackPublishRequestedArgsForCall(0)
+	require.False(t, shouldSend)
 
 	// nil callbacks are fine
 	p.LeaveSession(nil)
 	p.JoinSession(nil)
 	require.Equal(t, 2, tl.OnTrackUnpublishedCallCount())
 	require.Equal(t, 2, tl.OnTrackPublishedCallCount())
+	require.Equal(t, 2, tl.OnTrackPublishRequestedCallCount())
+}
+
+func TestReleasePendingTrackOnUnknownCodec(t *testing.T) {
+	p := newParticipantForTestWithOpts("test", &participantOpts{protocolVersion: 7})
+	sink := p.params.Sink.(*routingfakes.FakeMessageSink)
+
+	camera := p.addPendingTrack(&livekit.AddTrackRequest{Cid: "camera", Name: "camera", Type: livekit.TrackType_VIDEO})
+	require.NotNil(t, camera)
+	p.pendingTracks["camera"].trackInfos[0].Codecs = []*livekit.SimulcastCodecInfo{
+		{MimeType: mime.MimeTypeH264.String(), Cid: "camera"},
+		{MimeType: mime.MimeTypeVP8.String(), Cid: "camera-backup"},
+	}
+
+	// the webrtc track id differs from the signal cid, the camera is the only pending video track to match by type
+	p.pendingTracksLock.Lock()
+	_, ti, _, _, _ := p.getPendingTrack("webrtc-camera", livekit.TrackType_VIDEO, true)
+	p.pendingTracksLock.Unlock()
+	require.NotNil(t, ti)
+	require.Equal(t, camera.Sid, ti.Sid)
+
+	screen := p.addPendingTrack(&livekit.AddTrackRequest{Cid: "screen", Name: "screen", Type: livekit.TrackType_VIDEO})
+	require.NotNil(t, screen)
+
+	p.pendingTracksLock.Lock()
+	// a codec the track lists keeps it pending
+	require.False(t, p.releasePendingTrackOnUnknownCodecLocked("camera", ti, "webrtc-camera", mime.MimeTypeVP8.String()))
+	require.NotNil(t, p.pendingTracks["camera"])
+
+	// a codec the track does not list releases it, counts a failed publish and tells the client
+	failures := promSum(t, "livekit_track_publish_counter", map[string]string{"kind": "VIDEO", "state": "failure"})
+	failureSamples := promSum(t, "livekit_pubsub_outcome_ms", map[string]string{"direction": "publish", "type": "VIDEO", "outcome": "failure"})
+	written := sink.WriteMessageCallCount()
+	require.True(t, p.releasePendingTrackOnUnknownCodecLocked("camera", ti, "webrtc-camera", mime.MimeTypeH265.String()))
+	require.Equal(t, failures+1, promSum(t, "livekit_track_publish_counter", map[string]string{"kind": "VIDEO", "state": "failure"}))
+	require.Equal(t, failureSamples+1, promSum(t, "livekit_pubsub_outcome_ms", map[string]string{"direction": "publish", "type": "VIDEO", "outcome": "failure"}))
+	require.Nil(t, p.pendingTracks["camera"])
+	require.Equal(t, written+1, sink.WriteMessageCallCount())
+	res := sink.WriteMessageArgsForCall(written).(*livekit.SignalResponse)
+	require.Equal(t, camera.Sid, res.GetTrackUnpublished().GetTrackSid())
+
+	// a later layer of the same webrtc track does not claim the screen share
+	_, ti, _, _, _ = p.getPendingTrack("webrtc-camera", livekit.TrackType_VIDEO, true)
+	require.Nil(t, ti)
+	require.NotNil(t, p.pendingTracks["screen"])
+	p.pendingTracksLock.Unlock()
+
+	// a corrected publish of the camera clears the webrtc track id too, so its media on the reused transceiver matches it
+	republished := p.addPendingTrack(&livekit.AddTrackRequest{Cid: "camera", Name: "camera", Type: livekit.TrackType_VIDEO})
+	require.NotNil(t, republished)
+	p.pendingTracksLock.Lock()
+	_, ti, _, _, _ = p.getPendingTrack("webrtc-camera", livekit.TrackType_VIDEO, true)
+	p.pendingTracksLock.Unlock()
+	// a released id returns nil before any matching, so a match shows the id was cleared
+	require.NotNil(t, ti)
+}
+
+func TestKeepPendingTrackWithQueuedReplacementOnUnknownCodec(t *testing.T) {
+	p := newParticipantForTestWithOpts("test", &participantOpts{protocolVersion: 7})
+
+	camera := p.addPendingTrack(&livekit.AddTrackRequest{Cid: "camera", Name: "camera", Type: livekit.TrackType_VIDEO})
+	require.NotNil(t, camera)
+	p.pendingTracks["camera"].trackInfos[0].Codecs = []*livekit.SimulcastCodecInfo{
+		{MimeType: mime.MimeTypeH264.String(), Cid: "camera"},
+	}
+	// a second request for the same cid is queued behind the pending one
+	require.Nil(t, p.addPendingTrack(&livekit.AddTrackRequest{Cid: "camera", Name: "camera", Type: livekit.TrackType_VIDEO}))
+	require.Len(t, p.pendingTracks["camera"].trackInfos, 2)
+
+	p.pendingTracksLock.Lock()
+	defer p.pendingTracksLock.Unlock()
+	ti := p.pendingTracks["camera"].trackInfos[0]
+	require.False(t, p.releasePendingTrackOnUnknownCodecLocked("camera", ti, "webrtc-camera", mime.MimeTypeH265.String()))
+	require.Len(t, p.pendingTracks["camera"].trackInfos, 2)
+	require.False(t, p.isReleasedTrackCidLocked("webrtc-camera"))
 }
 
 const (
@@ -2035,4 +2251,293 @@ func TestPerformRpcForwardedResponseTimeout(t *testing.T) {
 			require.Equal(t, c.expected, dp.GetRpcRequest().GetResponseTimeoutMs())
 		})
 	}
+}
+
+func TestICEConfigChangedReportsOnlyLearned(t *testing.T) {
+	p := newParticipantForTest("test")
+	defer p.Close(false, types.ParticipantCloseReasonNone, false)
+
+	var reported []*livekit.ICEConfig
+	p.OnICEConfigChanged(func(_ types.LocalParticipant, iceConfig *livekit.ICEConfig) {
+		reported = append(reported, iceConfig)
+	})
+
+	tls := &livekit.ICEConfig{PreferenceSubscriber: livekit.ICECandidateType_ICT_TLS, PreferencePublisher: livekit.ICECandidateType_ICT_TLS}
+	p.SetICEConfig(tls)
+	require.Empty(t, reported, "explicit config must not be reported as learned")
+	require.Equal(t, livekit.ClientConfigSetting_ENABLED, p.GetClientConfiguration().GetForceRelay())
+
+	tcp := &livekit.ICEConfig{PreferenceSubscriber: livekit.ICECandidateType_ICT_TCP, PreferencePublisher: livekit.ICECandidateType_ICT_TCP}
+	p.TransportManager.configureICE(tcp, false)
+	require.Len(t, reported, 1)
+	require.True(t, proto.Equal(tcp, reported[0]))
+	require.Equal(t, livekit.ClientConfigSetting_UNSET, p.GetClientConfiguration().GetForceRelay())
+
+	// a simulated transport that the node does not offer is not kept for the rejoin
+	p.SimulateICEFallback(tls)
+	require.True(t, proto.Equal(tls, p.GetICEConfig()))
+	p.SimulateICEFallback(tcp)
+	require.True(t, proto.Equal(tcp, p.GetICEConfig()))
+	require.Len(t, reported, 1)
+
+	// the client rejoins after the simulate, so its config is kept like a learned fallback
+	p.params.TURNSEnabled = true
+	p.SimulateICEFallback(tls)
+	require.Len(t, reported, 2)
+	require.True(t, proto.Equal(tls, reported[1]))
+	require.Equal(t, livekit.ClientConfigSetting_ENABLED, p.GetClientConfiguration().GetForceRelay())
+
+	p.params.Config.TCPMuxListener = &net.TCPListener{}
+	p.SimulateICEFallback(tcp)
+	require.Len(t, reported, 3)
+	require.True(t, proto.Equal(tcp, reported[2]))
+
+	// a config equal to the current one is reported too, the cache can be empty
+	p.SimulateICEFallback(tcp)
+	require.Len(t, reported, 4)
+
+	// no preference and an unknown value do not replace a cached fallback
+	p.SimulateICEFallback(&livekit.ICEConfig{})
+	p.SimulateICEFallback(&livekit.ICEConfig{PreferenceSubscriber: 99, PreferencePublisher: 99})
+	require.Len(t, reported, 4)
+}
+
+func TestDisconnectTimerWaitsForMigrationOut(t *testing.T) {
+	const cleanupDuration = 20 * time.Millisecond
+
+	setup := func(t *testing.T) (*ParticipantImpl, *typesfakes.FakeLocalParticipantHelper) {
+		p := newParticipantForTest("test")
+		t.Cleanup(func() { _ = p.Close(false, types.ParticipantCloseReasonNone, false) })
+		helper := p.params.ParticipantHelper.(*typesfakes.FakeLocalParticipantHelper)
+		helper.IsMigratingOutReturns(true)
+		return p, helper
+	}
+	// the wait spans more than one timer period
+	requireWaiting := func(t *testing.T, p *ParticipantImpl, helper *typesfakes.FakeLocalParticipantHelper) {
+		require.Eventually(t, func() bool { return helper.IsMigratingOutCallCount() >= 3 }, time.Second, 5*time.Millisecond)
+		require.False(t, p.IsClosed())
+	}
+	requireDisconnected := func(t *testing.T, p *ParticipantImpl) {
+		require.Eventually(t, func() bool {
+			return p.CloseReason() == types.ParticipantCloseReasonPeerConnectionDisconnected
+		}, time.Second, 5*time.Millisecond)
+	}
+
+	t.Run("no migration out closes after the cleanup duration", func(t *testing.T) {
+		p, helper := setup(t)
+		helper.IsMigratingOutReturns(false)
+
+		p.setupDisconnectTimer(cleanupDuration, time.Minute, disconnectExpiry(p))
+		requireDisconnected(t, p)
+	})
+
+	t.Run("closes when the migration out ends without a close", func(t *testing.T) {
+		p, helper := setup(t)
+
+		p.setupDisconnectTimer(cleanupDuration, time.Minute, disconnectExpiry(p))
+		requireWaiting(t, p, helper)
+
+		helper.IsMigratingOutReturns(false)
+		requireDisconnected(t, p)
+	})
+
+	t.Run("closes when the migration out outlasts the longest wait", func(t *testing.T) {
+		p, helper := setup(t)
+
+		p.setupDisconnectTimer(cleanupDuration, 5*cleanupDuration, disconnectExpiry(p))
+		requireDisconnected(t, p)
+		require.GreaterOrEqual(t, helper.IsMigratingOutCallCount(), 2)
+	})
+
+	t.Run("a cleared timer stays cleared", func(t *testing.T) {
+		p, helper := setup(t)
+
+		p.setupDisconnectTimer(cleanupDuration, time.Minute, disconnectExpiry(p))
+		requireWaiting(t, p, helper)
+
+		p.clearDisconnectTimer()
+		helper.IsMigratingOutReturns(false)
+		time.Sleep(5 * cleanupDuration)
+		require.False(t, p.IsClosed())
+	})
+
+	t.Run("a timer cleared during the migration check stays cleared", func(t *testing.T) {
+		p, helper := setup(t)
+		checking := make(chan struct{})
+		cleared := make(chan struct{})
+		helper.IsMigratingOutCalls(func(types.LocalParticipant) bool {
+			close(checking)
+			<-cleared
+			return false
+		})
+
+		p.setupDisconnectTimer(cleanupDuration, time.Minute, disconnectExpiry(p))
+		<-checking
+		p.clearDisconnectTimer()
+		close(cleared)
+
+		time.Sleep(5 * cleanupDuration)
+		require.False(t, p.IsClosed())
+	})
+
+	t.Run("a running timer keeps its longest wait and expiry", func(t *testing.T) {
+		p, _ := setup(t)
+
+		p.setupDisconnectTimer(cleanupDuration, 5*cleanupDuration, disconnectExpiry(p))
+		p.setupDisconnectTimer(cleanupDuration, time.Minute, func() {
+			_ = p.Close(true, types.ParticipantCloseReasonNegotiateFailed, false)
+		})
+		requireDisconnected(t, p)
+	})
+}
+
+func TestNegotiationFailedWhileMigratingOut(t *testing.T) {
+	setup := func(t *testing.T, migratingOut bool) (*ParticipantImpl, *typesfakes.FakeLocalParticipantHelper) {
+		p := newParticipantForTestWithOpts("test", &participantOpts{
+			protocolVersion: types.CurrentProtocol,
+			clientInfo:      &livekit.ClientInfo{},
+		})
+		t.Cleanup(func() { _ = p.Close(false, types.ParticipantCloseReasonNone, false) })
+		helper := p.params.ParticipantHelper.(*typesfakes.FakeLocalParticipantHelper)
+		helper.IsMigratingOutReturns(migratingOut)
+		return p, helper
+	}
+	disconnectTimer := func(p *ParticipantImpl) *time.Timer {
+		p.lock.RLock()
+		defer p.lock.RUnlock()
+		return p.disconnectTimer
+	}
+	requireReconnectLeave := func(t *testing.T, sink *routingfakes.FakeMessageSink) {
+		var leave *livekit.LeaveRequest
+		for i := range sink.WriteMessageCallCount() {
+			if res, ok := sink.WriteMessageArgsForCall(i).(*livekit.SignalResponse); ok && res.GetLeave() != nil {
+				leave = res.GetLeave()
+			}
+		}
+		require.NotNil(t, leave)
+		require.Equal(t, livekit.LeaveRequest_RECONNECT, leave.Action)
+	}
+
+	t.Run("no migration out issues a full reconnect", func(t *testing.T) {
+		p, _ := setup(t, false)
+
+		p.onAnyTransportNegotiationFailed()
+		require.Equal(t, types.ParticipantCloseReasonNegotiateFailed, p.CloseReason())
+		requireReconnectLeave(t, p.params.Sink.(*routingfakes.FakeMessageSink))
+	})
+
+	t.Run("a migration out that ends without a close issues a full reconnect", func(t *testing.T) {
+		p, helper := setup(t, true)
+		// the migration out detaches the signal connection
+		p.CloseSignalConnection(types.SignallingCloseReasonMigration)
+
+		p.onAnyTransportNegotiationFailed()
+		require.False(t, p.IsClosed())
+		require.NotNil(t, disconnectTimer(p))
+
+		// the client signals this node again and the migration out ends
+		sink := &routingfakes.FakeMessageSink{}
+		p.SwapResponseSink(sink, types.SignallingCloseReasonUnknown)
+		helper.IsMigratingOutReturns(false)
+		require.Eventually(t, func() bool {
+			return p.CloseReason() == types.ParticipantCloseReasonNegotiateFailed
+		}, 2*disconnectCleanupDuration, 50*time.Millisecond)
+		requireReconnectLeave(t, sink)
+	})
+
+	t.Run("a migration out keeps a running disconnect timer", func(t *testing.T) {
+		p, helper := setup(t, true)
+		p.setupDisconnectTimer(20*time.Millisecond, time.Minute, disconnectExpiry(p))
+		timer := disconnectTimer(p)
+
+		p.onAnyTransportNegotiationFailed()
+		require.False(t, p.IsClosed())
+		require.Same(t, timer, disconnectTimer(p))
+
+		helper.IsMigratingOutReturns(false)
+		require.Eventually(t, func() bool {
+			return p.CloseReason() == types.ParticipantCloseReasonPeerConnectionDisconnected
+		}, time.Second, 5*time.Millisecond)
+	})
+}
+
+func disconnectExpiry(p *ParticipantImpl) func() {
+	return func() {
+		_ = p.Close(true, types.ParticipantCloseReasonPeerConnectionDisconnected, false)
+	}
+}
+
+func TestMigrationTimerShutsDownPublisherICE(t *testing.T) {
+	p := newParticipantForTestWithOpts("test", &participantOpts{publisher: true})
+	defer p.Close(false, types.ParticipantCloseReasonClientRequestLeave, false)
+
+	p.NotifyMigration()
+
+	publisher, subscriber := p.TransportManager.publisher, p.TransportManager.subscriber
+	require.False(t, publisher.iceShutdown.Load())
+	require.Eventually(t, func() bool {
+		return publisher.iceShutdown.Load() && subscriber.isClosed.Load()
+	}, migrationWaitDuration+2*time.Second, 50*time.Millisecond)
+	require.False(t, publisher.isClosed.Load())
+}
+
+func TestCloseRecordsUnfinishedPublishesAndSessionStart(t *testing.T) {
+	p := newParticipantForTest("close-unfinished")
+	failureLabels := map[string]string{"kind": "VIDEO", "state": "failure"}
+	sampleLabels := map[string]string{"direction": "publish", "type": "VIDEO", "outcome": "failure"}
+	failures := promSum(t, "livekit_track_publish_counter", failureLabels)
+	failureSamples := promSum(t, "livekit_pubsub_outcome_ms", sampleLabels)
+	startSamples := promSum(t, "livekit_session_start_time_ms", nil)
+	legacyLabels := map[string]string{"direction": "publish", "type": "VIDEO"}
+	legacySamples := promSum(t, "livekit_pubsubtime_ms", legacyLabels)
+
+	// a pending camera with a queued request behind it, and a migrated track that never published again
+	require.NotNil(t, p.addPendingTrack(&livekit.AddTrackRequest{Cid: "camera", Name: "camera", Type: livekit.TrackType_VIDEO}))
+	require.Nil(t, p.addPendingTrack(&livekit.AddTrackRequest{Cid: "camera", Name: "camera", Type: livekit.TrackType_VIDEO}))
+	p.pendingTracksLock.Lock()
+	p.pendingTracks["migrated"] = &pendingTrackInfo{
+		trackInfos: []*livekit.TrackInfo{{Sid: "TR_migrated", Type: livekit.TrackType_VIDEO}},
+		migrated:   true,
+		createdAt:  time.Now(),
+	}
+	p.pendingTracksLock.Unlock()
+
+	// a close that is not a cancel, before the connection came up
+	require.NoError(t, p.Close(false, types.ParticipantCloseReasonJoinTimeout, false))
+
+	// each pending request is one failure and one sample, and the session start is recorded once
+	require.Equal(t, failures+3, promSum(t, "livekit_track_publish_counter", failureLabels))
+	require.Equal(t, failureSamples+3, promSum(t, "livekit_pubsub_outcome_ms", sampleLabels))
+	require.Equal(t, startSamples+1, promSum(t, "livekit_session_start_time_ms", nil))
+	require.Equal(t, legacySamples+3, promSum(t, "livekit_pubsubtime_ms", legacyLabels))
+}
+
+// promSum adds the values of the counters, or the sample counts of the histograms, named name
+// whose labels include labels.
+func promSum(t *testing.T, name string, labels map[string]string) float64 {
+	mfs, err := promclient.DefaultGatherer.Gather()
+	require.NoError(t, err)
+	var sum float64
+	for _, mf := range mfs {
+		if mf.GetName() != name {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			matched := 0
+			for _, l := range m.GetLabel() {
+				if v, ok := labels[l.GetName()]; ok && v == l.GetValue() {
+					matched++
+				}
+			}
+			if matched != len(labels) {
+				continue
+			}
+			if h := m.GetHistogram(); h != nil {
+				sum += float64(h.GetSampleCount())
+			} else {
+				sum += m.GetCounter().GetValue()
+			}
+		}
+	}
+	return sum
 }

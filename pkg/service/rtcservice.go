@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -252,9 +253,13 @@ func (s *RTCService) validateInternal(
 
 		pi.AdaptiveStream = boolValue(r.FormValue("adaptive_stream"))
 		pi.DisableICELite = boolValue(r.FormValue("disable_ice_lite"))
+		if cp, ok := livekit.CandidateProtocol_value[strings.ToUpper(r.FormValue("candidate_protocol"))]; ok {
+			pi.CandidateProtocol = livekit.CandidateProtocol(cp)
+		}
 
 		reconnectReason, _ := strconv.Atoi(r.FormValue("reconnect_reason")) // 0 means unknown reason
 		pi.ReconnectReason = livekit.ReconnectReason(reconnectReason)
+		pi.LastPongTimestamp, _ = strconv.ParseInt(r.FormValue("last_pong_timestamp"), 10, 64) // 0 means not known
 
 		if pi.Reconnect {
 			pi.ID = livekit.ParticipantID(r.FormValue("sid"))
@@ -280,6 +285,9 @@ func (s *RTCService) validateInternal(
 
 		pi.AdaptiveStream = joinRequest.GetConnectionSettings().GetAdaptiveStream()
 		pi.DisableICELite = joinRequest.GetConnectionSettings().GetDisableIceLite()
+		if cp := joinRequest.GetConnectionSettings().GetCandidateProtocol(); livekit.CandidateProtocol_name[int32(cp)] != "" {
+			pi.CandidateProtocol = cp
+		}
 
 		if cs := joinRequest.GetConnectionSettings(); cs != nil && cs.SubscriberAllowPause != nil {
 			v := cs.GetSubscriberAllowPause()
@@ -291,6 +299,7 @@ func (s *RTCService) validateInternal(
 
 		pi.Reconnect = joinRequest.Reconnect
 		pi.ReconnectReason = joinRequest.ReconnectReason
+		pi.LastPongTimestamp = joinRequest.LastPongTimestamp
 		pi.ID = livekit.ParticipantID(joinRequest.ParticipantSid)
 	}
 
@@ -782,9 +791,9 @@ func (s *RTCService) startConnection(
 	return cr, initialResponse, nil
 }
 
-// stampJoinRequestTime sets when the server received a new user's join request.
+// stampJoinRequestTime sets when the server received a new participant's join request.
 func stampJoinRequestTime(pi *routing.ParticipantInit, at time.Time) {
-	if pi.Reconnect || pi.Grants.GetParticipantKind() != livekit.ParticipantInfo_STANDARD {
+	if pi.Reconnect {
 		return
 	}
 	if pi.Grants.Attributes == nil {

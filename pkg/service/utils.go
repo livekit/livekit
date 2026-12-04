@@ -24,6 +24,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -38,6 +39,7 @@ import (
 	"github.com/livekit/livekit-server/pkg/routing/selector"
 	"github.com/livekit/livekit-server/pkg/rtc"
 	"github.com/livekit/livekit-server/pkg/utils"
+	"github.com/livekit/protocol/agent"
 	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
@@ -424,7 +426,7 @@ func ValidateConnectRequest(
 	}
 
 	// after the publish suffix, so the identity checked is the one StartSession sees
-	if err := CheckConnectLimits(limitConfig, claims.Identity, res.roomName, claims); err != nil {
+	if err := CheckConnectLimits(lgr, limitConfig, claims.Identity, res.roomName, claims); err != nil {
 		return res, http.StatusBadRequest, err
 	}
 
@@ -459,11 +461,11 @@ func ValidateConnectRequest(
 	return res, http.StatusOK, nil
 }
 
-// CheckConnectLimits checks a join's identity, room name, participant name, metadata and
-// attributes against the configured limits. Every join path runs it: the signal connection,
+// CheckConnectLimits checks a join's identity, room name, participant name, metadata,
+// attributes and room configuration against the configured limits. Every join path runs it: the signal connection,
 // WHIP, and StartSession on the RTC node, which does not trust the caller's validation.
 // It is exported for servers that embed this package and run their own join paths.
-func CheckConnectLimits(limitConfig config.LimitConfig, identity string, roomName livekit.RoomName, grants *auth.ClaimGrants) error {
+func CheckConnectLimits(lgr logger.Logger, limitConfig config.LimitConfig, identity string, roomName livekit.RoomName, grants *auth.ClaimGrants) error {
 	if !limitConfig.CheckParticipantIdentityLength(identity) {
 		return fmt.Errorf("%w: max length %d", ErrParticipantIdentityExceedsLimits, limitConfig.MaxParticipantIdentityLength)
 	}
@@ -478,6 +480,40 @@ func CheckConnectLimits(limitConfig config.LimitConfig, identity string, roomNam
 	}
 	if !limitConfig.CheckAttributesSize(grants.Attributes) {
 		return fmt.Errorf("%w: max size %d", ErrAttributeExceedsLimits, limitConfig.MaxAttributesSize)
+	}
+	if !limitConfig.CheckLKAttributesSize(grants.Attributes) {
+		return fmt.Errorf("%w: lk. attributes max size %d", ErrAttributeExceedsLimits, limitConfig.MaxLKAttributesSize)
+	}
+	// the token's room configuration creates the room, so it gets the same limit checks as CreateRoom
+	if err := checkTokenRoomConfigLimits(limitConfig, grants.GetRoomConfiguration()); err != nil {
+		if !limitConfig.TokenRoomConfigLimitsWarnOnly {
+			return err
+		}
+		lgr.Warnw("token room configuration exceeds limits", err, "room", roomName, "participant", identity)
+	}
+	return nil
+}
+
+func checkTokenRoomConfigLimits(limitConfig config.LimitConfig, roomConfig *livekit.RoomConfiguration) error {
+	if roomConfig == nil {
+		return nil
+	}
+	if !limitConfig.CheckMetadataSize(roomConfig.Metadata) {
+		return fmt.Errorf("%w: max size %d", ErrMetadataExceedsLimits, limitConfig.MaxMetadataSize)
+	}
+	for _, ad := range roomConfig.Agents {
+		if !limitConfig.CheckMetadataSize(ad.GetMetadata()) {
+			return fmt.Errorf("%w: max size %d", ErrMetadataExceedsLimits, limitConfig.MaxMetadataSize)
+		}
+		if !limitConfig.CheckAttributesSize(ad.GetAttributes()) {
+			return fmt.Errorf("%w: max size %d", ErrAttributeExceedsLimits, limitConfig.MaxAttributesSize)
+		}
+		if !limitConfig.CheckLKAttributesSize(ad.GetAttributes()) {
+			return fmt.Errorf("%w: lk. attributes max size %d", ErrAttributeExceedsLimits, limitConfig.MaxLKAttributesSize)
+		}
+		if err := agent.ValidateThreadID(ad.GetThreadId()); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidAgentThreadID, err)
+		}
 	}
 	return nil
 }
@@ -496,4 +532,10 @@ func IsAgentWorkerPath(path string) bool {
 
 func IsAgentPath(path string) bool {
 	return strings.HasPrefix(path, "/agent")
+}
+
+const participantRevocationPrefix = "token_revocation"
+
+func GenRoomParticipantRevocationIdentifier(identity livekit.ParticipantIdentity, room livekit.RoomName) string {
+	return fmt.Sprintf("%s:room:%s:participant:%s", participantRevocationPrefix, url.QueryEscape(room.String()), url.QueryEscape(identity.String()))
 }
