@@ -154,6 +154,8 @@ func NewSubscribedTrack(params SubscribedTrackParams) (*SubscribedTrack, error) 
 		Pacer:              params.Subscriber.GetPacer(),
 		Trailer:            trailer,
 		StripPacketTrailer: stripPacketTrailer,
+		// a Go SDK egress muxes or decodes the stream, where a blank frame is a resolution change
+		DisableBlankVideoFrames: params.Subscriber.Kind() == livekit.ParticipantInfo_EGRESS && subClientInfo.isGo(),
 		Logger: LoggerWithTrack(
 			params.Subscriber.GetLogger().WithComponent(sutils.ComponentSub),
 			params.MediaTrack.ID(),
