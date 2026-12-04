@@ -237,6 +237,64 @@ func TestEgressStore(t *testing.T) {
 	require.Len(t, list, 0)
 }
 
+func TestCleanEndedEgressRoomNameWithSeparator(t *testing.T) {
+	ctx := context.Background()
+	rc := redisClient(t)
+	rs := service.NewRedisStore(rc)
+
+	endEgress := func(roomName string, endedAt time.Time) *livekit.EgressInfo {
+		info := &livekit.EgressInfo{
+			EgressId: guid.New(utils.EgressPrefix),
+			RoomId:   guid.New(utils.RoomPrefix),
+			RoomName: roomName,
+			Status:   livekit.EgressStatus_EGRESS_STARTING,
+		}
+		require.NoError(t, rs.StoreEgress(ctx, info))
+
+		info.Status = livekit.EgressStatus_EGRESS_COMPLETE
+		info.EndedAt = endedAt.UnixNano()
+		require.NoError(t, rs.UpdateEgress(ctx, info))
+
+		// tests share the Redis, and other tests list every egress
+		t.Cleanup(func() {
+			rc.HDel(context.Background(), service.EgressKey, info.EgressId)
+			rc.HDel(context.Background(), service.EndedEgressKey, info.EgressId)
+			rc.Del(context.Background(), service.RoomEgressPrefix+info.RoomName)
+		})
+		return info
+	}
+	requireCleaned := func(info *livekit.EgressInfo, cleaned bool) {
+		_, err := rs.LoadEgress(ctx, info.EgressId)
+		ended, herr := rc.HExists(ctx, service.EndedEgressKey, info.EgressId).Result()
+		require.NoError(t, herr)
+		inRoom, serr := rc.SIsMember(ctx, service.RoomEgressPrefix+info.RoomName, info.EgressId).Result()
+		require.NoError(t, serr)
+		if cleaned {
+			require.ErrorIs(t, err, service.ErrEgressNotFound, info.RoomName)
+		} else {
+			require.NoError(t, err, info.RoomName)
+		}
+		require.Equal(t, !cleaned, ended, info.RoomName)
+		require.Equal(t, !cleaned, inRoom, info.RoomName)
+	}
+
+	// the ended egress index stores "<room>|<endedAt>"
+	suffix := guid.New("")
+	old := time.Now().Add(-25 * time.Hour)
+	recent := time.Now().Add(-time.Hour)
+	oldSeparator := endEgress("egress|test|"+suffix, old)
+	oldPlain := endEgress("egress-test-"+suffix, old)
+	recentSeparator := endEgress("egress|recent|"+suffix, recent)
+	recentPlain := endEgress("egress-recent-"+suffix, recent)
+
+	require.NoError(t, rs.CleanEndedEgress())
+
+	requireCleaned(oldSeparator, true)
+	requireCleaned(oldPlain, true)
+	requireCleaned(recentSeparator, false)
+	requireCleaned(recentPlain, false)
+}
+
 func TestIngressStore(t *testing.T) {
 	ctx := context.Background()
 	rs := redisStore(t)
