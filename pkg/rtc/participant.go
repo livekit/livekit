@@ -3564,8 +3564,9 @@ func (p *ParticipantImpl) addPendingTrack(req *livekit.AddTrackRequest) *livekit
 			}
 
 			// Backup codecs are published lazily: their layers get indices only at
-			// publish (MediaTrackReceiver.UpdateCodecInfo), while the primary gets them
-			// at SDP time. A subscriber negotiating the backup before that maps its
+			// publish (from the backup's SDP, MediaTrackReceiver.UpdateCodecRids; or
+			// UpdateCodecInfo when the backup AddTrack carries layers), while the
+			// primary gets them at SDP time. A subscriber negotiating the backup before that maps its
 			// quality to a spatial index and back; with every index at 0 a 2-layer
 			// backup maps to OFF and is never requested from the publisher.
 			// Rid is left unset so SSRC mapping at publish is unchanged.

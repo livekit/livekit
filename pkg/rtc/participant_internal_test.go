@@ -1160,8 +1160,12 @@ func TestAddTrackBackupCodecLayersHaveSpatialIndex(t *testing.T) {
 	high := &livekit.VideoLayer{Quality: livekit.VideoQuality_HIGH, Width: 1280, Height: 720}
 
 	testCases := []struct {
-		name              string
-		layers            []*livekit.VideoLayer
+		name   string
+		layers []*livekit.VideoLayer
+		// backup layers in the request: nil = same as layers; backupNoLayers = none sent
+		// (livekit-client 2.22.3 behaviour, the server falls back to the request layers)
+		backup            []*livekit.VideoLayer
+		backupNoLayers    bool
 		wantSpatial       []int32
 		wantHighRoundTrip livekit.VideoQuality
 	}{
@@ -1183,6 +1187,35 @@ func TestAddTrackBackupCodecLayersHaveSpatialIndex(t *testing.T) {
 			wantSpatial:       []int32{0},
 			wantHighRoundTrip: livekit.VideoQuality_HIGH,
 		},
+		// primary and backup layers differ: the backup is indexed against its own layers
+		{
+			name:              "three-layer primary, two-layer backup",
+			layers:            []*livekit.VideoLayer{low, medium, high},
+			backup:            []*livekit.VideoLayer{low, medium},
+			wantSpatial:       []int32{0, 1},
+			wantHighRoundTrip: livekit.VideoQuality_MEDIUM,
+		},
+		{
+			name:              "two-layer primary, three-layer backup",
+			layers:            []*livekit.VideoLayer{low, medium},
+			backup:            []*livekit.VideoLayer{low, medium, high},
+			wantSpatial:       []int32{0, 1, 2},
+			wantHighRoundTrip: livekit.VideoQuality_HIGH,
+		},
+		{
+			name:              "three-layer primary, medium+high backup",
+			layers:            []*livekit.VideoLayer{low, medium, high},
+			backup:            []*livekit.VideoLayer{medium, high},
+			wantSpatial:       []int32{0, 1},
+			wantHighRoundTrip: livekit.VideoQuality_HIGH,
+		},
+		{
+			name:              "two-layer primary, backup without layers",
+			layers:            []*livekit.VideoLayer{low, medium},
+			backupNoLayers:    true,
+			wantSpatial:       []int32{0, 1},
+			wantHighRoundTrip: livekit.VideoQuality_MEDIUM,
+		},
 	}
 
 	cloneLayers := func(layers []*livekit.VideoLayer) []*livekit.VideoLayer {
@@ -1196,6 +1229,15 @@ func TestAddTrackBackupCodecLayersHaveSpatialIndex(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			participant := newParticipantForTestWithOpts("123", &participantOpts{publisher: true})
+
+			var backupLayers []*livekit.VideoLayer
+			switch {
+			case tc.backupNoLayers:
+			case tc.backup != nil:
+				backupLayers = cloneLayers(tc.backup)
+			default:
+				backupLayers = cloneLayers(tc.layers)
+			}
 
 			sink := &routingfakes.FakeMessageSink{}
 			participant.SwapResponseSink(sink, types.SignallingCloseReasonUnknown)
@@ -1220,7 +1262,7 @@ func TestAddTrackBackupCodecLayersHaveSpatialIndex(t *testing.T) {
 				Layers: cloneLayers(tc.layers),
 				SimulcastCodecs: []*livekit.SimulcastCodec{
 					{Codec: "h264", Cid: "cid1", Layers: cloneLayers(tc.layers)},
-					{Codec: "vp8", Cid: "", Layers: cloneLayers(tc.layers)},
+					{Codec: "vp8", Cid: "", Layers: backupLayers},
 				},
 			})
 
