@@ -100,6 +100,7 @@ var (
 	ErrNoICETransport                    = errors.New("no ICE transport")
 	ErrIceRestartWithoutLocalSDP         = errors.New("ICE restart without local SDP settled")
 	ErrIceRestartOnClosedPeerConnection  = errors.New("ICE restart on closed peer connection")
+	ErrIceRestartAfterShutdown           = errors.New("ICE restart after ICE shutdown")
 	ErrNoTransceiver                     = errors.New("no transceiver")
 	ErrNoSender                          = errors.New("no sender")
 	ErrMidNotFound                       = errors.New("mid not found")
@@ -123,6 +124,7 @@ const (
 	signalSendOffer
 	signalRemoteDescriptionReceived
 	signalICERestart
+	signalShutdownICE
 )
 
 func (s signal) String() string {
@@ -139,6 +141,8 @@ func (s signal) String() string {
 		return "REMOTE_DESCRIPTION_RECEIVED"
 	case signalICERestart:
 		return "ICE_RESTART"
+	case signalShutdownICE:
+		return "SHUTDOWN_ICE"
 	default:
 		return fmt.Sprintf("%d", int(s))
 	}
@@ -231,6 +235,7 @@ type PCTransport struct {
 	tcpICETimer                    *time.Timer
 	connectAfterICETimer           *time.Timer // timer to wait for pc to connect after ice connected
 	resetShortConnOnICERestart     atomic.Bool
+	iceShutdown                    atomic.Bool
 	signalingRTT                   atomic.Uint32 // milliseconds
 
 	hasFullyEstablishedRecorded bool
@@ -300,10 +305,8 @@ type PCTransport struct {
 	negotiateCounter          atomic.Int32
 	signalStateCheckTimer     *time.Timer
 	currentOfferIceCredential string // ice user:pwd, for publish side ice restart checking
-	pendingRestartIceOffer    *webrtc.SessionDescription
-	// parsed forms kept so that a remote description is parsed once per negotiation
-	pendingRestartIceOfferParsed *sdp.SessionDescription
-	remoteOfferParsed            *sdp.SessionDescription
+	// parsed form kept so that a remote description is parsed once per negotiation
+	remoteOfferParsed *sdp.SessionDescription
 }
 
 type TransportParams struct {
@@ -321,6 +324,7 @@ type TransportParams struct {
 	ClientInfo                        ClientInfo
 	IsOfferer                         bool
 	IsSendSide                        bool
+	Migration                         bool
 	AllowPlayoutDelay                 bool
 	UseOneShotSignallingMode          bool
 	ExcludeIPv6LocalCandidates        bool
@@ -335,6 +339,7 @@ type TransportParams struct {
 
 	EnableDataTracks bool
 	EnableWarp       bool
+	EnableDTLSPQC    bool
 }
 
 func newPeerConnection(
@@ -342,6 +347,14 @@ func newPeerConnection(
 	onBandwidthEstimator func(estimator cc.BandwidthEstimator),
 ) (*webrtc.PeerConnection, *webrtc.MediaEngine, *sfuinterceptor.RTXInfoExtractorFactory, error) {
 	directionConfig := params.DirectionConfig
+	if params.IsSendSide {
+		// A single publisher PC can also carry subscriptions. Register the
+		// union here; generation is gated per subscription, and buffers
+		// ignore upstream FlexFEC unless it is enabled (see the buffer
+		// factory), so a publisher negotiating it only for downstream gets
+		// neither upstream recovery nor loss reported before repair.
+		directionConfig.FlexFEC.Enabled = directionConfig.FlexFEC.Enabled || params.Config.Subscriber.FlexFEC.Enabled
+	}
 	if params.AllowPlayoutDelay {
 		directionConfig.RTPHeaderExtension.Video = append(directionConfig.RTPHeaderExtension.Video, pd.PlayoutDelayURI)
 	}
@@ -366,7 +379,19 @@ func newPeerConnection(
 
 	// Change elliptic curve to improve connectivity
 	// https://github.com/pion/dtls/pull/474
-	se.SetDTLSEllipticCurves(elliptic.X25519, elliptic.P384, elliptic.P256)
+	if params.EnableDTLSPQC {
+		// As the DTLS server, the first curve in our list that the client supports is selected,
+		// so X25519MLKEM768 must lead for it to be used. As the DTLS client, the first curve decides
+		// the ClientHello key share; keep X25519 there, as an X25519MLKEM768 share (1.2 KB) fragments
+		// the ClientHello, which some DTLS servers (e.g. older mbedTLS on ESP32) reject.
+		if params.ClientInfo.SupportsAnswerDTLSRoleServer() {
+			se.SetDTLSEllipticCurves(elliptic.X25519MLKEM768, elliptic.X25519, elliptic.P384, elliptic.P256)
+		} else {
+			se.SetDTLSEllipticCurves(elliptic.X25519, elliptic.X25519MLKEM768, elliptic.P384, elliptic.P256)
+		}
+	} else {
+		se.SetDTLSEllipticCurves(elliptic.X25519, elliptic.P384, elliptic.P256)
+	}
 
 	// Disable close by dtls to avoid peerconnection close too early in migration
 	// https://github.com/pion/webrtc/pull/2961
@@ -412,7 +437,6 @@ func newPeerConnection(
 	//
 	se.DisableSRTPReplayProtection(true)
 	se.DisableSRTCPReplayProtection(true)
-	iceLite := params.Config.ICELite
 	if !params.ProtocolVersion.SupportsICELite() || !params.ClientInfo.SupportsPrflxOverRelay() {
 		// if client don't support prflx over relay which is only Firefox, disable ICE Lite to ensure that
 		// aggressive nomination is handled properly. Firefox does aggressive nomination even if peer is
@@ -422,9 +446,8 @@ func newPeerConnection(
 		// ending up with different candidates.
 		// As Firefox does not support migration, ICE Lite can be disabled.
 		se.SetLite(false)
-		iceLite = false
 	}
-	if iceLite && params.ClientInfo.SupportsAnswerDTLSRoleServer() {
+	if params.ClientInfo.SupportsAnswerDTLSRoleServer() {
 		_ = se.SetAnsweringDTLSRole(webrtc.DTLSRoleServer)
 	}
 	// ICE checks already prove the remote address, so the HelloVerifyRequest cookie only adds a round trip.
@@ -494,6 +517,11 @@ func newPeerConnection(
 		// sfu only use interceptor to send XR but don't read response from it (use buffer instead),
 		// so use a empty callback here
 		ir.Add(lkinterceptor.NewRTTFromXRFactory(func(rtt uint32) {}))
+		// A migrated-in session keeps the ICE Lite. In the client's ICE restart,
+		// a full agent's checks can reach libwebrtc before it applies our answer; it then prunes the
+		// resulting peer reflexive pair behind the still writable pair to the previous node, keeps that
+		// pair and sends the DTLS handshake to the previous node.
+		se.SetLite(params.Migration)
 	}
 	if len(params.SimTracks) > 0 {
 		f, err := sfuinterceptor.NewUnhandleSimulcastInterceptorFactory(sfuinterceptor.UnhandleSimulcastTracks(params.Logger, params.SimTracks))
@@ -864,6 +892,10 @@ func (t *PCTransport) onICECandidateTrickle(c *webrtc.ICECandidate) {
 }
 
 func (t *PCTransport) handleConnectionFailed(forceShortConn bool) {
+	if t.iceShutdown.Load() {
+		return
+	}
+
 	isShort := forceShortConn
 	if !isShort {
 		var duration time.Duration
@@ -978,7 +1010,7 @@ func (t *PCTransport) onDataChannel(dc *webrtc.DataChannel) {
 				n, _, err := rawDC.ReadDataChannel(buffer)
 				if err != nil {
 					if !errors.Is(err, io.EOF) && !strings.Contains(err.Error(), "state=Closed") {
-						t.params.Logger.Warnw("error reading data channel", err, "label", dc.Label())
+						t.params.Logger.Debugw("error reading data channel", "error", err, "label", dc.Label())
 					}
 					return
 				}
@@ -1040,6 +1072,12 @@ func (t *PCTransport) queueOrConfigureSender(
 	enableAudioStereo bool,
 	enableAudioNACK bool,
 ) {
+	keepFlexFEC := t.params.Config.Subscriber.FlexFEC.Enabled
+	if transceiver.Direction() == webrtc.RTPTransceiverDirectionSendrecv && t.params.DirectionConfig.FlexFEC.Enabled {
+		// A shared codec list must retain upstream repair support even when
+		// this subscription does not permit downstream FEC generation.
+		keepFlexFEC = true
+	}
 	params := configureSenderParams{
 		transceiver:              transceiver,
 		enabledCodecs:            enabledCodecs,
@@ -1047,7 +1085,7 @@ func (t *PCTransport) queueOrConfigureSender(
 		filterOutH264HighProfile: !t.params.IsOfferer,
 		enableAudioStereo:        enableAudioStereo,
 		enableAudioNACK:          enableAudioNACK,
-		enableFlexFEC:            t.params.DirectionConfig.FlexFEC.Enabled,
+		enableFlexFEC:            keepFlexFEC,
 	}
 	if !t.params.IsOfferer {
 		t.sendersPendingConfigMu.Lock()
@@ -1355,7 +1393,7 @@ func (t *PCTransport) CreateDataChannel(label string, dci *webrtc.DataChannelIni
 				n, _, err := rawDC.ReadDataChannel(buffer)
 				if err != nil {
 					if !errors.Is(err, io.EOF) && !strings.Contains(err.Error(), "state=Closed") {
-						t.params.Logger.Warnw("error reading data channel", err, "label", dc.Label())
+						t.params.Logger.Debugw("error reading data channel", "error", err, "label", dc.Label())
 					}
 					return
 				}
@@ -1408,7 +1446,7 @@ func (t *PCTransport) CreateReadableDataChannel(label string, dci *webrtc.DataCh
 				n, _, err := rawDC.ReadDataChannel(buffer)
 				if err != nil {
 					if !errors.Is(err, io.EOF) && !strings.Contains(err.Error(), "state=Closed") {
-						t.params.Logger.Warnw("error reading data channel", err, "label", dc.Label())
+						t.params.Logger.Debugw("error reading data channel", "error", err, "label", dc.Label())
 					}
 					return
 				}
@@ -2062,6 +2100,17 @@ func (t *PCTransport) ICERestart() error {
 	return nil
 }
 
+func (t *PCTransport) ShutdownICE() {
+	t.iceShutdown.Store(true)
+	t.postEvent(event{
+		signal: signalShutdownICE,
+	})
+}
+
+func (t *PCTransport) IsICEShutdown() bool {
+	return t.iceShutdown.Load()
+}
+
 func (t *PCTransport) ResetShortConnOnICERestart() {
 	t.resetShortConnOnICERestart.Store(true)
 }
@@ -2353,6 +2402,10 @@ func (t *PCTransport) parseTrackMid(sd webrtc.SessionDescription, senders map[st
 func (t *PCTransport) postEvent(e event) {
 	e.PCTransport = t
 	t.eventsQueue.Enqueue(func(e event) {
+		if e.iceShutdown.Load() && e.signal != signalShutdownICE {
+			return
+		}
+
 		var err error
 		switch e.signal {
 		case signalICEGatheringComplete:
@@ -2367,6 +2420,8 @@ func (t *PCTransport) postEvent(e event) {
 			err = e.handleRemoteDescriptionReceived(e)
 		case signalICERestart:
 			err = e.handleICERestart(e)
+		case signalShutdownICE:
+			e.handleShutdownICE()
 		}
 		if err != nil {
 			if !e.isClosed.Load() {
@@ -2379,9 +2434,8 @@ func (t *PCTransport) postEvent(e event) {
 func (t *PCTransport) handleICEGatheringComplete(_ event) error {
 	if t.params.IsOfferer {
 		return t.handleICEGatheringCompleteOfferer()
-	} else {
-		return t.handleICEGatheringCompleteAnswerer()
 	}
+	return nil
 }
 
 func (t *PCTransport) handleICEGatheringCompleteOfferer() error {
@@ -2392,27 +2446,6 @@ func (t *PCTransport) handleICEGatheringCompleteOfferer() error {
 	t.params.Logger.Debugw("restarting ICE after ICE gathering")
 	t.restartAfterGathering = false
 	return t.doICERestart()
-}
-
-func (t *PCTransport) handleICEGatheringCompleteAnswerer() error {
-	if t.pendingRestartIceOffer == nil {
-		return nil
-	}
-
-	offer := *t.pendingRestartIceOffer
-	parsed := t.pendingRestartIceOfferParsed
-	t.pendingRestartIceOffer = nil
-	t.pendingRestartIceOfferParsed = nil
-
-	t.params.Logger.Debugw("accept remote restart ice offer after ICE gathering")
-
-	if err := t.setRemoteDescription(offer, parsed); err != nil {
-		return err
-	}
-	t.params.Handler.OnSetRemoteDescriptionOffer()
-	t.processSendersPendingConfig(offerAudioPayloadTypes(parsed))
-
-	return t.createAndSendAnswer()
 }
 
 func (t *PCTransport) localDescriptionSent() error {
@@ -2950,15 +2983,8 @@ func (t *PCTransport) handleRemoteOfferReceived(sd *webrtc.SessionDescription, p
 		return errors.Wrap(err, "check remote offer restart ice failed")
 	}
 
-	if offerRestartICE && t.pendingRestartIceOffer == nil {
+	if offerRestartICE {
 		t.clearLocalDescriptionSent()
-	}
-
-	if offerRestartICE && t.pc.ICEGatheringState() == webrtc.ICEGatheringStateGathering {
-		t.params.Logger.Debugw("remote offer restart ice while ice gathering")
-		t.pendingRestartIceOffer = sd
-		t.pendingRestartIceOfferParsed = parsed
-		return nil
 	}
 
 	if offerRestartICE && t.resetShortConnOnICERestart.CompareAndSwap(true, false) {
@@ -3111,6 +3137,14 @@ func (t *PCTransport) doICERestart() error {
 			return t.createAndSendOffer(&webrtc.OfferOptions{ICERestart: true})
 		}
 	}
+}
+
+func (t *PCTransport) handleShutdownICE() {
+	if _, err := t.pc.CreateOffer(&webrtc.OfferOptions{ICERestart: true}); err != nil {
+		t.params.Logger.Warnw("failed to shut down ICE", err)
+		return
+	}
+	t.params.Logger.Debugw("ICE shut down")
 }
 
 func (t *PCTransport) handleICERestart(_ event) error {
@@ -3325,12 +3359,19 @@ func (t *PCTransport) restrictReceiverCodecsToPublishList() {
 		if receiver == nil {
 			continue
 		}
+		keepFlexFEC := t.params.DirectionConfig.FlexFEC.Enabled
+		if tr.Direction() == webrtc.RTPTransceiverDirectionSendrecv && t.params.Config.Subscriber.FlexFEC.Enabled {
+			// Both directions share the codec list on a sendrecv m-section.
+			// Retain repair support for its subscription; buffers still
+			// ignore upstream FlexFEC unless it is enabled.
+			keepFlexFEC = true
+		}
 		filtered := filterCodecs(
 			receiver.GetParameters().Codecs,
 			t.params.EnabledPublishCodecs,
 			t.params.DirectionConfig.RTCPFeedback,
 			false,
-			t.params.DirectionConfig.FlexFEC.Enabled,
+			keepFlexFEC,
 		)
 		if len(filtered) == 0 {
 			continue
@@ -3457,6 +3498,16 @@ func configureReceiverCodecs(
 		if compliesWithCodecOrderInSDPAnswer {
 			reorderedCodecs = append(reorderedCodecs, leftCodecs...)
 		} else {
+			// keep the RTX of each preferred codec, so retransmissions stay on their own stream
+			preferredApts := make(map[string]bool, len(preferredCodecs))
+			for _, c := range preferredCodecs {
+				preferredApts[fmt.Sprintf("apt=%d", c.PayloadType)] = true
+			}
+			for _, c := range leftCodecs {
+				if mime.IsMimeTypeStringRTX(c.RTPCodecCapability.MimeType) && preferredApts[c.SDPFmtpLine] {
+					reorderedCodecs = append(reorderedCodecs, c)
+				}
+			}
 			// flexfec applies to whichever video codec is negotiated, retain
 			// it even when trimming to the preferred codec
 			for _, c := range leftCodecs {

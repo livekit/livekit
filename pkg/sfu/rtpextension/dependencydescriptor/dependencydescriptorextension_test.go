@@ -159,3 +159,45 @@ func TestDependencyDescriptorUnmarshalDoesNotWriteIntoTemplate(t *testing.T) {
 	require.NotSame(t, template, parsed.FrameDependencies)
 	require.Equal(t, want, template.FrameDiffs)
 }
+
+// the best template is chosen from those with the frame's spatial and temporal id.
+func TestDependencyDescriptorMarshalTemplateOfFrameLayer(t *testing.T) {
+	all := []DecodeTargetIndication{DecodeTargetSwitch, DecodeTargetSwitch}
+	upper := []DecodeTargetIndication{DecodeTargetNotPresent, DecodeTargetSwitch}
+	structure := &FrameDependencyStructure{
+		NumDecodeTargets: 2,
+		Templates: []*FrameDependencyTemplate{
+			{SpatialId: 0, TemporalId: 0, DecodeTargetIndications: all},
+			{SpatialId: 0, TemporalId: 1, DecodeTargetIndications: all, FrameDiffs: []int{1}},
+			{SpatialId: 1, TemporalId: 0, DecodeTargetIndications: upper, FrameDiffs: []int{1}},
+			{SpatialId: 1, TemporalId: 0, DecodeTargetIndications: upper, FrameDiffs: []int{2}},
+		},
+	}
+
+	for _, frame := range []*FrameDependencyTemplate{
+		// only the S0T1 template matches
+		{SpatialId: 0, TemporalId: 0, DecodeTargetIndications: all, FrameDiffs: []int{1}},
+		// only the S1T0 template matches
+		{SpatialId: 0, TemporalId: 1, DecodeTargetIndications: upper, FrameDiffs: []int{1}},
+	} {
+		buf, err := (&DependencyDescriptorExtension{
+			Descriptor: &DependencyDescriptor{FrameDependencies: frame},
+			Structure:  structure,
+		}).Marshal()
+		require.NoError(t, err)
+
+		var parsed DependencyDescriptor
+		_, err = (&DependencyDescriptorExtension{Structure: structure, Descriptor: &parsed}).Unmarshal(buf)
+		require.NoError(t, err)
+		require.Equal(t, frame.SpatialId, parsed.FrameDependencies.SpatialId)
+		require.Equal(t, frame.TemporalId, parsed.FrameDependencies.TemporalId)
+	}
+
+	// the last layer's second template matches, so only the mandatory fields are written
+	buf, err := (&DependencyDescriptorExtension{
+		Descriptor: &DependencyDescriptor{FrameDependencies: &FrameDependencyTemplate{SpatialId: 1, TemporalId: 0, DecodeTargetIndications: upper, FrameDiffs: []int{2}}},
+		Structure:  structure,
+	}).Marshal()
+	require.NoError(t, err)
+	require.Len(t, buf, 3)
+}

@@ -331,12 +331,13 @@ func (s *SIPService) UpdateSIPOutboundTrunk(ctx context.Context, req *livekit.Up
 	}
 	switch a := req.Action.(type) {
 	default:
-		return nil, errors.New("missing or unsupported action")
+		return nil, twirp.NewError(twirp.InvalidArgument, "missing or unsupported action")
 	case livekit.UpdateSIPOutboundTrunkRequestAction:
 		var result livekit.ValidationResult
 		info, result = a.ApplyResult(info)
+		// The updated trunk failed validation (for example, the update removed its last number).
 		if err := result.LogUnlikelySoftErrors(unlikelyLoggerFromCtx(ctx)); err != nil {
-			return nil, err
+			return nil, twirp.WrapError(twirp.NewError(twirp.InvalidArgument, err.Error()), err)
 		}
 	}
 	// No additional validation needed for outbound.
@@ -805,6 +806,18 @@ func (s *SIPService) TransferSIPParticipant(ctx context.Context, req *livekit.Tr
 		Reason:     iresp.GetReason(),
 		SipStatus:  iresp.GetSipStatus(),
 	}, nil
+}
+
+func (s *SIPService) StartSIPSensitiveInput(context.Context, *livekit.StartSIPSensitiveInputRequest) (*livekit.SensitiveInputInfo, error) {
+	return nil, psrpc.ErrUnimplemented
+}
+
+func (s *SIPService) StopSIPSensitiveInput(context.Context, *livekit.StopSIPSensitiveInputRequest) (*livekit.StopSensitiveInputResponse, error) {
+	return nil, psrpc.ErrUnimplemented
+}
+
+func (s *SIPService) ListSIPSensitiveInputs(context.Context, *livekit.ListSIPSensitiveInputsRequest) (*livekit.ListSensitiveInputsResponse, error) {
+	return nil, psrpc.ErrUnimplemented
 }
 
 func (s *SIPService) transferSIPParticipantRequest(ctx context.Context, req *livekit.TransferSIPParticipantRequest, log logger.UnlikelyLogger) (*rpc.InternalTransferSIPParticipantRequest, error) {
