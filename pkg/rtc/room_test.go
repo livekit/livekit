@@ -993,6 +993,21 @@ func TestRoomUpdate(t *testing.T) {
 		require.EqualValues(t, 2, p1.SendRoomUpdateArgsForCall(p1.SendRoomUpdateCallCount()-1).NumParticipants)
 	})
 
+	t.Run("hidden participants are not counted", func(t *testing.T) {
+		rm := newRoomWithParticipants(t, testRoomOpts{num: 1, numHidden: 1})
+		defer rm.Close(types.RoomCloseReasonUnknown)
+
+		p1 := rm.GetParticipant("p0").(*typesfakes.FakeLocalParticipant)
+
+		p2 := NewMockParticipant("p2", types.CurrentProtocol, false, false, rm.LocalParticipantListener())
+		require.NoError(t, rm.Join(p2, nil, nil, iceServersForRoom))
+
+		time.Sleep(2 * defaultDelay)
+		require.LessOrEqual(t, 1, p1.SendRoomUpdateCallCount())
+		require.EqualValues(t, 2, p1.SendRoomUpdateArgsForCall(p1.SendRoomUpdateCallCount()-1).NumParticipants)
+		require.EqualValues(t, 2, rm.ToProto().NumParticipants)
+	})
+
 	t.Run("participants should receive metadata update", func(t *testing.T) {
 		rm := newRoomWithParticipants(t, testRoomOpts{num: 2})
 		defer rm.Close(types.RoomCloseReasonUnknown)
