@@ -139,10 +139,10 @@ func (c *agentClient) LaunchJob(ctx context.Context, desc *JobRequest) *serverut
 	var wg sync.WaitGroup
 	ret := serverutils.NewIncrementalDispatcher[*livekit.Job]()
 	defer func() {
-		c.workers.Submit(func() {
+		go func() {
 			wg.Wait()
 			ret.Done()
-		})
+		}()
 	}()
 
 	jobTypeTopic, ok := jobTypeTopics[desc.JobType]
@@ -165,10 +165,10 @@ func (c *agentClient) LaunchJob(ctx context.Context, desc *JobRequest) *serverut
 		// are marked deprecated accordingly.
 		topic := GetAgentTopic(desc.AgentName, "", desc.Deployment)
 		wg.Add(1)
-		c.workers.Submit(func() {
+		go func() {
 			defer wg.Done()
 			c.dispatchJob(ctx, desc, topic, jobTypeTopic, "", deadline, ret)
-		})
+		}()
 		return ret
 	}
 
@@ -181,10 +181,10 @@ func (c *agentClient) LaunchJob(ctx context.Context, desc *JobRequest) *serverut
 	dispatcher.ForEach(func(curNs string) {
 		topic := GetAgentTopic("", curNs, desc.Deployment)
 		wg.Add(1)
-		c.workers.Submit(func() {
+		go func() {
 			defer wg.Done()
 			c.dispatchJob(ctx, desc, topic, jobTypeTopic, curNs, deadline, ret)
-		})
+		}()
 	})
 
 	return ret
@@ -211,13 +211,27 @@ func (c *agentClient) dispatchJob(ctx context.Context, desc *JobRequest, topic, 
 		ThreadId:        desc.ThreadId,
 	}
 
+	type rpcResult struct {
+		resp *rpc.JobRequestResponse
+		err  error
+	}
 	attempt := func() (*rpc.JobRequestResponse, error) {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
 			return nil, psrpc.NewErrorf(psrpc.DeadlineExceeded, "job queue deadline exceeded")
 		}
-		return c.client.JobRequest(context.Background(), topic, jobTypeTopic, job,
-			psrpc.WithRequestTimeout(min(remaining, maxJobAttemptTimeout)))
+		ch := make(chan rpcResult, 1)
+		c.workers.Submit(func() {
+			resp, err := c.client.JobRequest(context.Background(), topic, jobTypeTopic, job,
+				psrpc.WithRequestTimeout(min(time.Until(deadline), maxJobAttemptTimeout)))
+			ch <- rpcResult{resp, err}
+		})
+		select {
+		case r := <-ch:
+			return r.resp, r.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 
 	resp, err := attempt()
