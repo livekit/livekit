@@ -1099,3 +1099,23 @@ func TestHandleIncomingPacketStreamGeneration(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, raw, buf[:n])
 }
+
+func TestBufferBase_GetTemporalLayerFpsForSpatialInvalidLayer(t *testing.T) {
+	base := NewBufferBase(BufferBaseParams{
+		SSRC:         1234,
+		MaxVideoPkts: 500,
+		MaxAudioPkts: 200,
+	})
+	t.Cleanup(func() { base.CloseWithReason("test") })
+
+	// InvalidLayerSpatial (-1) reaches here when a subscriber requests
+	// VideoQuality_OFF with an fps cap against an SVC publisher: see
+	// GetSpatialLayerForVideoQuality returning InvalidLayerSpatial and
+	// ReceiverBase passing the layer through unchanged. It must return
+	// nil, not panic with an index out of range.
+	require.Nil(t, base.GetTemporalLayerFpsForSpatial(InvalidLayerSpatial))
+	require.Nil(t, base.GetTemporalLayerFpsForSpatial(-2))
+	// Out-of-range high layers already return nil.
+	require.Nil(t, base.GetTemporalLayerFpsForSpatial(3))
+	require.Nil(t, base.GetTemporalLayerFpsForSpatial(100))
+}
