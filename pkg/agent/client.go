@@ -112,7 +112,6 @@ func NewAgentClient(bus psrpc.MessageBus, config Config) (Client, error) {
 	c.invalidateSub = sub
 
 	go func() {
-		// invalidate cache
 		for range sub.Channel() {
 			c.mu.Lock()
 			c.roomNamespaces = nil
@@ -130,6 +129,12 @@ func NewAgentClient(bus psrpc.MessageBus, config Config) (Client, error) {
 	return c, nil
 }
 
+// maxJobAttemptTimeout caps each individual RPC attempt so that the overall
+// job queue budget is not consumed by a single server-side wait. This leaves
+// time for the client to retry against other nodes after cross-node capacity
+// changes or scale-from-zero recoveries.
+const maxJobAttemptTimeout = 30 * time.Second
+
 func (c *agentClient) LaunchJob(ctx context.Context, desc *JobRequest) *serverutils.IncrementalDispatcher[*livekit.Job] {
 	var wg sync.WaitGroup
 	ret := serverutils.NewIncrementalDispatcher[*livekit.Job]()
@@ -145,102 +150,115 @@ func (c *agentClient) LaunchJob(ctx context.Context, desc *JobRequest) *serverut
 		return ret
 	}
 
-	dispatcher := c.getDispatcher(desc.AgentName, desc.JobType)
-
-	if dispatcher == nil {
-		logger.Infow("not dispatching agent job since no worker is available",
-			"agentName", desc.AgentName,
-			"jobType", desc.JobType,
-			"room", desc.Room.Name,
-			"roomID", desc.Room.Sid)
-		return ret
+	timeout := c.config.JobQueueTimeout
+	if timeout == 0 {
+		timeout = DefaultJobQueueTimeout
 	}
+	deadline := time.Now().Add(timeout)
 
-	dispatcher.ForEach(func(curNs string) {
-		topic := GetAgentTopic(desc.AgentName, curNs, desc.Deployment)
-
+	if desc.AgentName != "" {
+		// Named agent: dispatch directly to the agent topic without running
+		// CheckEnabled. Unavailable (no worker subscribed yet) is retriable,
+		// which covers scale-from-zero — the retry loop acts as the wait.
+		// Workers using named agents are expected to register with an empty
+		// namespace (the modern pattern); the namespace fields in agentClient
+		// are marked deprecated accordingly.
+		topic := GetAgentTopic(desc.AgentName, "", desc.Deployment)
 		wg.Add(1)
 		c.workers.Submit(func() {
 			defer wg.Done()
-			// The cached agent parameters do not provide the exact combination of available job type/agent name/namespace, so some of the JobRequest RPC may not trigger any worker
-			job := &livekit.Job{
-				Id:              utils.NewGuid(utils.AgentJobPrefix),
-				DispatchId:      desc.DispatchId,
-				Type:            desc.JobType,
-				Room:            desc.Room,
-				Participant:     desc.Participant,
-				Namespace:       curNs,
-				AgentName:       desc.AgentName,
-				Metadata:        desc.Metadata,
-				EnableRecording: c.config.EnableUserDataRecording,
-				EnableRedaction: c.config.EnableUserDataRedaction,
-				Deployment:      desc.Deployment,
-				Attributes:      desc.Attributes,
-				ThreadId:        desc.ThreadId,
-			}
-			timeout := c.config.JobQueueTimeout
-			if timeout == 0 {
-				timeout = DefaultJobQueueTimeout
-			}
+			c.dispatchJob(ctx, desc, topic, jobTypeTopic, "", deadline, ret)
+		})
+		return ret
+	}
 
-			// First attempt uses the full timeout so the server-side
-			// wait loop (JobRequest) can wait for local capacity.
-			deadline := time.Now().Add(timeout)
-			resp, err := c.client.JobRequest(context.Background(), topic, jobTypeTopic, job, psrpc.WithRequestTimeout(timeout))
-			if err == nil {
-				job.State = resp.State
-				ret.Add(job)
-				return
-			}
-
-			// Retry with exponential backoff when the error is transient
-			// (no server subscribed yet, transport error). Each retry
-			// re-runs psrpc affinity bidding, covering scale-from-zero
-			// (workers register between retries) and cross-node capacity
-			// changes. Between retries, WorkerRegistered pub/sub events
-			// invalidate the discovery cache.
-			if !isRetriableJobError(err) {
-				logger.Infow("failed to send job request", "error", err, "namespace", curNs, "jobType", desc.JobType, "agentName", desc.AgentName)
-				return
-			}
-
-			backoff := 2 * time.Second
-			const maxRetryAttemptTimeout = 30 * time.Second
-			for {
-				wait := min(backoff, time.Until(deadline))
-				if wait <= 0 {
-					logger.Infow("job request timed out after retries",
-						"namespace", curNs, "jobType", desc.JobType, "agentName", desc.AgentName)
-					return
-				}
-				logger.Infow("job request failed, retrying after backoff",
-					"error", err, "namespace", curNs, "agentName", desc.AgentName, "backoff", wait)
-				time.Sleep(wait)
-				backoff = min(backoff*2, 15*time.Second)
-
-				remaining := time.Until(deadline)
-				if remaining <= 0 {
-					logger.Infow("job request timed out after retries",
-						"namespace", curNs, "jobType", desc.JobType, "agentName", desc.AgentName)
-					return
-				}
-				resp, err = c.client.JobRequest(context.Background(), topic, jobTypeTopic, job,
-					psrpc.WithRequestTimeout(min(remaining, maxRetryAttemptTimeout)))
-				if err == nil {
-					job.State = resp.State
-					ret.Add(job)
-					return
-				}
-				if !isRetriableJobError(err) {
-					logger.Infow("failed to send job request",
-						"error", err, "namespace", curNs, "jobType", desc.JobType, "agentName", desc.AgentName)
-					return
-				}
-			}
+	// Unnamed agent (backward compat): discover registered namespaces via
+	// CheckEnabled, then fan out one job per namespace.
+	dispatcher := c.getDispatcher("", desc.JobType)
+	if dispatcher == nil {
+		return ret
+	}
+	dispatcher.ForEach(func(curNs string) {
+		topic := GetAgentTopic("", curNs, desc.Deployment)
+		wg.Add(1)
+		c.workers.Submit(func() {
+			defer wg.Done()
+			c.dispatchJob(ctx, desc, topic, jobTypeTopic, curNs, deadline, ret)
 		})
 	})
 
 	return ret
+}
+
+// dispatchJob sends a single JobRequest RPC and retries on retriable errors
+// until the deadline is exhausted. The first attempt uses a capped timeout so
+// that budget remains for subsequent retries across other nodes or after
+// scale-from-zero recoveries.
+func (c *agentClient) dispatchJob(ctx context.Context, desc *JobRequest, topic, jobTypeTopic, namespace string, deadline time.Time, ret *serverutils.IncrementalDispatcher[*livekit.Job]) {
+	job := &livekit.Job{
+		Id:              utils.NewGuid(utils.AgentJobPrefix),
+		DispatchId:      desc.DispatchId,
+		Type:            desc.JobType,
+		Room:            desc.Room,
+		Participant:     desc.Participant,
+		Namespace:       namespace,
+		AgentName:       desc.AgentName,
+		Metadata:        desc.Metadata,
+		EnableRecording: c.config.EnableUserDataRecording,
+		EnableRedaction: c.config.EnableUserDataRedaction,
+		Deployment:      desc.Deployment,
+		Attributes:      desc.Attributes,
+		ThreadId:        desc.ThreadId,
+	}
+
+	attempt := func() (*rpc.JobRequestResponse, error) {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, psrpc.NewErrorf(psrpc.DeadlineExceeded, "job queue deadline exceeded")
+		}
+		return c.client.JobRequest(context.Background(), topic, jobTypeTopic, job,
+			psrpc.WithRequestTimeout(min(remaining, maxJobAttemptTimeout)))
+	}
+
+	resp, err := attempt()
+	if err == nil {
+		job.State = resp.State
+		ret.Add(job)
+		return
+	}
+	if !isRetriableJobError(err) {
+		logger.Infow("failed to send job request", "error", err, "jobType", desc.JobType, "agentName", desc.AgentName)
+		return
+	}
+
+	backoff := 2 * time.Second
+	for {
+		wait := min(backoff, time.Until(deadline))
+		if wait <= 0 {
+			logger.Infow("job request timed out after retries", "jobType", desc.JobType, "agentName", desc.AgentName)
+			return
+		}
+		logger.Infow("job request failed, retrying after backoff",
+			"error", err, "agentName", desc.AgentName, "backoff", wait)
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		backoff = min(backoff*2, 15*time.Second)
+
+		resp, err = attempt()
+		if err == nil {
+			job.State = resp.State
+			ret.Add(job)
+			return
+		}
+		if !isRetriableJobError(err) {
+			logger.Infow("failed to send job request", "error", err, "jobType", desc.JobType, "agentName", desc.AgentName)
+			return
+		}
+	}
 }
 
 func (c *agentClient) TerminateJob(ctx context.Context, jobID string, reason rpc.JobTerminateReason) (*livekit.JobState, error) {

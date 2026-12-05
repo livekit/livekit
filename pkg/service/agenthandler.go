@@ -512,6 +512,7 @@ func (h *AgentHandler) JobRequestAffinity(ctx context.Context, job *livekit.Job)
 	defer h.mu.Unlock()
 
 	var affinity float32
+	var hasEligibleWorkers bool
 	var hasWorkers bool
 	for _, w := range h.workers {
 		if w.AgentName != job.AgentName || w.Namespace != job.Namespace || w.JobType != job.Type || w.Deployment != job.Deployment {
@@ -519,21 +520,30 @@ func (h *AgentHandler) JobRequestAffinity(ctx context.Context, job *livekit.Job)
 		}
 		hasWorkers = true
 
-		if w.Status() == livekit.WorkerStatus_WS_AVAILABLE {
+		// Use the same eligibility predicate as selectWorkerWeightedByLoad:
+		// AVAILABLE status and load < 1.0. This guarantees that any node
+		// capable of selecting a worker scores strictly above the full-node
+		// fallback, regardless of how close to targetLoad the worker is.
+		if w.Status() == livekit.WorkerStatus_WS_AVAILABLE && w.Load() < 1.0 {
+			hasEligibleWorkers = true
 			affinity += max(0, h.targetLoad-w.Load())
 		}
 	}
 
-	// Return a small positive affinity when workers are registered but all
-	// at capacity so that psrpc still routes the request to this node,
-	// giving JobRequest a chance to wait for capacity to free up.
-	// The value must be strictly below any real positive affinity
-	// (min real = targetLoad - workerLoad when load → targetLoad).
-	if affinity == 0 && hasWorkers {
+	if hasEligibleWorkers {
+		// Add a fixed offset above the full-node fallback (1e-6) so that
+		// nodes with selectable workers always win the affinity bid, even
+		// when the load-weighted sum is tiny (e.g. worker at load ≈ targetLoad).
+		// Concrete: targetLoad=0.9, load=0.9-1e-7 → raw=1e-7; with offset: 1e-5+1e-7 > 1e-6. ✓
+		return affinity + 1e-5
+	}
+	if hasWorkers {
+		// Workers exist but all are at capacity. Return a small positive
+		// value so psrpc still routes here, letting JobRequest wait.
 		return 1e-6
 	}
 
-	return affinity
+	return 0
 }
 
 func (h *AgentHandler) JobTerminate(ctx context.Context, req *rpc.JobTerminateRequest) (*rpc.JobTerminateResponse, error) {

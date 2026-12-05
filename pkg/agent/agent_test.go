@@ -371,6 +371,47 @@ func TestJobRequestWaitsForWorker(t *testing.T) {
 	})
 }
 
+func TestLaunchJobWaitsForFirstWorker(t *testing.T) {
+	// Tests LaunchJob end-to-end (not the low-level RPC). Verifies that the
+	// discovery gate does not silently drop a dispatch when no worker has
+	// connected yet (scale-from-zero).
+	const agentName = "scale_zero_agent"
+	bus := psrpc.NewLocalMessageBus()
+	server := testutils.NewTestServer(bus)
+	t.Cleanup(server.Close)
+
+	client := must.Get(agent.NewAgentClient(bus, agent.Config{
+		JobQueueTimeout: 10 * time.Second,
+	}))
+	t.Cleanup(func() { _ = client.Stop() })
+
+	launched := make(chan *livekit.Job, 1)
+	go func() {
+		client.LaunchJob(context.Background(), &agent.JobRequest{
+			JobType:   livekit.JobType_JT_ROOM,
+			Room:      &livekit.Room{},
+			AgentName: agentName,
+		}).ForEach(func(job *livekit.Job) {
+			launched <- job
+		})
+	}()
+
+	// No worker registered yet — give the dispatch time to reach the wait.
+	time.Sleep(300 * time.Millisecond)
+
+	// Register the first matching worker. WorkerRegistered should wake the
+	// pending LaunchJob and dispatch the job.
+	worker := server.SimulateAgentWorker(testutils.WithJobLoad(testutils.NewStableJobLoad(0)))
+	worker.Register(agentName, livekit.JobType_JT_ROOM)
+
+	select {
+	case job := <-launched:
+		require.NotNil(t, job)
+	case <-time.After(8 * time.Second):
+		t.Fatal("LaunchJob should have dispatched after first worker registered")
+	}
+}
+
 func testBatchJobRequest(t require.TestingT, batchSize int, totalJobs int, client rpc.AgentInternalClient, workers []*testutils.AgentWorker) <-chan struct{} {
 	var assigned atomic.Uint32
 	done := make(chan struct{})
