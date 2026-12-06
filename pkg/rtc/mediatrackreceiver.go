@@ -981,10 +981,21 @@ func (t *MediaTrackReceiver) UpdateVideoTrack(update *livekit.UpdateLocalVideoTr
 	t.params.Logger.Debugw("updated video track", "before", logger.Proto(trackInfo), "after", logger.Proto(clonedInfo))
 }
 
-func (t *MediaTrackReceiver) UpdateVideoSize(mimeType mime.MimeType, sizes []codec.VideoSize) {
+func (t *MediaTrackReceiver) UpdateVideoSize(mimeType mime.MimeType) {
+	receiver := t.Receiver(mimeType)
+	if receiver == nil {
+		return
+	}
+
 	var changed bool
 	t.lock.Lock()
+	sizes := receiver.VideoSizes()
 	trackInfo := t.TrackInfo()
+	if announced := buffer.GetVideoLayersForMimeType(mimeType, trackInfo); len(announced) > len(sizes) {
+		t.lock.Unlock()
+		return
+	}
+
 	clonedInfo := proto.CloneOf(trackInfo)
 	var maxWidth, maxHeight uint32
 	for _, size := range sizes {
@@ -1000,7 +1011,7 @@ func (t *MediaTrackReceiver) UpdateVideoSize(mimeType mime.MimeType, sizes []cod
 		changed = true
 	}
 
-	for _, c := range clonedInfo.Codecs {
+	for ci, c := range clonedInfo.Codecs {
 		if mime.NormalizeMimeType(c.MimeType) == mimeType {
 			for i, l := range c.Layers {
 				if i < len(sizes) && (sizes[i].Width != 0 || sizes[i].Height != 0) &&
@@ -1009,6 +1020,11 @@ func (t *MediaTrackReceiver) UpdateVideoSize(mimeType mime.MimeType, sizes []cod
 					l.Height = sizes[i].Height
 					changed = true
 				}
+			}
+
+			// for clients that don't use simulcast codecs (old client version or single codec)
+			if ci == 0 {
+				clonedInfo.Layers = c.Layers
 			}
 		}
 	}

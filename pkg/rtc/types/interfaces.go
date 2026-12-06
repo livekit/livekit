@@ -450,6 +450,10 @@ type MoveToRoomParams struct {
 	Helper            LocalParticipantHelper
 }
 
+type ReceiveFilter interface {
+	CanReceiveDataPacket(grants *auth.ClaimGrants, dp *livekit.DataPacket) bool
+}
+
 type DataMessageCache struct {
 	Data           []byte
 	SenderID       livekit.ParticipantID
@@ -466,6 +470,8 @@ type LocalParticipantHelper interface {
 	GetSubscriberForwarderState(p LocalParticipant) (map[livekit.TrackID]*livekit.RTPForwarderState, error)
 	ShouldRegressCodec() bool
 	GetCachedReliableDataMessage(seqs map[livekit.ParticipantID]uint32) []*DataMessageCache
+	// IsMigratingOut reports whether another node is taking over the participant
+	IsMigratingOut(p LocalParticipant) bool
 }
 
 //counterfeiter:generate . LocalParticipant
@@ -532,6 +538,7 @@ type LocalParticipant interface {
 	CanPublishSource(source livekit.TrackSource) bool
 	CanSubscribe() bool
 	CanPublishData() bool
+	CanReceiveDataPacket(dp *livekit.DataPacket) bool
 
 	// PeerConnection
 	HandleICETrickle(trickleRequest *livekit.TrickleRequest)
@@ -587,11 +594,11 @@ type LocalParticipant interface {
 	SendConnectionQualityUpdate(update *livekit.ConnectionQualityUpdate) error
 	SendSubscriptionPermissionUpdate(publisherID livekit.ParticipantID, trackID livekit.TrackID, allowed bool) error
 	SendRefreshToken(token string) error
-	HandleReconnectAndSendResponse(reconnectResponse *livekit.ReconnectResponse, recentlyDisconnectedParticipants []*livekit.ParticipantInfo) error
+	HandleReconnectAndSendResponse(reconnectResponse *livekit.ReconnectResponse, recentlyDisconnectedParticipants []*livekit.ParticipantInfo, lastPongTimestamp int64) error
 	IssueFullReconnect(reason ParticipantCloseReason)
 	SendRoomMovedResponse(moved *livekit.RoomMovedResponse) error
 	SendDataTrackSubscriberHandles(handles map[uint32]*livekit.DataTrackSubscriberHandles_PublishedDataTrack) error
-	GetRecentlyDisconnectedParticipants() []*livekit.ParticipantInfo
+	GetRecentlyDisconnectedParticipants(lastPongTimestamp int64) []*livekit.ParticipantInfo
 
 	AddOnClose(key string, callback func(LocalParticipant))
 	OnClaimsChanged(callback func(LocalParticipant))

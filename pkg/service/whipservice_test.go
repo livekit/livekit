@@ -24,10 +24,10 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/rpc"
+	"github.com/livekit/protocol/rpc/rpcfakes"
 	"github.com/livekit/psrpc"
 
 	"github.com/livekit/livekit-server/pkg/config"
@@ -75,19 +75,6 @@ func TestWHIPCreateWithAutoCreateDisabled(t *testing.T) {
 	})
 }
 
-type failingWHIPParticipantClient struct {
-	rpc.TypedWHIPParticipantClient
-	err error
-}
-
-func (c *failingWHIPParticipantClient) ICETrickle(context.Context, rpc.ParticipantTopic, *rpc.WHIPParticipantICETrickleRequest, ...psrpc.RequestOption) (*emptypb.Empty, error) {
-	return nil, c.err
-}
-
-func (c *failingWHIPParticipantClient) ICERestart(context.Context, rpc.ParticipantTopic, *rpc.WHIPParticipantICERestartRequest, ...psrpc.RequestOption) (*rpc.WHIPParticipantICERestartResponse, error) {
-	return nil, c.err
-}
-
 func TestWHIPErrorResponse(t *testing.T) {
 	const (
 		sdp     = "application/sdp"
@@ -121,13 +108,17 @@ func TestWHIPErrorResponse(t *testing.T) {
 			ra, err := service.NewRoomAllocator(conf, router, &servicefakes.FakeObjectStore{})
 			require.NoError(t, err)
 
+			participantClient := &rpcfakes.FakeTypedWHIPParticipantClient{}
+			participantClient.ICETrickleReturns(nil, rpcErr)
+			participantClient.ICERestartReturns(nil, rpcErr)
+
 			s, err := service.NewWHIPService(
 				conf,
 				router,
 				ra,
 				rpc.ClientParams{Bus: psrpc.NewLocalMessageBus()},
 				rpc.NewTopicFormatter(),
-				&failingWHIPParticipantClient{err: rpcErr},
+				participantClient,
 			)
 			require.NoError(t, err)
 			mux := http.NewServeMux()
@@ -145,4 +136,54 @@ func TestWHIPErrorResponse(t *testing.T) {
 			require.JSONEq(t, fmt.Sprintf(`{"error": %q}`, test.err), w.Body.String())
 		})
 	}
+}
+
+func TestWHIPPatchStatus(t *testing.T) {
+	patch := func(t *testing.T, ifMatch string, trickleErr error) int {
+		conf, err := config.NewConfig("", true, nil, nil)
+		require.NoError(t, err)
+
+		participantClient := &rpcfakes.FakeTypedWHIPParticipantClient{}
+		participantClient.ICETrickleReturns(nil, trickleErr)
+		participantClient.ICERestartReturns(nil, trickleErr)
+
+		s, err := service.NewWHIPService(conf, &routingfakes.FakeRouter{}, nil, rpc.ClientParams{Bus: psrpc.NewLocalMessageBus()}, rpc.NewTopicFormatter(), participantClient)
+		require.NoError(t, err)
+		mux := http.NewServeMux()
+		s.SetupRoutes(mux)
+
+		r := httptest.NewRequest(http.MethodPatch, "/whip/v1/PA_publisher", strings.NewReader("a=ice-ufrag:abcd\r\na=ice-pwd:efgh\r\n"))
+		r.Header.Set("Content-type", "application/trickle-ice-sdpfrag")
+		r.Header.Set("If-Match", ifMatch)
+		r = r.WithContext(service.WithGrants(context.Background(), &auth.ClaimGrants{Identity: "publisher", Video: &auth.VideoGrant{RoomJoin: true, Room: "room"}}, ""))
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		return w.Code
+	}
+
+	t.Run("matching entity-tag", func(t *testing.T) {
+		require.Equal(t, http.StatusNoContent, patch(t, "abcd", nil))
+	})
+
+	t.Run("missing entity-tag", func(t *testing.T) {
+		require.Equal(t, http.StatusPreconditionRequired, patch(t, "", nil))
+	})
+
+	t.Run("outdated entity-tag", func(t *testing.T) {
+		// RFC 9725 section 4.3.1: a non-matching entity-tag is answered with 412
+		code := patch(t, "stale", psrpc.NewErrorf(psrpc.FailedPrecondition, "ice session mismatch, expected: abcd, got: stale"))
+		require.Equal(t, http.StatusPreconditionFailed, code)
+	})
+
+	t.Run("session not found", func(t *testing.T) {
+		require.Equal(t, http.StatusNotFound, patch(t, "abcd", service.ErrParticipantNotFound))
+	})
+
+	t.Run("error without a code", func(t *testing.T) {
+		require.Equal(t, http.StatusInternalServerError, patch(t, "abcd", errors.New("bus closed")))
+	})
+
+	t.Run("ice restart error without a code", func(t *testing.T) {
+		require.Equal(t, http.StatusInternalServerError, patch(t, "*", errors.New("bus closed")))
+	})
 }

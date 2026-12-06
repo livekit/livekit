@@ -135,7 +135,7 @@ func (s *WHIPService) validateCreate(w http.ResponseWriter, r *http.Request) (*c
 		return nil, http.StatusBadRequest, ErrIdentityEmpty
 	}
 
-	if err := CheckConnectLimits(s.config.Limit, claims.Identity, roomName, claims); err != nil {
+	if err := CheckConnectLimits(sutils.GetLogger(r.Context()), s.config.Limit, claims.Identity, roomName, claims); err != nil {
 		return nil, http.StatusBadRequest, err
 	}
 
@@ -345,6 +345,9 @@ func (s *WHIPService) iceTrickle(
 			switch pe.Code() {
 			case psrpc.NotFound:
 				s.handleError("Patch", w, r, http.StatusNotFound, errors.New(pe.Error()))
+
+			case psrpc.FailedPrecondition:
+				s.handleError("Patch", w, r, http.StatusPreconditionFailed, errors.New(pe.Error()))
 
 			case psrpc.InvalidArgument:
 				switch pe.Error() {

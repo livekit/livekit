@@ -499,7 +499,7 @@ func (t *MediaTrack) AddReceiver(receiver *webrtc.RTPReceiver, track sfu.TrackRe
 		// update subscriber video layers when video size changes
 		newWR.OnVideoSizeChanged(func() {
 			if t.params.UpdateTrackInfoByVideoSizeChange {
-				t.MediaTrackReceiver.UpdateVideoSize(mimeType, newWR.VideoSizes())
+				t.MediaTrackReceiver.UpdateVideoSize(mimeType)
 			}
 
 			t.MediaTrackSubscriptions.UpdateVideoLayers()

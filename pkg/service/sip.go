@@ -808,6 +808,18 @@ func (s *SIPService) TransferSIPParticipant(ctx context.Context, req *livekit.Tr
 	}, nil
 }
 
+func (s *SIPService) StartSIPSensitiveInput(context.Context, *livekit.StartSIPSensitiveInputRequest) (*livekit.SensitiveInputInfo, error) {
+	return nil, psrpc.ErrUnimplemented
+}
+
+func (s *SIPService) StopSIPSensitiveInput(context.Context, *livekit.StopSIPSensitiveInputRequest) (*livekit.StopSensitiveInputResponse, error) {
+	return nil, psrpc.ErrUnimplemented
+}
+
+func (s *SIPService) ListSIPSensitiveInputs(context.Context, *livekit.ListSIPSensitiveInputsRequest) (*livekit.ListSensitiveInputsResponse, error) {
+	return nil, psrpc.ErrUnimplemented
+}
+
 func (s *SIPService) transferSIPParticipantRequest(ctx context.Context, req *livekit.TransferSIPParticipantRequest, log logger.UnlikelyLogger) (*rpc.InternalTransferSIPParticipantRequest, error) {
 	if req.RoomName == "" {
 		return nil, psrpc.NewErrorf(psrpc.InvalidArgument, "Missing room name")

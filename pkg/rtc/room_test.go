@@ -899,6 +899,51 @@ func TestDataChannel(t *testing.T) {
 	})
 }
 
+func TestBroadcastSkipsParticipantsTheReceiveFilterDenies(t *testing.T) {
+	t.Parallel()
+
+	rm := newRoomWithParticipants(t, testRoomOpts{num: 3})
+	sender := rm.GetParticipant("p0").(*typesfakes.FakeLocalParticipant)
+	allowed := rm.GetParticipant("p1").(*typesfakes.FakeLocalParticipant)
+	denied := rm.GetParticipant("p2").(*typesfakes.FakeLocalParticipant)
+	denied.CanReceiveDataPacketReturns(false)
+
+	BroadcastDataPacketForRoom(rm, sender, livekit.DataPacket_RELIABLE, &livekit.DataPacket{
+		Value: &livekit.DataPacket_ChatMessage{ChatMessage: &livekit.ChatMessage{Message: "hi"}},
+	}, rm.logger)
+	BroadcastMetricsForRoom(rm, sender, &livekit.DataPacket{
+		Value: &livekit.DataPacket_Metrics{Metrics: &livekit.MetricsBatch{}},
+	}, rm.logger)
+
+	require.Equal(t, 1, allowed.SendDataMessageCallCount())
+	require.Equal(t, 1, allowed.HandleMetricsCallCount())
+	require.Zero(t, denied.SendDataMessageCallCount())
+	require.Zero(t, denied.HandleMetricsCallCount())
+}
+
+func TestJoiningReplayCachesThePacketLiveReceiversGet(t *testing.T) {
+	t.Parallel()
+
+	rm := newRoomWithParticipants(t, testRoomOpts{num: 2})
+	sender := rm.GetParticipant("p0").(*typesfakes.FakeLocalParticipant)
+	rm.onDataMessage(sender, livekit.DataPacket_RELIABLE, &livekit.DataPacket{
+		Sequence: 1,
+		Value: &livekit.DataPacket_User{User: &livekit.UserPacket{
+			ParticipantIdentity:   "p0",
+			DestinationIdentities: []string{"p1"},
+		}},
+	})
+
+	cached := rm.GetCachedReliableDataMessage(map[livekit.ParticipantID]uint32{sender.ID(): 0})
+	require.Len(t, cached, 1)
+	require.Equal(t, []livekit.ParticipantIdentity{"p1"}, cached[0].DestIdentities)
+	var dp livekit.DataPacket
+	require.NoError(t, proto.Unmarshal(cached[0].Data, &dp))
+	require.Equal(t, livekit.DataPacket_RELIABLE, dp.Kind)
+	require.Equal(t, "p0", dp.ParticipantIdentity)
+	require.Equal(t, []string{"p1"}, dp.DestinationIdentities)
+}
+
 func TestHiddenParticipants(t *testing.T) {
 	t.Run("other participants don't receive hidden updates", func(t *testing.T) {
 		rm := newRoomWithParticipants(t, testRoomOpts{num: 2, numHidden: 1})
@@ -1196,7 +1241,7 @@ func TestResumeUsesFallbackLearnedOnReconnect(t *testing.T) {
 			p.SetSignalSourceValid(false)
 
 			sink := &routingfakes.FakeMessageSink{}
-			require.NoError(t, room.ResumeParticipant(p, &routingfakes.FakeMessageSource{}, sink, resolveICE, livekit.ReconnectReason_RR_SUBSCRIBER_FAILED))
+			require.NoError(t, room.ResumeParticipant(p, &routingfakes.FakeMessageSource{}, sink, resolveICE, livekit.ReconnectReason_RR_SUBSCRIBER_FAILED, 0))
 
 			var res *livekit.ReconnectResponse
 			for i := range sink.WriteMessageCallCount() {
