@@ -1099,3 +1099,17 @@ func TestHandleIncomingPacketStreamGeneration(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, raw, buf[:n])
 }
+
+func TestGetTemporalLayerFpsForSpatialOutOfRange(t *testing.T) {
+	base := NewBufferBase(BufferBaseParams{
+		SSRC:         1234,
+		MaxVideoPkts: 500,
+		MaxAudioPkts: 200,
+	})
+	t.Cleanup(func() { base.CloseWithReason("test") })
+
+	require.NotPanics(t, func() {
+		require.Nil(t, base.GetTemporalLayerFpsForSpatial(InvalidLayerSpatial))
+		require.Nil(t, base.GetTemporalLayerFpsForSpatial(DefaultMaxLayerSpatial+1))
+	})
+}

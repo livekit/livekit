@@ -78,6 +78,7 @@ const (
 	publisherAnswerDynacastResendMaxDelay = 8 * time.Second
 
 	disconnectCleanupDuration          = 5 * time.Second
+	disconnectMigrationWaitMax         = 75 * time.Second
 	migrationWaitDuration              = 3 * time.Second
 	migrationWaitContinuousMsgDuration = 2 * time.Second
 
@@ -250,7 +251,9 @@ type ParticipantParams struct {
 	MigrationWaitDuration             time.Duration
 	ExcludeIPv6LocalCandidates        bool
 	EnableWarp                        bool
+	EnableDTLSPQC                     bool
 	MediaBatchIOEnabled               bool
+	ReceiveFilter                     types.ReceiveFilter
 }
 
 type ParticipantImpl struct {
@@ -1571,11 +1574,17 @@ func (p *ParticipantImpl) IsMigration() bool {
 }
 
 func (p *ParticipantImpl) recordRTCState(closeReason types.ParticipantCloseReason) {
+	canceled := p.IsConnectionCanceled(closeReason)
+	// a session that never reached primary transport connected records its time at close
+	if !canceled && !p.sessionStartRecorded.Swap(true) {
+		prometheus.RecordSessionStartTime(int(p.ProtocolVersion()), p.params.EnableWarp, p.GetClientInfo().GetSdk(), time.Since(p.params.SessionStartTime))
+	}
+
 	if p.HasICEConnected() {
 		return
 	}
 
-	if p.IsConnectionCanceled(closeReason) {
+	if canceled {
 		prometheus.IncrementParticipantRtcCanceled(1, p.params.EnableWarp, p.GetClientInfo().GetSdk())
 	} else {
 		prometheus.IncrementParticipantRtcFailure(1, p.params.EnableWarp, p.GetClientInfo().GetSdk())
@@ -1647,17 +1656,21 @@ func (p *ParticipantImpl) Close(sendLeave bool, reason types.ParticipantCloseRea
 		// this will inflate publish time and can signal a node wide issue if
 		// enough participants are closing without publishing tracks.
 		for _, pti := range p.pendingTracks {
-			if len(pti.trackInfos) == 0 || pti.migrated {
+			if len(pti.trackInfos) == 0 {
 				continue
 			}
-			prometheus.RecordPublishTime(
-				p.params.Country,
-				pti.trackInfos[0].Source,
-				pti.trackInfos[0].Type,
-				time.Since(pti.createdAt),
-				sdk,
-				p.Kind(),
-			)
+			prometheus.RecordTrackPublishFailures(pti.trackInfos[0].Type.String(), len(pti.trackInfos))
+			for _, ti := range pti.trackInfos {
+				prometheus.RecordPubSubOutcome("publish", ti.Type, false, time.Since(pti.createdAt))
+				prometheus.RecordPublishTime(
+					p.params.Country,
+					ti.Source,
+					ti.Type,
+					time.Since(pti.createdAt),
+					sdk,
+					p.Kind(),
+				)
+			}
 		}
 	}
 	p.pendingTracks = make(map[string]*pendingTrackInfo)
@@ -1732,20 +1745,17 @@ func (p *ParticipantImpl) clearMigrationTimer() {
 }
 
 func (p *ParticipantImpl) setupMigrationTimerLocked() {
-	if p.params.UseSinglePeerConnection {
-		return
-	}
-
 	//
-	// On subscriber peer connection, remote side will try ICE on both
-	// pre- and post-migration ICE candidates as the migrating out
-	// peer connection leaves itself open to enable transition of
-	// media with as less disruption as possible.
+	// The remote side will try ICE on both pre- and post-migration ICE
+	// candidates as the migrating out peer connections leave themselves
+	// open to enable transition of media with as less disruption as possible.
 	//
 	// But, sometimes clients could delay the migration because of
-	// pinging the incorrect ICE candidates. Give the remote some time
-	// to try and succeed. If not, close the subscriber peer connection
-	// and help the remote side to narrow down its ICE candidate pool.
+	// pinging the incorrect ICE candidates, or keep using a pair to this
+	// node as it keeps answering. Give the remote some time to try and
+	// succeed. If not, stop ICE on the publisher peer connection and close
+	// the subscriber peer connection to help the remote side to narrow
+	// down its ICE candidate pool.
 	//
 	p.migrationTimer = time.AfterFunc(max(p.params.MigrationWaitDuration, migrationWaitDuration), func() {
 		p.clearMigrationTimer()
@@ -1753,6 +1763,14 @@ func (p *ParticipantImpl) setupMigrationTimerLocked() {
 		if p.IsClosed() || p.IsDisconnected() {
 			return
 		}
+
+		p.pubLogger.Debugw("shutting down publisher ICE to aid migration")
+		p.TransportManager.PublisherShutdownICE()
+
+		if p.params.UseSinglePeerConnection {
+			return
+		}
+
 		p.subLogger.Debugw("closing subscriber peer connection to aid migration")
 
 		//
@@ -2003,6 +2021,10 @@ func (p *ParticipantImpl) CanPublishSource(source livekit.TrackSource) bool {
 
 func (p *ParticipantImpl) CanSubscribe() bool {
 	return p.grants.Load().Video.GetCanSubscribe()
+}
+
+func (p *ParticipantImpl) CanReceiveDataPacket(dp *livekit.DataPacket) bool {
+	return p.params.ReceiveFilter == nil || p.params.ReceiveFilter.CanReceiveDataPacket(p.ClaimGrants(), dp)
 }
 
 func (p *ParticipantImpl) CanPublishData() bool {
@@ -2261,6 +2283,7 @@ func (p *ParticipantImpl) setupTransportManager() error {
 		EnableDataTracks:                  p.params.EnableDataTracks,
 		ExcludeIPv6LocalCandidates:        p.params.ExcludeIPv6LocalCandidates,
 		EnableWarp:                        p.params.EnableWarp,
+		EnableDTLSPQC:                     p.params.EnableDTLSPQC,
 	}
 	if p.params.SyncStreams && p.params.PlayoutDelay.GetEnabled() && p.params.ClientInfo.isFirefox() {
 		// we will disable playout delay for Firefox if the user is expecting
@@ -2780,7 +2803,7 @@ func (p *ParticipantImpl) handleReceivedDataMessage(kind livekit.DataPacket_Kind
 			return
 		}
 	default:
-		p.pubLogger.Warnw("received unsupported data packet", nil, "payload", payload)
+		p.pubLogger.Warnw("received unsupported data packet", nil, "payloadType", fmt.Sprintf("%T", payload))
 	}
 
 	// SFU typically asserts the sender's identity. However, agents are able to
@@ -2873,18 +2896,47 @@ func (p *ParticipantImpl) clearDisconnectTimer() {
 	p.lock.Unlock()
 }
 
-func (p *ParticipantImpl) setupDisconnectTimer() {
-	p.clearDisconnectTimer()
+func (p *ParticipantImpl) setupDisconnectTimer(
+	cleanupDuration time.Duration,
+	migrationWaitMax time.Duration,
+	expire func(),
+) {
+	// the longest wait counts from the first failure, not from the first check
+	migrationWaitDeadline := time.Now().Add(migrationWaitMax)
 
 	p.lock.Lock()
-	p.disconnectTimer = time.AfterFunc(disconnectCleanupDuration, func() {
-		p.clearDisconnectTimer()
-
+	// a running timer keeps its longest wait and its expiry
+	if p.disconnectTimer != nil {
+		p.lock.Unlock()
+		return
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(cleanupDuration, func() {
 		if p.IsClosed() || p.IsDisconnected() {
+			p.clearDisconnectTimer()
 			return
 		}
-		_ = p.Close(true, types.ParticipantCloseReasonPeerConnectionDisconnected, false)
+
+		// a completed migration closes the participant
+		wait := p.helper().IsMigratingOut(p) && time.Now().Before(migrationWaitDeadline)
+
+		p.lock.Lock()
+		// a timer cleared during the check above stays cleared
+		if p.disconnectTimer != timer {
+			p.lock.Unlock()
+			return
+		}
+		if wait {
+			timer.Reset(cleanupDuration)
+			p.lock.Unlock()
+			return
+		}
+		p.disconnectTimer = nil
+		p.lock.Unlock()
+
+		expire()
 	})
+	p.disconnectTimer = timer
 	p.lock.Unlock()
 }
 
@@ -2906,7 +2958,9 @@ func (p *ParticipantImpl) onAnyTransportFailed() {
 	p.CloseSignalConnection(types.SignallingCloseReasonTransportFailure)
 
 	// detect when participant has actually left.
-	p.setupDisconnectTimer()
+	p.setupDisconnectTimer(disconnectCleanupDuration, disconnectMigrationWaitMax, func() {
+		_ = p.Close(true, types.ParticipantCloseReasonPeerConnectionDisconnected, false)
+	})
 }
 
 // subscriberRTCPWorker sends SenderReports periodically when the participant is subscribed to
@@ -3133,7 +3187,8 @@ func (p *ParticipantImpl) releasePendingTrackOnUnknownCodecLocked(signalCid stri
 		return false
 	}
 	// a replacement queued on the cid shares the track id, releasing would drop it too
-	if pti := p.pendingTracks[signalCid]; pti != nil && len(pti.trackInfos) > 1 {
+	pti := p.pendingTracks[signalCid]
+	if pti != nil && len(pti.trackInfos) > 1 {
 		p.pubLogger.Warnw(
 			"not releasing pending track with a queued replacement, received codec is not in track info", nil,
 			"trackID", ti.Sid,
@@ -3150,6 +3205,10 @@ func (p *ParticipantImpl) releasePendingTrackOnUnknownCodecLocked(signalCid stri
 		"mime", mimeType,
 		"trackInfo", logger.Proto(ti),
 	)
+	prometheus.RecordTrackPublishFailures(ti.Type.String(), 1)
+	if pti != nil {
+		prometheus.RecordPubSubOutcome("publish", ti.Type, false, time.Since(pti.createdAt))
+	}
 	// later layers of this webrtc track must not claim another pending track, a new request
 	// for the track clears the webrtc track id along with its other cids
 	p.releasePendingTrackLocked(livekit.TrackID(ti.Sid), webrtcTrackID)
@@ -3755,6 +3814,7 @@ func (p *ParticipantImpl) mediaTrackReceived(
 				p.GetClientInfo().GetSdk(),
 				p.Kind(),
 			)
+			prometheus.RecordPubSubOutcome("publish", mt.Kind(), true, pubTime)
 
 			p.handleTrackPublished(mt, isMigrated, false)
 		}()
@@ -3870,7 +3930,7 @@ func (p *ParticipantImpl) addMediaTrack(signalCid string, ti *livekit.TrackInfo)
 		},
 		PreferVideoSizeFromMedia:         p.params.PreferVideoSizeFromMedia,
 		EnableRTPStreamRestartDetection:  p.params.EnableRTPStreamRestartDetection,
-		UpdateTrackInfoByVideoSizeChange: p.params.UseOneShotSignallingMode,
+		UpdateTrackInfoByVideoSizeChange: p.params.UseOneShotSignallingMode || ti.Source == livekit.TrackSource_SCREEN_SHARE,
 		ForceBackupCodecPolicySimulcast:  p.params.ForceBackupCodecPolicySimulcast,
 		MediaBatchIOEnabled:              p.params.MediaBatchIOEnabled,
 		OnSubscribedMaxQualityChange:     p.onSubscribedMaxQualityChange,
@@ -4294,6 +4354,15 @@ func (p *ParticipantImpl) onSubscriptionError(trackID livekit.TrackID, fatal boo
 }
 
 func (p *ParticipantImpl) onAnyTransportNegotiationFailed() {
+	// the client signals the node taking over, so no answer can arrive here
+	if p.helper().IsMigratingOut(p) {
+		p.params.Logger.Infow("negotiation failed while migrating out, waiting for migration")
+		p.setupDisconnectTimer(disconnectCleanupDuration, disconnectMigrationWaitMax, func() {
+			p.IssueFullReconnect(types.ParticipantCloseReasonNegotiateFailed)
+		})
+		return
+	}
+
 	if p.TransportManager.SinceLastSignal() < negotiationFailedTimeout/2 {
 		p.params.Logger.Infow("negotiation failed, starting full reconnect")
 	}
@@ -4508,6 +4577,12 @@ func (p *ParticipantImpl) replayJoiningReliableMessages() {
 		if len(msgCache.DestIdentities) != 0 && !slices.Contains(msgCache.DestIdentities, p.Identity()) {
 			continue
 		}
+		if p.params.ReceiveFilter != nil {
+			var dp livekit.DataPacket
+			if err := proto.Unmarshal(msgCache.Data, &dp); err != nil || !p.CanReceiveDataPacket(&dp) {
+				continue
+			}
+		}
 		if lastSeq, ok := p.reliableDataInfo.joiningMessageLastWrittenSeqs[msgCache.SenderID]; !ok || lastSeq < msgCache.Seq {
 			p.reliableDataInfo.joiningMessageLastWrittenSeqs[msgCache.SenderID] = msgCache.Seq
 		}
@@ -4700,12 +4775,10 @@ func (p *ParticipantImpl) JoinSession(join func()) {
 	}
 
 	for _, track := range p.GetPublishedTracks() {
-		p.GetTelemetryListener().OnTrackPublished(
-			p.ID(),
-			p.Identity(),
-			track.ToProto(),
-			true,
-		)
+		ti := track.ToProto()
+		// no AddTrack on a re-report, so record a synthetic publish request to pair with the success
+		p.GetTelemetryListener().OnTrackPublishRequested(p.ID(), p.Identity(), ti, false)
+		p.GetTelemetryListener().OnTrackPublished(p.ID(), p.Identity(), ti, true)
 	}
 }
 

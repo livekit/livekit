@@ -519,14 +519,15 @@ func egressEndedValue(roomName string, endedAt int64) string {
 }
 
 func parseEgressEnded(value string) (roomName string, endedAt int64, err error) {
-	s := strings.Split(value, "|")
-	if len(s) != 2 {
+	// a room name can contain the separator, the timestamp after it cannot
+	i := strings.LastIndexByte(value, '|')
+	if i < 0 {
 		err = errors.New("invalid egressEnded value")
 		return
 	}
 
-	roomName = s[0]
-	endedAt, err = strconv.ParseInt(s[1], 10, 64)
+	roomName = value[:i]
+	endedAt, err = strconv.ParseInt(value[i+1:], 10, 64)
 	return
 }
 

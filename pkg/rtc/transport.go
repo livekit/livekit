@@ -100,6 +100,7 @@ var (
 	ErrNoICETransport                    = errors.New("no ICE transport")
 	ErrIceRestartWithoutLocalSDP         = errors.New("ICE restart without local SDP settled")
 	ErrIceRestartOnClosedPeerConnection  = errors.New("ICE restart on closed peer connection")
+	ErrIceRestartAfterShutdown           = errors.New("ICE restart after ICE shutdown")
 	ErrNoTransceiver                     = errors.New("no transceiver")
 	ErrNoSender                          = errors.New("no sender")
 	ErrMidNotFound                       = errors.New("mid not found")
@@ -123,6 +124,7 @@ const (
 	signalSendOffer
 	signalRemoteDescriptionReceived
 	signalICERestart
+	signalShutdownICE
 )
 
 func (s signal) String() string {
@@ -139,6 +141,8 @@ func (s signal) String() string {
 		return "REMOTE_DESCRIPTION_RECEIVED"
 	case signalICERestart:
 		return "ICE_RESTART"
+	case signalShutdownICE:
+		return "SHUTDOWN_ICE"
 	default:
 		return fmt.Sprintf("%d", int(s))
 	}
@@ -231,6 +235,7 @@ type PCTransport struct {
 	tcpICETimer                    *time.Timer
 	connectAfterICETimer           *time.Timer // timer to wait for pc to connect after ice connected
 	resetShortConnOnICERestart     atomic.Bool
+	iceShutdown                    atomic.Bool
 	signalingRTT                   atomic.Uint32 // milliseconds
 
 	hasFullyEstablishedRecorded bool
@@ -334,6 +339,7 @@ type TransportParams struct {
 
 	EnableDataTracks bool
 	EnableWarp       bool
+	EnableDTLSPQC    bool
 }
 
 func newPeerConnection(
@@ -373,7 +379,19 @@ func newPeerConnection(
 
 	// Change elliptic curve to improve connectivity
 	// https://github.com/pion/dtls/pull/474
-	se.SetDTLSEllipticCurves(elliptic.X25519, elliptic.P384, elliptic.P256)
+	if params.EnableDTLSPQC {
+		// As the DTLS server, the first curve in our list that the client supports is selected,
+		// so X25519MLKEM768 must lead for it to be used. As the DTLS client, the first curve decides
+		// the ClientHello key share; keep X25519 there, as an X25519MLKEM768 share (1.2 KB) fragments
+		// the ClientHello, which some DTLS servers (e.g. older mbedTLS on ESP32) reject.
+		if params.ClientInfo.SupportsAnswerDTLSRoleServer() {
+			se.SetDTLSEllipticCurves(elliptic.X25519MLKEM768, elliptic.X25519, elliptic.P384, elliptic.P256)
+		} else {
+			se.SetDTLSEllipticCurves(elliptic.X25519, elliptic.X25519MLKEM768, elliptic.P384, elliptic.P256)
+		}
+	} else {
+		se.SetDTLSEllipticCurves(elliptic.X25519, elliptic.P384, elliptic.P256)
+	}
 
 	// Disable close by dtls to avoid peerconnection close too early in migration
 	// https://github.com/pion/webrtc/pull/2961
@@ -874,6 +892,10 @@ func (t *PCTransport) onICECandidateTrickle(c *webrtc.ICECandidate) {
 }
 
 func (t *PCTransport) handleConnectionFailed(forceShortConn bool) {
+	if t.iceShutdown.Load() {
+		return
+	}
+
 	isShort := forceShortConn
 	if !isShort {
 		var duration time.Duration
@@ -2078,6 +2100,17 @@ func (t *PCTransport) ICERestart() error {
 	return nil
 }
 
+func (t *PCTransport) ShutdownICE() {
+	t.iceShutdown.Store(true)
+	t.postEvent(event{
+		signal: signalShutdownICE,
+	})
+}
+
+func (t *PCTransport) IsICEShutdown() bool {
+	return t.iceShutdown.Load()
+}
+
 func (t *PCTransport) ResetShortConnOnICERestart() {
 	t.resetShortConnOnICERestart.Store(true)
 }
@@ -2369,6 +2402,10 @@ func (t *PCTransport) parseTrackMid(sd webrtc.SessionDescription, senders map[st
 func (t *PCTransport) postEvent(e event) {
 	e.PCTransport = t
 	t.eventsQueue.Enqueue(func(e event) {
+		if e.iceShutdown.Load() && e.signal != signalShutdownICE {
+			return
+		}
+
 		var err error
 		switch e.signal {
 		case signalICEGatheringComplete:
@@ -2383,6 +2420,8 @@ func (t *PCTransport) postEvent(e event) {
 			err = e.handleRemoteDescriptionReceived(e)
 		case signalICERestart:
 			err = e.handleICERestart(e)
+		case signalShutdownICE:
+			e.handleShutdownICE()
 		}
 		if err != nil {
 			if !e.isClosed.Load() {
@@ -3098,6 +3137,14 @@ func (t *PCTransport) doICERestart() error {
 			return t.createAndSendOffer(&webrtc.OfferOptions{ICERestart: true})
 		}
 	}
+}
+
+func (t *PCTransport) handleShutdownICE() {
+	if _, err := t.pc.CreateOffer(&webrtc.OfferOptions{ICERestart: true}); err != nil {
+		t.params.Logger.Warnw("failed to shut down ICE", err)
+		return
+	}
+	t.params.Logger.Debugw("ICE shut down")
 }
 
 func (t *PCTransport) handleICERestart(_ event) error {

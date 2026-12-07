@@ -408,6 +408,8 @@ type LimitConfig struct {
 
 	MaxDataTrackCustomEncodingLength int `yaml:"max_data_track_custom_encoding_length,omitempty"`
 
+	TokenRoomConfigLimitsWarnOnly bool `yaml:"-"`
+
 	// video subscribes per second on this node at which to measure, in shadow, how long
 	// pacing would delay subscribes; empty turns the measurement off
 	SubscribePaceShadowRates []float64 `yaml:"subscribe_pace_shadow_rates,omitempty"`
