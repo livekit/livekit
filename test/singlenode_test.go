@@ -715,6 +715,20 @@ func TestSingleNodeCloseNonRTCRoom(t *testing.T) {
 	closeNonRTCRoom(t)
 }
 
+func TestSingleNodeJoinRacingDeleteRoom(t *testing.T) {
+	if testing.Short() {
+		t.SkipNow()
+		return
+	}
+
+	_, finish := setupSingleNodeTestWithConfig("TestSingleNodeJoinRacingDeleteRoom", func(conf *config.Config) {
+		conf.Room.AutoCreate = false
+	})
+	defer finish()
+
+	scenarioJoinRacingDeleteRoom(t, defaultServerPort)
+}
+
 func TestAutoCreate(t *testing.T) {
 	if testing.Short() {
 		t.SkipNow()

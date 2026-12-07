@@ -101,6 +101,54 @@ room:
 		require.Equal(t, uint32(100), internal.GetPlayoutDelay().GetMin())
 		require.Equal(t, uint32(77), room.EmptyTimeout)
 	})
+
+	t.Run("a create that is not explicit only loads a stored room when auto create is off", func(t *testing.T) {
+		conf, err := config.NewConfig("", true, nil, nil)
+		require.NoError(t, err)
+		conf.Room.AutoCreate = false
+
+		node, err := routing.NewLocalNode(conf)
+		require.NoError(t, err)
+		router := &routingfakes.FakeRouter{}
+		router.GetNodeForRoomReturns(node.Clone(), nil)
+
+		missing := &servicefakes.FakeObjectStore{}
+		missing.LoadRoomReturns(nil, nil, service.ErrRoomNotFound)
+		ra, err := service.NewRoomAllocator(conf, router, missing)
+		require.NoError(t, err)
+		_, _, _, _, err = ra.CreateRoom(context.Background(), &livekit.CreateRoomRequest{Name: "myroom"}, false)
+		require.ErrorIs(t, err, service.ErrRoomNotFound)
+		require.Zero(t, missing.StoreRoomCallCount())
+		require.Equal(t, 1, missing.UnlockRoomCallCount())
+
+		_, _, _, created, err := ra.CreateRoom(context.Background(), &livekit.CreateRoomRequest{Name: "myroom"}, true)
+		require.NoError(t, err)
+		require.True(t, created)
+		require.Equal(t, 1, missing.StoreRoomCallCount())
+
+		stored := &servicefakes.FakeObjectStore{}
+		stored.LoadRoomReturns(&livekit.Room{Sid: "RM_existing", Name: "myroom"}, &livekit.RoomInternal{}, nil)
+		ra, err = service.NewRoomAllocator(conf, router, stored)
+		require.NoError(t, err)
+		room, _, _, created, err := ra.CreateRoom(context.Background(), &livekit.CreateRoomRequest{Name: "myroom"}, false)
+		require.NoError(t, err)
+		require.False(t, created)
+		require.Equal(t, "RM_existing", room.Sid)
+	})
+
+	t.Run("a create that is not explicit creates when auto create is on", func(t *testing.T) {
+		conf, err := config.NewConfig("", true, nil, nil)
+		require.NoError(t, err)
+		require.True(t, conf.Room.AutoCreate)
+
+		node, err := routing.NewLocalNode(conf)
+		require.NoError(t, err)
+
+		ra, _ := newTestRoomAllocator(t, conf, node.Clone())
+		_, _, _, created, err := ra.CreateRoom(context.Background(), &livekit.CreateRoomRequest{Name: "myroom"}, false)
+		require.NoError(t, err)
+		require.True(t, created)
+	})
 }
 
 func SelectRoomNode(t *testing.T) {
