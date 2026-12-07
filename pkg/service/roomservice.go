@@ -38,7 +38,7 @@ import (
 type RoomService struct {
 	limitConf         config.LimitConfig
 	apiConf           config.APIConfig
-	router            routing.MessageRouter
+	router            routing.Router
 	roomAllocator     RoomAllocator
 	roomStore         ServiceStore
 	egressLauncher    rtc.EgressLauncher
@@ -54,7 +54,7 @@ type RoomService struct {
 func NewRoomService(
 	limitConf config.LimitConfig,
 	apiConf config.APIConfig,
-	router routing.MessageRouter,
+	router routing.Router,
 	roomAllocator RoomAllocator,
 	serviceStore ServiceStore,
 	egressLauncher rtc.EgressLauncher,
@@ -140,11 +140,55 @@ func (s *RoomService) ListRooms(ctx context.Context, req *livekit.ListRoomsReque
 		return nil, err
 	}
 
+	if req.DrainingOnly {
+		if rooms, err = s.filterRoomsOnDrainingNodes(ctx, rooms); err != nil {
+			return nil, err
+		}
+	}
+
 	res := &livekit.ListRoomsResponse{
 		Rooms: rooms,
 	}
 	RecordResponse(ctx, res)
 	return res, nil
+}
+
+func (s *RoomService) filterRoomsOnDrainingNodes(ctx context.Context, rooms []*livekit.Room) ([]*livekit.Room, error) {
+	if len(rooms) == 0 {
+		return rooms, nil
+	}
+	nodes, err := s.router.ListNodes()
+	if err != nil {
+		return nil, err
+	}
+	draining := make(map[livekit.NodeID]struct{})
+	for _, n := range nodes {
+		if n.State == livekit.NodeState_SHUTTING_DOWN {
+			draining[livekit.NodeID(n.Id)] = struct{}{}
+		}
+	}
+	if len(draining) == 0 {
+		return []*livekit.Room{}, nil
+	}
+
+	roomNames := make([]livekit.RoomName, len(rooms))
+	for i, room := range rooms {
+		roomNames[i] = livekit.RoomName(room.Name)
+	}
+	roomNodes, err := s.router.GetNodeIDsForRooms(ctx, roomNames)
+	if err != nil {
+		return nil, err
+	}
+
+	filtered := make([]*livekit.Room, 0, len(rooms))
+	for _, room := range rooms {
+		if nodeID, ok := roomNodes[livekit.RoomName(room.Name)]; ok {
+			if _, isDraining := draining[nodeID]; isDraining {
+				filtered = append(filtered, room)
+			}
+		}
+	}
+	return filtered, nil
 }
 
 func (s *RoomService) DeleteRoom(ctx context.Context, req *livekit.DeleteRoomRequest) (*livekit.DeleteRoomResponse, error) {
