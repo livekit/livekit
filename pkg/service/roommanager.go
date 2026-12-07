@@ -325,6 +325,21 @@ func (r *RoomManager) StartSession(
 	apiKey, _, _ := r.getFirstKeyPair()
 
 	participant := room.GetParticipant(pi.Identity)
+	if participant != nil && pi.Reconnect && pi.ID != "" && pi.ID != participant.ID() {
+		// The identity is held by another session, for example one that joined from
+		// another device and replaced the participant this client resumes. Resuming it
+		// would take that session's signal connection, so handle the resume as one for a
+		// participant missing from the room, and leave the live session alone.
+		logger.Infow("cannot resume a participant replaced by another session",
+			"room", room.Name(),
+			"nodeID", r.currentNode.NodeID(),
+			"participant", pi.Identity,
+			"pID", pi.ID,
+			"currentPID", participant.ID(),
+			"reason", pi.ReconnectReason,
+		)
+		participant = nil
+	}
 	if participant != nil {
 		// When reconnecting, it means WS has interrupted but underlying peer connection is still ok in this state,
 		// we'll keep the participant SID, and just swap the sink for the underlying connection
