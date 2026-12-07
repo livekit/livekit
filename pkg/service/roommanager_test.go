@@ -18,10 +18,12 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/livekit/mediatransportutil/pkg/rtcconfig"
+	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/rpc"
 	"github.com/livekit/protocol/utils"
@@ -31,6 +33,7 @@ import (
 	"github.com/livekit/livekit-server/pkg/routing"
 	"github.com/livekit/livekit-server/pkg/routing/routingfakes"
 	"github.com/livekit/livekit-server/pkg/rtc"
+	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/service"
 	"github.com/livekit/livekit-server/pkg/telemetry/telemetryfakes"
 )
@@ -189,6 +192,119 @@ func TestStartSessionConnectLimits(t *testing.T) {
 			require.ErrorIs(t, err, tc.Err)
 		})
 	}
+}
+
+// TestStartSessionJoinRacingRoomClose covers #4972: with room.auto_create
+// disabled, a join landing while DeleteRoom is still tearing the room down
+// must be refused like a join to a room that was never created, instead of
+// resurrecting the dying room from its not-yet-cleared store record.
+func TestStartSessionJoinRacingRoomClose(t *testing.T) {
+	conf, err := config.NewConfig("", true, nil, nil)
+	require.NoError(t, err)
+	conf.Room.AutoCreate = false
+	rm := newTestRoomManager(t, conf, nil)
+
+	ctx := context.Background()
+	_, err = rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: "room-a"})
+	require.NoError(t, err)
+
+	room := rm.GetRoom(ctx, "room-a")
+	require.NotNil(t, room)
+
+	// park the teardown: the participant's Close blocks, so the room stays
+	// closed-but-registered and its store record is not cleared yet
+	participant := rtc.NewMockParticipant("p1", types.CurrentProtocol, false, true, room.LocalParticipantListener())
+	closeStarted := make(chan struct{})
+	releaseClose := make(chan struct{})
+	var closeOnce sync.Once
+	participant.CloseCalls(func(bool, types.ParticipantCloseReason, bool) error {
+		closeOnce.Do(func() { close(closeStarted) })
+		<-releaseClose
+		return nil
+	})
+	require.NoError(t, room.Join(participant, nil, &rtc.ParticipantOptions{AutoSubscribe: true}, nil))
+
+	deleteDone := make(chan error, 1)
+	go func() {
+		_, err := rm.DeleteRoom(ctx, &livekit.DeleteRoomRequest{Room: "room-a"})
+		deleteDone <- err
+	}()
+
+	select {
+	case <-closeStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("DeleteRoom never started closing participants")
+	}
+
+	// the racing join must not resurrect the closing room
+	err = rm.StartSession(ctx, routing.ParticipantInit{
+		Identity:   "p2",
+		Grants:     &auth.ClaimGrants{Identity: "p2", Video: &auth.VideoGrant{Room: "room-a"}},
+		Client:     &livekit.ClientInfo{},
+		CreateRoom: &livekit.CreateRoomRequest{Name: "room-a"},
+	}, &routingfakes.FakeMessageSource{}, &routingfakes.FakeMessageSink{}, false)
+	require.ErrorIs(t, err, service.ErrRoomNotFound)
+
+	// the refused join left the closing room registered and untouched
+	require.Same(t, room, rm.GetRoom(ctx, "room-a"))
+
+	close(releaseClose)
+	require.NoError(t, <-deleteDone)
+	require.Nil(t, rm.GetRoom(ctx, "room-a"))
+}
+
+// The create-only session start (no participant identity) is how an explicit
+// CreateRoom materializes the room on the RTC node; it must not be subject to
+// the join gate.
+func TestStartSessionCreateOnlyDuringRoomClose(t *testing.T) {
+	conf, err := config.NewConfig("", true, nil, nil)
+	require.NoError(t, err)
+	conf.Room.AutoCreate = false
+	rm := newTestRoomManager(t, conf, nil)
+
+	ctx := context.Background()
+	_, err = rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: "room-a"})
+	require.NoError(t, err)
+
+	room := rm.GetRoom(ctx, "room-a")
+	require.NotNil(t, room)
+
+	participant := rtc.NewMockParticipant("p1", types.CurrentProtocol, false, true, room.LocalParticipantListener())
+	closeStarted := make(chan struct{})
+	releaseClose := make(chan struct{})
+	var closeOnce sync.Once
+	participant.CloseCalls(func(bool, types.ParticipantCloseReason, bool) error {
+		closeOnce.Do(func() { close(closeStarted) })
+		<-releaseClose
+		return nil
+	})
+	require.NoError(t, room.Join(participant, nil, &rtc.ParticipantOptions{AutoSubscribe: true}, nil))
+
+	deleteDone := make(chan error, 1)
+	go func() {
+		_, err := rm.DeleteRoom(ctx, &livekit.DeleteRoomRequest{Room: "room-a"})
+		deleteDone <- err
+	}()
+
+	select {
+	case <-closeStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("DeleteRoom never started closing participants")
+	}
+
+	err = rm.StartSession(ctx, routing.ParticipantInit{
+		CreateRoom: &livekit.CreateRoomRequest{Name: "room-a"},
+	}, nil, nil, false)
+	require.NoError(t, err)
+
+	// the explicit create path revived the name with a fresh local room
+	recreated := rm.GetRoom(ctx, "room-a")
+	require.NotNil(t, recreated)
+	require.NotSame(t, room, recreated)
+
+	close(releaseClose)
+	require.NoError(t, <-deleteDone)
+	recreated.Close(types.RoomCloseReasonUnknown)
 }
 
 const roomPresetConfig = `

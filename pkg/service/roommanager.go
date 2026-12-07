@@ -278,7 +278,7 @@ func (r *RoomManager) Stop() {
 }
 
 func (r *RoomManager) CreateRoom(ctx context.Context, req *livekit.CreateRoomRequest) (*livekit.Room, error) {
-	room, err := r.getOrCreateRoom(ctx, req)
+	room, err := r.getOrCreateRoom(ctx, req, false)
 	if err != nil {
 		return nil, err
 	}
@@ -304,7 +304,7 @@ func (r *RoomManager) StartSession(
 	}
 
 	createRoom := pi.CreateRoom
-	room, err := r.getOrCreateRoom(ctx, createRoom)
+	room, err := r.getOrCreateRoom(ctx, createRoom, pi.Identity != "")
 	if err != nil {
 		if pi.Identity != "" {
 			prometheus.IncrementParticipantRtcCanceled(1, false, pi.Client.GetSdk())
@@ -648,15 +648,29 @@ func (r *RoomManager) StartSession(
 }
 
 // create the actual room object, to be used on RTC node
-func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.CreateRoomRequest) (*rtc.Room, error) {
+// forJoin is true when the room is fetched to start a participant session, as
+// opposed to an explicit CreateRoom request
+func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.CreateRoomRequest, forJoin bool) (*rtc.Room, error) {
 	roomName := livekit.RoomName(createRoom.Name)
 
 	r.lock.RLock()
 	lastSeenRoom := r.rooms[roomName]
 	r.lock.RUnlock()
 
-	if lastSeenRoom != nil && lastSeenRoom.Hold() {
-		return lastSeenRoom, nil
+	if lastSeenRoom != nil {
+		if lastSeenRoom.Hold() {
+			return lastSeenRoom, nil
+		}
+		if forJoin && !r.config.Room.AutoCreate {
+			// the room under this name is already closed, but its teardown is
+			// still in flight: the store and routing records are only cleared
+			// when the room's OnClose cleanup runs. A join loading the dying
+			// instance's record here would resurrect the room even though it
+			// was deleted. With auto_create disabled a deleted room's join
+			// tokens must stay dead, so refuse the join the same way as a room
+			// that was never created
+			return nil, ErrRoomNotFound
+		}
 	}
 
 	// create new room, get details first
