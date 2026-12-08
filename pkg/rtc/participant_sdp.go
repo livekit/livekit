@@ -368,23 +368,13 @@ func (p *ParticipantImpl) configurePublisherAnswer(answer webrtc.SessionDescript
 			}
 
 			opusFmtpPT := strconv.Itoa(int(opusPT))
-			attrs := m.Attributes[:0]
-			for _, attr := range m.Attributes {
-				if pt, _, _ := strings.Cut(attr.Value, " "); attr.Key == "fmtp" && pt == opusFmtpPT {
-					changed = true
-					var ok bool
-					attr.Value, ok = rewriteOpusFmtp(
-						attr.Value,
-						!slices.Contains(ti.AudioFeatures, livekit.AudioTrackFeature_TF_NO_DTX),
-						slices.Contains(ti.AudioFeatures, livekit.AudioTrackFeature_TF_STEREO),
-					)
-					if !ok {
-						continue
-					}
-				}
-				attrs = append(attrs, attr)
-			}
-			m.Attributes = attrs
+			changed = rewriteOpusFmtpAttr(m, opusFmtpPT, func(fmtp string) (string, bool) {
+				return rewriteOpusFmtp(
+					fmtp,
+					!slices.Contains(ti.AudioFeatures, livekit.AudioTrackFeature_TF_NO_DTX),
+					slices.Contains(ti.AudioFeatures, livekit.AudioTrackFeature_TF_STEREO),
+				)
+			}) || changed
 
 		default:
 			continue
@@ -402,6 +392,25 @@ func (p *ParticipantImpl) configurePublisherAnswer(answer webrtc.SessionDescript
 	}
 	answer.SDP = string(bytes)
 	return answer
+}
+
+// rewrites the section's fmtp line for payload type pt, dropping it when rewrite returns false, and
+// reports whether the section had one
+func rewriteOpusFmtpAttr(m *sdp.MediaDescription, pt string, rewrite func(string) (string, bool)) bool {
+	found := false
+	attrs := m.Attributes[:0]
+	for _, attr := range m.Attributes {
+		if linePT, _, _ := strings.Cut(attr.Value, " "); attr.Key == "fmtp" && linePT == pt {
+			found = true
+			var ok bool
+			if attr.Value, ok = rewrite(attr.Value); !ok {
+				continue
+			}
+		}
+		attrs = append(attrs, attr)
+	}
+	m.Attributes = attrs
+	return found
 }
 
 // rewrites by key, so a leading stereo=1 or usedtx=1 is replaced too and the rest keep their order;
