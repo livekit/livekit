@@ -1307,18 +1307,14 @@ func (conf *Config) updateFromCLI(c *cli.Command, baseFlags []cli.Flag) error {
 }
 
 func (conf *Config) unmarshalKeys(keys string) error {
-	temp := make(map[string]any)
+	// decode into strings like the config file and key file do, so a secret
+	// that YAML reads as a number or bool is kept instead of dropped
+	temp := make(map[string]string)
 	if err := yaml.Unmarshal([]byte(keys), temp); err != nil {
 		return err
 	}
 
-	conf.Keys = make(map[string]string, len(temp))
-
-	for key, val := range temp {
-		if secret, ok := val.(string); ok {
-			conf.Keys[key] = secret
-		}
-	}
+	conf.Keys = temp
 	return nil
 }
 
