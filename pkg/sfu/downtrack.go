@@ -251,6 +251,7 @@ type DownTrackParams struct {
 	DisableSenderReportPassThrough bool
 	SupportsCodecChange            bool
 	StripPacketTrailer             bool
+	DisableBlankVideoFrames        bool // subscriber needs no blank key frames to flush its video decoder on close
 	EnableStartAtDesiredQuality    bool
 	RTXBudget                      RTXBudgetConfig
 	EnableFlexFEC                  bool
@@ -1927,6 +1928,11 @@ func (d *DownTrack) writeBlankFrameRTP(duration float32, generation uint32) chan
 	go func() {
 		// don't send if not writable OR nothing has been sent
 		if !d.writable.Load() || !d.rtpStats.IsActive() {
+			close(done)
+			return
+		}
+
+		if d.kind == webrtc.RTPCodecTypeVideo && d.params.DisableBlankVideoFrames {
 			close(done)
 			return
 		}
