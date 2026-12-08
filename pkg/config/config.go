@@ -1314,7 +1314,14 @@ func (conf *Config) unmarshalKeys(keys string) error {
 		return err
 	}
 
-	conf.Keys = temp
+	// a key without a secret cannot authenticate, so leave it out: with no
+	// usable key, startup fails or dev mode falls back to its loopback-only key
+	conf.Keys = make(map[string]string, len(temp))
+	for key, secret := range temp {
+		if secret != "" {
+			conf.Keys[key] = secret
+		}
+	}
 	return nil
 }
 
