@@ -1010,6 +1010,16 @@ func TestRoomUpdate(t *testing.T) {
 	})
 }
 
+func TestToProtoUncachedSkipsDisconnected(t *testing.T) {
+	rm := newRoomWithParticipants(t, testRoomOpts{num: 2})
+	defer rm.Close(types.RoomCloseReasonUnknown)
+	require.EqualValues(t, 2, rm.ToProtoUncached().NumParticipants)
+
+	// a participant that closed itself is still in the room until RemoveParticipant runs
+	rm.GetParticipants()[0].(*typesfakes.FakeLocalParticipant).IsDisconnectedReturns(true)
+	require.EqualValues(t, 1, rm.ToProtoUncached().NumParticipants)
+}
+
 type testRoomOpts struct {
 	num                  int
 	numHidden            int

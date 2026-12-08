@@ -328,6 +328,12 @@ func (r *Room) ToProto() *livekit.Room {
 	return r.protoProxy.Get()
 }
 
+// ToProtoUncached builds the room from the participants in it now. ToProto returns the
+// ProtoProxy snapshot, which can trail a join or leave by up to two roomUpdateIntervals.
+func (r *Room) ToProtoUncached() *livekit.Room {
+	return r.updateProto()
+}
+
 func (r *Room) Name() livekit.RoomName {
 	return livekit.RoomName(r.protoRoom.Name)
 }
@@ -1596,6 +1602,11 @@ func (r *Room) updateProto() *livekit.Room {
 	room.NumPublishers = 0
 	room.NumParticipants = 0
 	for _, p := range r.GetParticipants() {
+		// a participant that closed itself stays in the room until RemoveParticipant,
+		// which runs on another goroutine, catches up
+		if p.IsDisconnected() {
+			continue
+		}
 		if !p.IsDependent() {
 			room.NumParticipants++
 		}
