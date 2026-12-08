@@ -55,11 +55,13 @@ func TestConfig_UnmarshalKeys(t *testing.T) {
 	// a value that is not a scalar is an error, not a silently missing key
 	require.Error(t, conf.unmarshalKeys("key1:\n  nested: secret"))
 
-	// keys with a null or empty secret are left out, so they do not count as configured
-	for _, keys := range []string{"key1:", "key1: ", "key1: ~", "key1: null", "key1: ''"} {
+	// a null secret is left out and a quoted empty one is kept, as before
+	for _, keys := range []string{"key1:", "key1: ", "key1: ~", "key1: null"} {
 		require.NoError(t, conf.unmarshalKeys(keys), keys)
 		require.Empty(t, conf.Keys, keys)
 	}
+	require.NoError(t, conf.unmarshalKeys("key1: ''"))
+	require.Equal(t, map[string]string{"key1": ""}, conf.Keys)
 	require.NoError(t, conf.unmarshalKeys("key1:\nkey2: secret2"))
 	require.Equal(t, map[string]string{"key2": "secret2"}, conf.Keys)
 

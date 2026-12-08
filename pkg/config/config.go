@@ -1309,17 +1309,16 @@ func (conf *Config) updateFromCLI(c *cli.Command, baseFlags []cli.Flag) error {
 func (conf *Config) unmarshalKeys(keys string) error {
 	// decode into strings like the config file and key file do, so a secret
 	// that YAML reads as a number or bool is kept instead of dropped
-	temp := make(map[string]string)
+	temp := make(map[string]*string)
 	if err := yaml.Unmarshal([]byte(keys), temp); err != nil {
 		return err
 	}
 
-	// a key without a secret cannot authenticate, so leave it out: with no
-	// usable key, startup fails or dev mode falls back to its loopback-only key
+	// a null secret (nil here) is left out, as it was before
 	conf.Keys = make(map[string]string, len(temp))
 	for key, secret := range temp {
-		if secret != "" {
-			conf.Keys[key] = secret
+		if secret != nil {
+			conf.Keys[key] = *secret
 		}
 	}
 	return nil
