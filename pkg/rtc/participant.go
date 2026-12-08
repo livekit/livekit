@@ -438,6 +438,7 @@ func NewParticipant(params ParticipantParams) (*ParticipantImpl, error) {
 	p.dataChannelStats = NewBytesTrackStats(
 		p.params.Country,
 		BytesTrackIDForParticipantID(BytesTrackTypeData, p.ID()),
+		"",
 		p.ID(),
 		params.Grants.GetParticipantKind(),
 		params.Grants.GetKindDetails(),
@@ -1540,6 +1541,7 @@ func (p *ParticipantImpl) SetMigrateInfo(
 				BytesTrackStats: NewBytesTrackStats(
 					p.params.Country,
 					livekit.TrackID(dti.Sid),
+					dti.Name,
 					p.ID(),
 					p.Kind(),
 					p.KindDetails(),

@@ -17,6 +17,8 @@ package rtc
 import (
 	"context"
 	"fmt"
+	"math"
+	"strings"
 	"sync"
 	"time"
 
@@ -49,25 +51,29 @@ type TrafficTotals struct {
 
 // --------------------------------
 
-// stats for signal and data channel
+// stats for signal, data channel and data tracks
 type BytesTrackStats struct {
 	country                              string
 	pID                                  livekit.ParticipantID
 	kind                                 livekit.ParticipantInfo_Kind
 	kindDetails                          []livekit.ParticipantInfo_KindDetail
 	trackID                              livekit.TrackID
+	trackName                            string
 	send, recv                           atomic.Uint64
 	sendMessages, recvMessages           atomic.Uint32
+	sendFrames, recvFrames               atomic.Uint32
 	totalSendBytes, totalRecvBytes       atomic.Uint64
 	totalSendMessages, totalRecvMessages atomic.Uint32
 	telemetryListener                    func() types.ParticipantTelemetryListener
 	reporter                             roomobs.TrackReporter
+	lastReportAt                         time.Time
 	done                                 core.Fuse
 }
 
 func NewBytesTrackStats(
 	country string,
 	trackID livekit.TrackID,
+	trackName string,
 	pID livekit.ParticipantID,
 	kind livekit.ParticipantInfo_Kind,
 	kindDetails []livekit.ParticipantInfo_KindDetail,
@@ -80,6 +86,7 @@ func NewBytesTrackStats(
 		kind:              kind,
 		kindDetails:       kindDetails,
 		trackID:           trackID,
+		trackName:         trackName,
 		telemetryListener: telemetryListener,
 		reporter:          participantReporter.WithTrack(trackID.String()),
 	}
@@ -93,27 +100,20 @@ func (s *BytesTrackStats) AddBytes(bytes uint64, isSend bool) {
 		s.sendMessages.Inc()
 		s.totalSendBytes.Add(bytes)
 		s.totalSendMessages.Inc()
-
-		s.reporter.Tx(func(tx roomobs.TrackTx) {
-			tx.ParticipantSession().ReportKindCode(roomobs.ParticipantKindCode(s.kind))
-			tx.ParticipantSession().ReportKindDetailsCodes(roomobs.ParticipantKindDetailsCodes(s.kindDetails))
-			tx.ReportType(roomobs.TrackTypeData)
-			tx.ReportSendBytes(uint32(bytes))
-			tx.ReportSendPackets(1)
-		})
 	} else {
 		s.recv.Add(bytes)
 		s.recvMessages.Inc()
 		s.totalRecvBytes.Add(bytes)
 		s.totalRecvMessages.Inc()
+	}
+}
 
-		s.reporter.Tx(func(tx roomobs.TrackTx) {
-			tx.ParticipantSession().ReportKindCode(roomobs.ParticipantKindCode(s.kind))
-			tx.ParticipantSession().ReportKindDetailsCodes(roomobs.ParticipantKindDetailsCodes(s.kindDetails))
-			tx.ReportType(roomobs.TrackTypeData)
-			tx.ReportRecvBytes(uint32(bytes))
-			tx.ReportRecvPackets(1)
-		})
+// AddFrame counts a data track frame. Call it for the packet that ends the frame.
+func (s *BytesTrackStats) AddFrame(isSend bool) {
+	if isSend {
+		s.sendFrames.Inc()
+	} else {
+		s.recvFrames.Inc()
 	}
 }
 
@@ -132,8 +132,14 @@ func (s *BytesTrackStats) Stop() {
 }
 
 func (s *BytesTrackStats) report() {
-	if recv := s.recv.Swap(0); recv > 0 {
-		packets := s.recvMessages.Swap(0)
+	now := time.Now()
+	durationMs := min(now.Sub(s.lastReportAt).Milliseconds(), math.MaxUint16)
+	s.lastReportAt = now
+
+	// Gate on packets, not bytes: an empty message still counts as a packet.
+	if packets := s.recvMessages.Swap(0); packets > 0 {
+		recv := s.recv.Swap(0)
+		frames := s.recvFrames.Swap(0)
 		s.telemetryListener().OnTrackStats(
 			telemetry.StatsKeyForData(s.country, livekit.StreamType_UPSTREAM, s.pID, s.trackID),
 			&livekit.AnalyticsStat{
@@ -145,10 +151,25 @@ func (s *BytesTrackStats) report() {
 				},
 			},
 		)
+
+		s.reporter.Tx(func(tx roomobs.TrackTx) {
+			tx.ParticipantSession().ReportKindCode(roomobs.ParticipantKindCode(s.kind))
+			tx.ParticipantSession().ReportKindDetailsCodes(roomobs.ParticipantKindDetailsCodes(s.kindDetails))
+			tx.ReportType(roomobs.TrackTypeData)
+			if strings.HasPrefix(string(s.trackID), utils.DataTrackPrefix) {
+				tx.ReportName(s.trackName)
+				tx.ReportKind(roomobs.TrackKindPub)
+				tx.ReportDuration(uint16(durationMs))
+				tx.ReportFrames(uint16(min(frames, math.MaxUint16)))
+			}
+			tx.ReportRecvBytes(uint32(recv))
+			tx.ReportRecvPackets(packets)
+		})
 	}
 
-	if send := s.send.Swap(0); send > 0 {
-		packets := s.sendMessages.Swap(0)
+	if packets := s.sendMessages.Swap(0); packets > 0 {
+		send := s.send.Swap(0)
+		frames := s.sendFrames.Swap(0)
 		s.telemetryListener().OnTrackStats(
 			telemetry.StatsKeyForData(s.country, livekit.StreamType_DOWNSTREAM, s.pID, s.trackID),
 			&livekit.AnalyticsStat{
@@ -160,10 +181,25 @@ func (s *BytesTrackStats) report() {
 				},
 			},
 		)
+
+		s.reporter.Tx(func(tx roomobs.TrackTx) {
+			tx.ParticipantSession().ReportKindCode(roomobs.ParticipantKindCode(s.kind))
+			tx.ParticipantSession().ReportKindDetailsCodes(roomobs.ParticipantKindDetailsCodes(s.kindDetails))
+			tx.ReportType(roomobs.TrackTypeData)
+			if strings.HasPrefix(string(s.trackID), utils.DataTrackPrefix) {
+				tx.ReportName(s.trackName)
+				tx.ReportKind(roomobs.TrackKindSub)
+				tx.ReportDuration(uint16(durationMs))
+				tx.ReportFrames(uint16(min(frames, math.MaxUint16)))
+			}
+			tx.ReportSendBytes(uint32(send))
+			tx.ReportSendPackets(packets)
+		})
 	}
 }
 
 func (s *BytesTrackStats) worker() {
+	s.lastReportAt = time.Now()
 	ticker := time.NewTicker(5 * time.Second)
 	defer func() {
 		ticker.Stop()
