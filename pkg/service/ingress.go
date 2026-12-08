@@ -159,14 +159,17 @@ func (s *IngressService) CreateIngressWithUrl(ctx context.Context, urlStr string
 		urlStr = urlObj.String()
 	}
 
-	reqID := RequestID(ctx)
-	var sk string
-	if req.InputType != livekit.IngressInput_URL_INPUT {
+	var ingressID, sk string
+	if req.InputType == livekit.IngressInput_URL_INPUT {
+		// Each URL pull create starts a session, so a repeated request ID must not reuse the ingress ID.
+		ingressID = guid.New(utils.IngressPrefix)
+	} else {
+		ingressID = DeterministicID(utils.IngressPrefix, RequestID(ctx))
 		sk = guid.New("")
 	}
 
 	info := &livekit.IngressInfo{
-		IngressId:           DeterministicID(utils.IngressPrefix, reqID),
+		IngressId:           ingressID,
 		Name:                req.Name,
 		StreamKey:           sk,
 		Url:                 urlStr,
