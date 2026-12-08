@@ -2683,9 +2683,17 @@ func (p *ParticipantImpl) handleReceivedDataMessage(kind livekit.DataPacket_Kind
 	// trust the channel that it came in as the source of truth
 	dp.Kind = kind
 
+	// An agent may name the participant it is sending on behalf of in either participant_identity
+	// or data_stream_on_behalf_of_identity. Treat the latter as the former when participant_identity
+	// is empty, so it goes through the same checks below; the field itself is always recomputed.
+	if p.IsAgent() && dp.ParticipantIdentity == "" {
+		dp.ParticipantIdentity = dp.DataStreamOnBehalfOfIdentity
+	}
+
 	shouldForwardData := true
 	shouldForwardMetrics := false
 	overrideSenderIdentity := true
+	sentOnBehalf := false
 	// only forward on user payloads
 	switch payload := dp.Value.(type) {
 	case *livekit.DataPacket_User:
@@ -2722,6 +2730,7 @@ func (p *ParticipantImpl) handleReceivedDataMessage(kind livekit.DataPacket_Kind
 		}
 		if p.IsAgent() && dp.ParticipantIdentity != "" && string(p.params.Identity) != dp.ParticipantIdentity {
 			overrideSenderIdentity = false
+			sentOnBehalf = true
 			payload.ChatMessage.Generated = true
 		}
 	case *livekit.DataPacket_Metrics:
@@ -2786,6 +2795,7 @@ func (p *ParticipantImpl) handleReceivedDataMessage(kind livekit.DataPacket_Kind
 			case *livekit.DataStream_Header_TextHeader:
 				contentHeader.TextHeader.Generated = true
 				overrideSenderIdentity = false
+				sentOnBehalf = true
 			default:
 				overrideSenderIdentity = true
 			}
@@ -2802,8 +2812,31 @@ func (p *ParticipantImpl) handleReceivedDataMessage(kind livekit.DataPacket_Kind
 		if payload.EncryptedPacket == nil {
 			return
 		}
+		// The payload can't be inspected, so an agent's encrypted packet sent on another
+		// participant's behalf (e.g. an end-to-end encrypted transcription stream) still has
+		// its identity overwritten with the agent's, and the participant it was sent on
+		// behalf of is recorded below.
+		if p.IsAgent() && dp.ParticipantIdentity != "" && string(p.params.Identity) != dp.ParticipantIdentity {
+			sentOnBehalf = true
+		}
 	default:
 		p.pubLogger.Warnw("received unsupported data packet", nil, "payloadType", fmt.Sprintf("%T", payload))
+	}
+
+	// The data stream on-behalf-of fields are only ever set by the SFU, so they are cleared
+	// on every packet, replacing anything the client sent (an agent's
+	// data_stream_on_behalf_of_identity was already folded into participant_identity above).
+	// When an agent sends a packet on
+	// behalf of another participant, they record who it was sent on behalf of and who
+	// actually sent it. This is recorded before the identity is overwritten below, which
+	// still happens for encrypted packets.
+	dp.DataStreamOnBehalfOfIdentity = ""
+	dp.DataStreamActualSenderIdentity = ""
+	if sentOnBehalf {
+		dp.DataStreamOnBehalfOfIdentity = dp.ParticipantIdentity
+		if !p.Hidden() {
+			dp.DataStreamActualSenderIdentity = string(p.params.Identity)
+		}
 	}
 
 	// SFU typically asserts the sender's identity. However, agents are able to
