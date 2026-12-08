@@ -766,6 +766,15 @@ func NewConfig(confString string, strictMode bool, c *cli.Command, baseFlags []c
 
 	conf.NormalizeTURNTTLs()
 
+	if conf.NodeStats.StatsUpdateInterval <= 0 {
+		logger.Warnw(
+			"node_stats.stats_update_interval must be positive, using default", nil,
+			"configured", conf.NodeStats.StatsUpdateInterval,
+			"default", DefaultNodeStatsConfig.StatsUpdateInterval,
+		)
+		conf.NodeStats.StatsUpdateInterval = DefaultNodeStatsConfig.StatsUpdateInterval
+	}
+
 	// expand env vars in filenames
 	file, err := homedir.Expand(os.ExpandEnv(conf.KeyFile))
 	if err != nil {
