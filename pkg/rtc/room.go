@@ -29,6 +29,7 @@ import (
 
 	protoagent "github.com/livekit/protocol/agent"
 	"github.com/livekit/protocol/codecs/mime"
+	"github.com/livekit/protocol/egress"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/observability/roomobs"
@@ -1173,42 +1174,30 @@ func (r *Room) onTrackPublished(participant types.Participant, track types.Media
 		r.launchTargetAgents(slices.Collect(maps.Values(r.agentDispatches)), participant, livekit.JobType_JT_PUBLISHER)
 		r.lock.RUnlock()
 	}
-	if !launchedParticipantEgress && r.internal != nil && r.internal.ParticipantEgress != nil {
-		go func() {
-			if err := StartParticipantEgress(
-				context.Background(),
-				r.egressLauncher,
-				r.telemetry,
-				r.internal.ParticipantEgress,
-				participant.Identity(),
-				r.Name(),
-				r.ID(),
-			); err != nil {
-				r.logger.Errorw("failed to launch participant egress", err)
-			}
-		}()
-	}
-	if participant.Kind() != livekit.ParticipantInfo_EGRESS && r.internal != nil && r.internal.TrackEgress != nil {
-		r.lock.Lock()
-		launchedTrackEgress := slices.Contains(r.launchedTrackEgresses[participant.Identity()], track.ID())
-		if !launchedTrackEgress {
-			r.launchedTrackEgresses[participant.Identity()] = append(r.launchedTrackEgresses[participant.Identity()], track.ID())
-		}
-		r.lock.Unlock()
-		if !launchedTrackEgress {
+	if !launchedParticipantEgress {
+		if req := egress.AutoParticipantRequest(r.internal, string(r.Name()), string(participant.Identity())); req != nil {
 			go func() {
-				if err := StartTrackEgress(
-					context.Background(),
-					r.egressLauncher,
-					r.telemetry,
-					r.internal.TrackEgress,
-					track,
-					r.Name(),
-					r.ID(),
-				); err != nil {
-					r.logger.Errorw("failed to launch track egress", err)
+				if err := StartAutoEgress(context.Background(), r.egressLauncher, r.telemetry, req, r.Name(), r.ID()); err != nil {
+					r.logger.Errorw("failed to launch participant egress", err)
 				}
 			}()
+		}
+	}
+	if participant.Kind() != livekit.ParticipantInfo_EGRESS {
+		if req := egress.AutoTrackRequest(r.internal, string(r.Name()), string(track.ID()), track.Kind()); req != nil {
+			r.lock.Lock()
+			launchedTrackEgress := slices.Contains(r.launchedTrackEgresses[participant.Identity()], track.ID())
+			if !launchedTrackEgress {
+				r.launchedTrackEgresses[participant.Identity()] = append(r.launchedTrackEgresses[participant.Identity()], track.ID())
+			}
+			r.lock.Unlock()
+			if !launchedTrackEgress {
+				go func() {
+					if err := StartAutoEgress(context.Background(), r.egressLauncher, r.telemetry, req, r.Name(), r.ID()); err != nil {
+						r.logger.Errorw("failed to launch track egress", err)
+					}
+				}()
+			}
 		}
 	}
 }

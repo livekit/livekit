@@ -346,6 +346,7 @@ type TransportParams struct {
 
 	EnableDataTracks bool
 	EnableWarp       bool
+	EnableDTLSPQC    bool
 
 	// Shared by the publisher and subscriber transports of one participant.
 	bufferFactoryOverflowOnce *sync.Once
@@ -388,7 +389,19 @@ func newPeerConnection(
 
 	// Change elliptic curve to improve connectivity
 	// https://github.com/pion/dtls/pull/474
-	se.SetDTLSEllipticCurves(elliptic.X25519, elliptic.P384, elliptic.P256)
+	if params.EnableDTLSPQC {
+		// As the DTLS server, the first curve in our list that the client supports is selected,
+		// so X25519MLKEM768 must lead for it to be used. As the DTLS client, the first curve decides
+		// the ClientHello key share; keep X25519 there, as an X25519MLKEM768 share (1.2 KB) fragments
+		// the ClientHello, which some DTLS servers (e.g. older mbedTLS on ESP32) reject.
+		if params.ClientInfo.SupportsAnswerDTLSRoleServer() {
+			se.SetDTLSEllipticCurves(elliptic.X25519MLKEM768, elliptic.X25519, elliptic.P384, elliptic.P256)
+		} else {
+			se.SetDTLSEllipticCurves(elliptic.X25519, elliptic.X25519MLKEM768, elliptic.P384, elliptic.P256)
+		}
+	} else {
+		se.SetDTLSEllipticCurves(elliptic.X25519, elliptic.P384, elliptic.P256)
+	}
 
 	// Disable close by dtls to avoid peerconnection close too early in migration
 	// https://github.com/pion/webrtc/pull/2961
