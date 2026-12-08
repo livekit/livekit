@@ -18,6 +18,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/frostbyte73/core"
 	"go.uber.org/atomic"
 
 	"github.com/livekit/livekit-server/pkg/config"
@@ -38,6 +39,7 @@ type LocalRouter struct {
 	requestChannels  map[string]*MessageChannel
 	responseChannels map[string]*MessageChannel
 	isStarted        atomic.Bool
+	stopped          core.Fuse
 }
 
 func NewLocalRouter(
@@ -138,7 +140,9 @@ func (r *LocalRouter) Drain() {
 	r.currentNode.SetState(livekit.NodeState_SHUTTING_DOWN)
 }
 
-func (r *LocalRouter) Stop() {}
+func (r *LocalRouter) Stop() {
+	r.stopped.Break()
+}
 
 func (r *LocalRouter) GetRegion() string {
 	return r.currentNode.Region()
@@ -146,11 +150,12 @@ func (r *LocalRouter) GetRegion() string {
 
 func (r *LocalRouter) statsWorker() {
 	for {
-		if !r.isStarted.Load() {
+		select {
+		case <-r.stopped.Watch():
 			return
+		case <-time.After(r.nodeStatsConfig.StatsUpdateInterval):
+			r.currentNode.UpdateNodeStats()
 		}
-		<-time.After(r.nodeStatsConfig.StatsUpdateInterval)
-		r.currentNode.UpdateNodeStats()
 	}
 }
 

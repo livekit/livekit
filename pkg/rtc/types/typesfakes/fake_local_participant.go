@@ -129,6 +129,17 @@ type FakeLocalParticipant struct {
 	canPublishSourceReturnsOnCall map[int]struct {
 		result1 bool
 	}
+	CanReceiveDataPacketStub        func(*livekit.DataPacket) bool
+	canReceiveDataPacketMutex       sync.RWMutex
+	canReceiveDataPacketArgsForCall []struct {
+		arg1 *livekit.DataPacket
+	}
+	canReceiveDataPacketReturns struct {
+		result1 bool
+	}
+	canReceiveDataPacketReturnsOnCall map[int]struct {
+		result1 bool
+	}
 	CanSkipBroadcastStub        func() bool
 	canSkipBroadcastMutex       sync.RWMutex
 	canSkipBroadcastArgsForCall []struct {
@@ -175,6 +186,16 @@ type FakeLocalParticipant struct {
 	}
 	closeReturnsOnCall map[int]struct {
 		result1 error
+	}
+	CloseDoneStub        func() <-chan struct{}
+	closeDoneMutex       sync.RWMutex
+	closeDoneArgsForCall []struct {
+	}
+	closeDoneReturns struct {
+		result1 <-chan struct{}
+	}
+	closeDoneReturnsOnCall map[int]struct {
+		result1 <-chan struct{}
 	}
 	CloseReasonStub        func() types.ParticipantCloseReason
 	closeReasonMutex       sync.RWMutex
@@ -289,6 +310,16 @@ type FakeLocalParticipant struct {
 	getCachedDownTrackReturnsOnCall map[int]struct {
 		result1 *webrtc.RTPTransceiver
 		result2 sfu.DownTrackState
+	}
+	GetCandidateProtocolStub        func() livekit.CandidateProtocol
+	getCandidateProtocolMutex       sync.RWMutex
+	getCandidateProtocolArgsForCall []struct {
+	}
+	getCandidateProtocolReturns struct {
+		result1 livekit.CandidateProtocol
+	}
+	getCandidateProtocolReturnsOnCall map[int]struct {
+		result1 livekit.CandidateProtocol
 	}
 	GetClientConfigurationStub        func() *livekit.ClientConfiguration
 	getClientConfigurationMutex       sync.RWMutex
@@ -537,9 +568,10 @@ type FakeLocalParticipant struct {
 		result1 string
 		result2 error
 	}
-	GetRecentlyDisconnectedParticipantsStub        func() []*livekit.ParticipantInfo
+	GetRecentlyDisconnectedParticipantsStub        func(int64) []*livekit.ParticipantInfo
 	getRecentlyDisconnectedParticipantsMutex       sync.RWMutex
 	getRecentlyDisconnectedParticipantsArgsForCall []struct {
+		arg1 int64
 	}
 	getRecentlyDisconnectedParticipantsReturns struct {
 		result1 []*livekit.ParticipantInfo
@@ -632,6 +664,11 @@ type FakeLocalParticipant struct {
 	handleAnswerArgsForCall []struct {
 		arg1 *livekit.SessionDescription
 	}
+	HandleClientReconnectStub        func(livekit.ReconnectReason)
+	handleClientReconnectMutex       sync.RWMutex
+	handleClientReconnectArgsForCall []struct {
+		arg1 livekit.ReconnectReason
+	}
 	HandleGetDataBlobRequestStub        func(*livekit.GetDataBlobRequest)
 	handleGetDataBlobRequestMutex       sync.RWMutex
 	handleGetDataBlobRequestArgsForCall []struct {
@@ -712,12 +749,12 @@ type FakeLocalParticipant struct {
 		arg1 *sfu.DownTrack
 		arg2 *rtcp.ReceiverReport
 	}
-	HandleReconnectAndSendResponseStub        func(livekit.ReconnectReason, *livekit.ReconnectResponse, []*livekit.ParticipantInfo) error
+	HandleReconnectAndSendResponseStub        func(*livekit.ReconnectResponse, []*livekit.ParticipantInfo, int64) error
 	handleReconnectAndSendResponseMutex       sync.RWMutex
 	handleReconnectAndSendResponseArgsForCall []struct {
-		arg1 livekit.ReconnectReason
-		arg2 *livekit.ReconnectResponse
-		arg3 []*livekit.ParticipantInfo
+		arg1 *livekit.ReconnectResponse
+		arg2 []*livekit.ParticipantInfo
+		arg3 int64
 	}
 	handleReconnectAndSendResponseReturns struct {
 		result1 error
@@ -1343,6 +1380,11 @@ type FakeLocalParticipant struct {
 	}
 	setTrackMutedReturnsOnCall map[int]struct {
 		result1 *livekit.TrackInfo
+	}
+	SimulateICEFallbackStub        func(*livekit.ICEConfig)
+	simulateICEFallbackMutex       sync.RWMutex
+	simulateICEFallbackArgsForCall []struct {
+		arg1 *livekit.ICEConfig
 	}
 	StateStub        func() livekit.ParticipantInfo_State
 	stateMutex       sync.RWMutex
@@ -2204,6 +2246,67 @@ func (fake *FakeLocalParticipant) CanPublishSourceReturnsOnCall(i int, result1 b
 	}{result1}
 }
 
+func (fake *FakeLocalParticipant) CanReceiveDataPacket(arg1 *livekit.DataPacket) bool {
+	fake.canReceiveDataPacketMutex.Lock()
+	ret, specificReturn := fake.canReceiveDataPacketReturnsOnCall[len(fake.canReceiveDataPacketArgsForCall)]
+	fake.canReceiveDataPacketArgsForCall = append(fake.canReceiveDataPacketArgsForCall, struct {
+		arg1 *livekit.DataPacket
+	}{arg1})
+	stub := fake.CanReceiveDataPacketStub
+	fakeReturns := fake.canReceiveDataPacketReturns
+	fake.recordInvocation("CanReceiveDataPacket", []interface{}{arg1})
+	fake.canReceiveDataPacketMutex.Unlock()
+	if stub != nil {
+		return stub(arg1)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *FakeLocalParticipant) CanReceiveDataPacketCallCount() int {
+	fake.canReceiveDataPacketMutex.RLock()
+	defer fake.canReceiveDataPacketMutex.RUnlock()
+	return len(fake.canReceiveDataPacketArgsForCall)
+}
+
+func (fake *FakeLocalParticipant) CanReceiveDataPacketCalls(stub func(*livekit.DataPacket) bool) {
+	fake.canReceiveDataPacketMutex.Lock()
+	defer fake.canReceiveDataPacketMutex.Unlock()
+	fake.CanReceiveDataPacketStub = stub
+}
+
+func (fake *FakeLocalParticipant) CanReceiveDataPacketArgsForCall(i int) *livekit.DataPacket {
+	fake.canReceiveDataPacketMutex.RLock()
+	defer fake.canReceiveDataPacketMutex.RUnlock()
+	argsForCall := fake.canReceiveDataPacketArgsForCall[i]
+	return argsForCall.arg1
+}
+
+func (fake *FakeLocalParticipant) CanReceiveDataPacketReturns(result1 bool) {
+	fake.canReceiveDataPacketMutex.Lock()
+	defer fake.canReceiveDataPacketMutex.Unlock()
+	fake.CanReceiveDataPacketStub = nil
+	fake.canReceiveDataPacketReturns = struct {
+		result1 bool
+	}{result1}
+}
+
+func (fake *FakeLocalParticipant) CanReceiveDataPacketReturnsOnCall(i int, result1 bool) {
+	fake.canReceiveDataPacketMutex.Lock()
+	defer fake.canReceiveDataPacketMutex.Unlock()
+	fake.CanReceiveDataPacketStub = nil
+	if fake.canReceiveDataPacketReturnsOnCall == nil {
+		fake.canReceiveDataPacketReturnsOnCall = make(map[int]struct {
+			result1 bool
+		})
+	}
+	fake.canReceiveDataPacketReturnsOnCall[i] = struct {
+		result1 bool
+	}{result1}
+}
+
 func (fake *FakeLocalParticipant) CanSkipBroadcast() bool {
 	fake.canSkipBroadcastMutex.Lock()
 	ret, specificReturn := fake.canSkipBroadcastReturnsOnCall[len(fake.canSkipBroadcastArgsForCall)]
@@ -2447,6 +2550,59 @@ func (fake *FakeLocalParticipant) CloseReturnsOnCall(i int, result1 error) {
 	}
 	fake.closeReturnsOnCall[i] = struct {
 		result1 error
+	}{result1}
+}
+
+func (fake *FakeLocalParticipant) CloseDone() <-chan struct{} {
+	fake.closeDoneMutex.Lock()
+	ret, specificReturn := fake.closeDoneReturnsOnCall[len(fake.closeDoneArgsForCall)]
+	fake.closeDoneArgsForCall = append(fake.closeDoneArgsForCall, struct {
+	}{})
+	stub := fake.CloseDoneStub
+	fakeReturns := fake.closeDoneReturns
+	fake.recordInvocation("CloseDone", []interface{}{})
+	fake.closeDoneMutex.Unlock()
+	if stub != nil {
+		return stub()
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *FakeLocalParticipant) CloseDoneCallCount() int {
+	fake.closeDoneMutex.RLock()
+	defer fake.closeDoneMutex.RUnlock()
+	return len(fake.closeDoneArgsForCall)
+}
+
+func (fake *FakeLocalParticipant) CloseDoneCalls(stub func() <-chan struct{}) {
+	fake.closeDoneMutex.Lock()
+	defer fake.closeDoneMutex.Unlock()
+	fake.CloseDoneStub = stub
+}
+
+func (fake *FakeLocalParticipant) CloseDoneReturns(result1 <-chan struct{}) {
+	fake.closeDoneMutex.Lock()
+	defer fake.closeDoneMutex.Unlock()
+	fake.CloseDoneStub = nil
+	fake.closeDoneReturns = struct {
+		result1 <-chan struct{}
+	}{result1}
+}
+
+func (fake *FakeLocalParticipant) CloseDoneReturnsOnCall(i int, result1 <-chan struct{}) {
+	fake.closeDoneMutex.Lock()
+	defer fake.closeDoneMutex.Unlock()
+	fake.CloseDoneStub = nil
+	if fake.closeDoneReturnsOnCall == nil {
+		fake.closeDoneReturnsOnCall = make(map[int]struct {
+			result1 <-chan struct{}
+		})
+	}
+	fake.closeDoneReturnsOnCall[i] = struct {
+		result1 <-chan struct{}
 	}{result1}
 }
 
@@ -3030,6 +3186,59 @@ func (fake *FakeLocalParticipant) GetCachedDownTrackReturnsOnCall(i int, result1
 		result1 *webrtc.RTPTransceiver
 		result2 sfu.DownTrackState
 	}{result1, result2}
+}
+
+func (fake *FakeLocalParticipant) GetCandidateProtocol() livekit.CandidateProtocol {
+	fake.getCandidateProtocolMutex.Lock()
+	ret, specificReturn := fake.getCandidateProtocolReturnsOnCall[len(fake.getCandidateProtocolArgsForCall)]
+	fake.getCandidateProtocolArgsForCall = append(fake.getCandidateProtocolArgsForCall, struct {
+	}{})
+	stub := fake.GetCandidateProtocolStub
+	fakeReturns := fake.getCandidateProtocolReturns
+	fake.recordInvocation("GetCandidateProtocol", []interface{}{})
+	fake.getCandidateProtocolMutex.Unlock()
+	if stub != nil {
+		return stub()
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *FakeLocalParticipant) GetCandidateProtocolCallCount() int {
+	fake.getCandidateProtocolMutex.RLock()
+	defer fake.getCandidateProtocolMutex.RUnlock()
+	return len(fake.getCandidateProtocolArgsForCall)
+}
+
+func (fake *FakeLocalParticipant) GetCandidateProtocolCalls(stub func() livekit.CandidateProtocol) {
+	fake.getCandidateProtocolMutex.Lock()
+	defer fake.getCandidateProtocolMutex.Unlock()
+	fake.GetCandidateProtocolStub = stub
+}
+
+func (fake *FakeLocalParticipant) GetCandidateProtocolReturns(result1 livekit.CandidateProtocol) {
+	fake.getCandidateProtocolMutex.Lock()
+	defer fake.getCandidateProtocolMutex.Unlock()
+	fake.GetCandidateProtocolStub = nil
+	fake.getCandidateProtocolReturns = struct {
+		result1 livekit.CandidateProtocol
+	}{result1}
+}
+
+func (fake *FakeLocalParticipant) GetCandidateProtocolReturnsOnCall(i int, result1 livekit.CandidateProtocol) {
+	fake.getCandidateProtocolMutex.Lock()
+	defer fake.getCandidateProtocolMutex.Unlock()
+	fake.GetCandidateProtocolStub = nil
+	if fake.getCandidateProtocolReturnsOnCall == nil {
+		fake.getCandidateProtocolReturnsOnCall = make(map[int]struct {
+			result1 livekit.CandidateProtocol
+		})
+	}
+	fake.getCandidateProtocolReturnsOnCall[i] = struct {
+		result1 livekit.CandidateProtocol
+	}{result1}
 }
 
 func (fake *FakeLocalParticipant) GetClientConfiguration() *livekit.ClientConfiguration {
@@ -4347,17 +4556,18 @@ func (fake *FakeLocalParticipant) GetPublisherICESessionUfragReturnsOnCall(i int
 	}{result1, result2}
 }
 
-func (fake *FakeLocalParticipant) GetRecentlyDisconnectedParticipants() []*livekit.ParticipantInfo {
+func (fake *FakeLocalParticipant) GetRecentlyDisconnectedParticipants(arg1 int64) []*livekit.ParticipantInfo {
 	fake.getRecentlyDisconnectedParticipantsMutex.Lock()
 	ret, specificReturn := fake.getRecentlyDisconnectedParticipantsReturnsOnCall[len(fake.getRecentlyDisconnectedParticipantsArgsForCall)]
 	fake.getRecentlyDisconnectedParticipantsArgsForCall = append(fake.getRecentlyDisconnectedParticipantsArgsForCall, struct {
-	}{})
+		arg1 int64
+	}{arg1})
 	stub := fake.GetRecentlyDisconnectedParticipantsStub
 	fakeReturns := fake.getRecentlyDisconnectedParticipantsReturns
-	fake.recordInvocation("GetRecentlyDisconnectedParticipants", []interface{}{})
+	fake.recordInvocation("GetRecentlyDisconnectedParticipants", []interface{}{arg1})
 	fake.getRecentlyDisconnectedParticipantsMutex.Unlock()
 	if stub != nil {
-		return stub()
+		return stub(arg1)
 	}
 	if specificReturn {
 		return ret.result1
@@ -4371,10 +4581,17 @@ func (fake *FakeLocalParticipant) GetRecentlyDisconnectedParticipantsCallCount()
 	return len(fake.getRecentlyDisconnectedParticipantsArgsForCall)
 }
 
-func (fake *FakeLocalParticipant) GetRecentlyDisconnectedParticipantsCalls(stub func() []*livekit.ParticipantInfo) {
+func (fake *FakeLocalParticipant) GetRecentlyDisconnectedParticipantsCalls(stub func(int64) []*livekit.ParticipantInfo) {
 	fake.getRecentlyDisconnectedParticipantsMutex.Lock()
 	defer fake.getRecentlyDisconnectedParticipantsMutex.Unlock()
 	fake.GetRecentlyDisconnectedParticipantsStub = stub
+}
+
+func (fake *FakeLocalParticipant) GetRecentlyDisconnectedParticipantsArgsForCall(i int) int64 {
+	fake.getRecentlyDisconnectedParticipantsMutex.RLock()
+	defer fake.getRecentlyDisconnectedParticipantsMutex.RUnlock()
+	argsForCall := fake.getRecentlyDisconnectedParticipantsArgsForCall[i]
+	return argsForCall.arg1
 }
 
 func (fake *FakeLocalParticipant) GetRecentlyDisconnectedParticipantsReturns(result1 []*livekit.ParticipantInfo) {
@@ -4856,6 +5073,38 @@ func (fake *FakeLocalParticipant) HandleAnswerArgsForCall(i int) *livekit.Sessio
 	return argsForCall.arg1
 }
 
+func (fake *FakeLocalParticipant) HandleClientReconnect(arg1 livekit.ReconnectReason) {
+	fake.handleClientReconnectMutex.Lock()
+	fake.handleClientReconnectArgsForCall = append(fake.handleClientReconnectArgsForCall, struct {
+		arg1 livekit.ReconnectReason
+	}{arg1})
+	stub := fake.HandleClientReconnectStub
+	fake.recordInvocation("HandleClientReconnect", []interface{}{arg1})
+	fake.handleClientReconnectMutex.Unlock()
+	if stub != nil {
+		fake.HandleClientReconnectStub(arg1)
+	}
+}
+
+func (fake *FakeLocalParticipant) HandleClientReconnectCallCount() int {
+	fake.handleClientReconnectMutex.RLock()
+	defer fake.handleClientReconnectMutex.RUnlock()
+	return len(fake.handleClientReconnectArgsForCall)
+}
+
+func (fake *FakeLocalParticipant) HandleClientReconnectCalls(stub func(livekit.ReconnectReason)) {
+	fake.handleClientReconnectMutex.Lock()
+	defer fake.handleClientReconnectMutex.Unlock()
+	fake.HandleClientReconnectStub = stub
+}
+
+func (fake *FakeLocalParticipant) HandleClientReconnectArgsForCall(i int) livekit.ReconnectReason {
+	fake.handleClientReconnectMutex.RLock()
+	defer fake.handleClientReconnectMutex.RUnlock()
+	argsForCall := fake.handleClientReconnectArgsForCall[i]
+	return argsForCall.arg1
+}
+
 func (fake *FakeLocalParticipant) HandleGetDataBlobRequest(arg1 *livekit.GetDataBlobRequest) {
 	fake.handleGetDataBlobRequestMutex.Lock()
 	fake.handleGetDataBlobRequestArgsForCall = append(fake.handleGetDataBlobRequestArgsForCall, struct {
@@ -5304,22 +5553,22 @@ func (fake *FakeLocalParticipant) HandleReceiverReportArgsForCall(i int) (*sfu.D
 	return argsForCall.arg1, argsForCall.arg2
 }
 
-func (fake *FakeLocalParticipant) HandleReconnectAndSendResponse(arg1 livekit.ReconnectReason, arg2 *livekit.ReconnectResponse, arg3 []*livekit.ParticipantInfo) error {
-	var arg3Copy []*livekit.ParticipantInfo
-	if arg3 != nil {
-		arg3Copy = make([]*livekit.ParticipantInfo, len(arg3))
-		copy(arg3Copy, arg3)
+func (fake *FakeLocalParticipant) HandleReconnectAndSendResponse(arg1 *livekit.ReconnectResponse, arg2 []*livekit.ParticipantInfo, arg3 int64) error {
+	var arg2Copy []*livekit.ParticipantInfo
+	if arg2 != nil {
+		arg2Copy = make([]*livekit.ParticipantInfo, len(arg2))
+		copy(arg2Copy, arg2)
 	}
 	fake.handleReconnectAndSendResponseMutex.Lock()
 	ret, specificReturn := fake.handleReconnectAndSendResponseReturnsOnCall[len(fake.handleReconnectAndSendResponseArgsForCall)]
 	fake.handleReconnectAndSendResponseArgsForCall = append(fake.handleReconnectAndSendResponseArgsForCall, struct {
-		arg1 livekit.ReconnectReason
-		arg2 *livekit.ReconnectResponse
-		arg3 []*livekit.ParticipantInfo
-	}{arg1, arg2, arg3Copy})
+		arg1 *livekit.ReconnectResponse
+		arg2 []*livekit.ParticipantInfo
+		arg3 int64
+	}{arg1, arg2Copy, arg3})
 	stub := fake.HandleReconnectAndSendResponseStub
 	fakeReturns := fake.handleReconnectAndSendResponseReturns
-	fake.recordInvocation("HandleReconnectAndSendResponse", []interface{}{arg1, arg2, arg3Copy})
+	fake.recordInvocation("HandleReconnectAndSendResponse", []interface{}{arg1, arg2Copy, arg3})
 	fake.handleReconnectAndSendResponseMutex.Unlock()
 	if stub != nil {
 		return stub(arg1, arg2, arg3)
@@ -5336,13 +5585,13 @@ func (fake *FakeLocalParticipant) HandleReconnectAndSendResponseCallCount() int 
 	return len(fake.handleReconnectAndSendResponseArgsForCall)
 }
 
-func (fake *FakeLocalParticipant) HandleReconnectAndSendResponseCalls(stub func(livekit.ReconnectReason, *livekit.ReconnectResponse, []*livekit.ParticipantInfo) error) {
+func (fake *FakeLocalParticipant) HandleReconnectAndSendResponseCalls(stub func(*livekit.ReconnectResponse, []*livekit.ParticipantInfo, int64) error) {
 	fake.handleReconnectAndSendResponseMutex.Lock()
 	defer fake.handleReconnectAndSendResponseMutex.Unlock()
 	fake.HandleReconnectAndSendResponseStub = stub
 }
 
-func (fake *FakeLocalParticipant) HandleReconnectAndSendResponseArgsForCall(i int) (livekit.ReconnectReason, *livekit.ReconnectResponse, []*livekit.ParticipantInfo) {
+func (fake *FakeLocalParticipant) HandleReconnectAndSendResponseArgsForCall(i int) (*livekit.ReconnectResponse, []*livekit.ParticipantInfo, int64) {
 	fake.handleReconnectAndSendResponseMutex.RLock()
 	defer fake.handleReconnectAndSendResponseMutex.RUnlock()
 	argsForCall := fake.handleReconnectAndSendResponseArgsForCall[i]
@@ -8807,6 +9056,38 @@ func (fake *FakeLocalParticipant) SetTrackMutedReturnsOnCall(i int, result1 *liv
 	fake.setTrackMutedReturnsOnCall[i] = struct {
 		result1 *livekit.TrackInfo
 	}{result1}
+}
+
+func (fake *FakeLocalParticipant) SimulateICEFallback(arg1 *livekit.ICEConfig) {
+	fake.simulateICEFallbackMutex.Lock()
+	fake.simulateICEFallbackArgsForCall = append(fake.simulateICEFallbackArgsForCall, struct {
+		arg1 *livekit.ICEConfig
+	}{arg1})
+	stub := fake.SimulateICEFallbackStub
+	fake.recordInvocation("SimulateICEFallback", []interface{}{arg1})
+	fake.simulateICEFallbackMutex.Unlock()
+	if stub != nil {
+		fake.SimulateICEFallbackStub(arg1)
+	}
+}
+
+func (fake *FakeLocalParticipant) SimulateICEFallbackCallCount() int {
+	fake.simulateICEFallbackMutex.RLock()
+	defer fake.simulateICEFallbackMutex.RUnlock()
+	return len(fake.simulateICEFallbackArgsForCall)
+}
+
+func (fake *FakeLocalParticipant) SimulateICEFallbackCalls(stub func(*livekit.ICEConfig)) {
+	fake.simulateICEFallbackMutex.Lock()
+	defer fake.simulateICEFallbackMutex.Unlock()
+	fake.SimulateICEFallbackStub = stub
+}
+
+func (fake *FakeLocalParticipant) SimulateICEFallbackArgsForCall(i int) *livekit.ICEConfig {
+	fake.simulateICEFallbackMutex.RLock()
+	defer fake.simulateICEFallbackMutex.RUnlock()
+	argsForCall := fake.simulateICEFallbackArgsForCall[i]
+	return argsForCall.arg1
 }
 
 func (fake *FakeLocalParticipant) State() livekit.ParticipantInfo_State {

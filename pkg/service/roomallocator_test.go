@@ -101,6 +101,33 @@ room:
 		require.Equal(t, uint32(100), internal.GetPlayoutDelay().GetMin())
 		require.Equal(t, uint32(77), room.EmptyTimeout)
 	})
+
+	t.Run("switching auto-egress shape replaces the stored one", func(t *testing.T) {
+		conf, err := config.NewConfig("", true, nil, nil)
+		require.NoError(t, err)
+
+		node, err := routing.NewLocalNode(conf)
+		require.NoError(t, err)
+
+		store := &servicefakes.FakeObjectStore{}
+		store.LoadRoomReturns(
+			&livekit.Room{Sid: "RM_existing", Name: "myroom"},
+			&livekit.RoomInternal{TrackEgressConfig: &livekit.TrackEgressConfig{Outputs: []*livekit.Output{{}}}},
+			nil,
+		)
+		router := &routingfakes.FakeRouter{}
+		router.GetNodeForRoomReturns(node.Clone(), nil)
+		ra, err := service.NewRoomAllocator(conf, router, store)
+		require.NoError(t, err)
+
+		_, internal, _, _, err := ra.CreateRoom(context.Background(), &livekit.CreateRoomRequest{
+			Name:   "myroom",
+			Egress: &livekit.RoomEgress{Tracks: &livekit.AutoTrackEgress{Filepath: "tracks/"}},
+		}, true)
+		require.NoError(t, err)
+		require.NotNil(t, internal.TrackEgress)
+		require.Nil(t, internal.TrackEgressConfig)
+	})
 }
 
 func SelectRoomNode(t *testing.T) {

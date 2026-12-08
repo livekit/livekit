@@ -29,6 +29,7 @@ import (
 
 	protoagent "github.com/livekit/protocol/agent"
 	"github.com/livekit/protocol/codecs/mime"
+	"github.com/livekit/protocol/egress"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/observability/roomobs"
@@ -125,6 +126,7 @@ type Room struct {
 	participantOpts           map[livekit.ParticipantIdentity]*ParticipantOptions
 	participantRequestSources map[livekit.ParticipantIdentity]routing.MessageSource
 	hasPublished              map[livekit.ParticipantIdentity]bool
+	launchedParticipantEgress map[livekit.ParticipantIdentity]bool
 	launchedTrackEgresses     map[livekit.ParticipantIdentity][]livekit.TrackID
 	agentParticpants          map[livekit.ParticipantIdentity]*agentJob
 	bufferFactory             *buffer.FactoryOfBufferFactory
@@ -274,9 +276,10 @@ func NewRoom(
 		participantOpts:                      make(map[livekit.ParticipantIdentity]*ParticipantOptions),
 		participantRequestSources:            make(map[livekit.ParticipantIdentity]routing.MessageSource),
 		hasPublished:                         make(map[livekit.ParticipantIdentity]bool),
+		launchedParticipantEgress:            make(map[livekit.ParticipantIdentity]bool),
 		launchedTrackEgresses:                make(map[livekit.ParticipantIdentity][]livekit.TrackID),
 		agentParticpants:                     make(map[livekit.ParticipantIdentity]*agentJob),
-		bufferFactory:                        buffer.NewFactoryOfBufferFactory(config.Receiver.PacketBufferSizeVideo, config.Receiver.PacketBufferSizeAudio),
+		bufferFactory:                        buffer.NewFactoryOfBufferFactory(config.Receiver.PacketBufferSizeVideo, config.Receiver.PacketBufferSizeAudio).WithFlexFEC(config.Publisher.FlexFEC.Enabled),
 		batchedUpdates:                       make(map[livekit.ParticipantIdentity]*ParticipantUpdate),
 		closed:                               make(chan struct{}),
 		trailer:                              []byte(utils.RandomSecret()),
@@ -551,9 +554,9 @@ func (r *Room) ResumeParticipant(
 	p types.LocalParticipant,
 	requestSource routing.MessageSource,
 	responseSink routing.MessageSink,
-	iceConfig *livekit.ICEConfig,
-	iceServers []*livekit.ICEServer,
+	resolveICE func() (*livekit.ICEConfig, []*livekit.ICEServer),
 	reason livekit.ReconnectReason,
+	lastPongTimestamp int64,
 ) error {
 	r.ReplaceParticipantRequestSource(p.Identity(), requestSource)
 	// close previous sink, and link to new one
@@ -581,12 +584,16 @@ func (r *Room) ResumeParticipant(
 	}
 	r.simulationLock.Unlock()
 
-	if err := p.HandleReconnectAndSendResponse(reason, &livekit.ReconnectResponse{
+	// learn a fallback from a short connection first, so the response and the ICE restart use it
+	p.HandleClientReconnect(reason)
+	iceConfig, iceServers := resolveICE()
+
+	if err := p.HandleReconnectAndSendResponse(&livekit.ReconnectResponse{
 		IceServers:          iceServers,
 		ClientConfiguration: p.GetClientConfiguration(),
 		ServerInfo:          r.serverInfo,
 		LastMessageSeq:      p.GetLastReliableSequence(false),
-	}, nil); err != nil {
+	}, nil, lastPongTimestamp); err != nil {
 		return err
 	}
 
@@ -984,7 +991,7 @@ func (r *Room) onSimulateScenario(participant types.LocalParticipant, simulateSc
 		}
 	case *livekit.SimulateScenario_SwitchCandidateProtocol:
 		r.logger.Infow("simulating switch candidate protocol", "participant", participant.Identity())
-		participant.ICERestart(&livekit.ICEConfig{
+		participant.SimulateICEFallback(&livekit.ICEConfig{
 			PreferenceSubscriber: livekit.ICECandidateType(scenario.SwitchCandidateProtocol),
 			PreferencePublisher:  livekit.ICECandidateType(scenario.SwitchCandidateProtocol),
 		})
@@ -1071,6 +1078,7 @@ func (r *Room) onTrackPublished(participant types.Participant, track types.Media
 
 	r.lock.RLock()
 	// subscribe all existing participants to this MediaTrack
+	subscribers := make([]types.LocalParticipant, 0, len(r.participants))
 	for _, existingParticipant := range r.participants {
 		if existingParticipant == participant {
 			// skip publishing participant
@@ -1083,7 +1091,14 @@ func (r *Room) onTrackPublished(participant types.Participant, track types.Media
 		if !r.autoSubscribe(existingParticipant) {
 			continue
 		}
+		subscribers = append(subscribers, existingParticipant)
+	}
+	onParticipantChanged := r.onParticipantChanged
+	r.lock.RUnlock()
 
+	// subscribe outside the room lock, a one-shot signalling participant (WHIP)
+	// subscribes synchronously and the track resolver takes the room lock
+	for _, existingParticipant := range subscribers {
 		existingParticipant.GetLogger().Debugw(
 			"subscribing to new track",
 			"publisher", participant.Identity(),
@@ -1092,8 +1107,6 @@ func (r *Room) onTrackPublished(participant types.Participant, track types.Media
 		)
 		existingParticipant.SubscribeToTrack(track.ID(), false)
 	}
-	onParticipantChanged := r.onParticipantChanged
-	r.lock.RUnlock()
 
 	if onParticipantChanged != nil {
 		onParticipantChanged(participant)
@@ -1103,49 +1116,39 @@ func (r *Room) onTrackPublished(participant types.Participant, track types.Media
 	r.lock.Lock()
 	hasPublished := r.hasPublished[participant.Identity()]
 	r.hasPublished[participant.Identity()] = true
+	launchedParticipantEgress := r.launchedParticipantEgress[participant.Identity()]
+	r.launchedParticipantEgress[participant.Identity()] = true
 	r.lock.Unlock()
 
 	if !hasPublished {
 		r.lock.RLock()
 		r.launchTargetAgents(slices.Collect(maps.Values(r.agentDispatches)), participant, livekit.JobType_JT_PUBLISHER)
 		r.lock.RUnlock()
-		if r.internal != nil && r.internal.ParticipantEgress != nil {
+	}
+	if !launchedParticipantEgress {
+		if req := egress.AutoParticipantRequest(r.internal, string(r.Name()), string(participant.Identity())); req != nil {
 			go func() {
-				if err := StartParticipantEgress(
-					context.Background(),
-					r.egressLauncher,
-					r.telemetry,
-					r.internal.ParticipantEgress,
-					participant.Identity(),
-					r.Name(),
-					r.ID(),
-				); err != nil {
+				if err := StartAutoEgress(context.Background(), r.egressLauncher, r.telemetry, req, r.Name(), r.ID()); err != nil {
 					r.logger.Errorw("failed to launch participant egress", err)
 				}
 			}()
 		}
 	}
-	if participant.Kind() != livekit.ParticipantInfo_EGRESS && r.internal != nil && r.internal.TrackEgress != nil {
-		r.lock.Lock()
-		launchedTrackEgress := slices.Contains(r.launchedTrackEgresses[participant.Identity()], track.ID())
-		if !launchedTrackEgress {
-			r.launchedTrackEgresses[participant.Identity()] = append(r.launchedTrackEgresses[participant.Identity()], track.ID())
-		}
-		r.lock.Unlock()
-		if !launchedTrackEgress {
-			go func() {
-				if err := StartTrackEgress(
-					context.Background(),
-					r.egressLauncher,
-					r.telemetry,
-					r.internal.TrackEgress,
-					track,
-					r.Name(),
-					r.ID(),
-				); err != nil {
-					r.logger.Errorw("failed to launch track egress", err)
-				}
-			}()
+	if participant.Kind() != livekit.ParticipantInfo_EGRESS {
+		if req := egress.AutoTrackRequest(r.internal, string(r.Name()), string(track.ID()), track.Kind()); req != nil {
+			r.lock.Lock()
+			launchedTrackEgress := slices.Contains(r.launchedTrackEgresses[participant.Identity()], track.ID())
+			if !launchedTrackEgress {
+				r.launchedTrackEgresses[participant.Identity()] = append(r.launchedTrackEgresses[participant.Identity()], track.ID())
+			}
+			r.lock.Unlock()
+			if !launchedTrackEgress {
+				go func() {
+					if err := StartAutoEgress(context.Background(), r.egressLauncher, r.telemetry, req, r.Name(), r.ID()); err != nil {
+						r.logger.Errorw("failed to launch track egress", err)
+					}
+				}()
+			}
 		}
 	}
 }
@@ -1280,6 +1283,8 @@ func (r *Room) onStateChange(p types.LocalParticipant) {
 }
 
 func (r *Room) onDataMessage(source types.LocalParticipant, kind livekit.DataPacket_Kind, dp *livekit.DataPacket) {
+	// Before caching, so a joiner's replay gets the packet that live receivers get.
+	normalizeDataPacket(kind, dp)
 	if kind == livekit.DataPacket_RELIABLE && source != nil && dp.GetSequence() > 0 {
 		data, err := proto.Marshal(dp)
 		if err != nil {
@@ -1419,6 +1424,13 @@ func (r *Room) RemoveParticipant(
 	delete(r.participantOpts, identity)
 	delete(r.participantRequestSources, identity)
 	delete(r.hasPublished, identity)
+	// A duplicate identity eviction replaces the session for an identity that stays in
+	// the room. Participant egress is scoped to the identity and the running job follows
+	// it across the new SID, so dropping this guard would make the replacement session
+	// launch a second job recording the same tracks as the one still running.
+	if reason != types.ParticipantCloseReasonDuplicateIdentity {
+		delete(r.launchedParticipantEgress, identity)
+	}
 	delete(r.launchedTrackEgresses, identity)
 	delete(r.agentParticpants, identity)
 	// recorded while the participant is being removed, not after it is closed:
@@ -1789,6 +1801,7 @@ func (r *Room) launchRoomAgents(ads []*agentDispatch) {
 				DispatchId: ad.Id,
 				Deployment: ad.Deployment,
 				Attributes: ad.Attributes,
+				ThreadId:   ad.ThreadId,
 			})
 			r.handleNewJobs(ad.AgentDispatch, inc)
 			done()
@@ -1814,6 +1827,7 @@ func (r *Room) launchTargetAgents(ads []*agentDispatch, p types.Participant, job
 				DispatchId:  ad.Id,
 				Deployment:  ad.Deployment,
 				Attributes:  ad.Attributes,
+				ThreadId:    ad.ThreadId,
 			})
 			r.handleNewJobs(ad.AgentDispatch, inc)
 			done()
@@ -1881,6 +1895,7 @@ func (r *Room) createAgentDispatchFromRoomDispatch(rad *livekit.RoomAgentDispatc
 		RestartPolicy: rad.GetRestartPolicy(),
 		Deployment:    rad.GetDeployment(),
 		Attributes:    rad.GetAttributes(),
+		ThreadId:      rad.GetThreadId(),
 	})
 }
 
@@ -2106,6 +2121,24 @@ func (l participantTelemetryListener) OnTrackStats(key telemetry.StatsKey, stat 
 
 // ------------------------------------------------------------
 
+func normalizeDataPacket(kind livekit.DataPacket_Kind, dp *livekit.DataPacket) {
+	dp.Kind = kind // backward compatibility
+	u := dp.GetUser()
+	if u == nil {
+		return
+	}
+	if len(dp.DestinationIdentities) == 0 {
+		dp.DestinationIdentities = u.DestinationIdentities
+	} else {
+		u.DestinationIdentities = dp.DestinationIdentities
+	}
+	if dp.ParticipantIdentity != "" {
+		u.ParticipantIdentity = dp.ParticipantIdentity
+	} else {
+		dp.ParticipantIdentity = u.ParticipantIdentity
+	}
+}
+
 func BroadcastDataPacketForRoom(
 	r types.Room,
 	source types.LocalParticipant,
@@ -2113,23 +2146,11 @@ func BroadcastDataPacketForRoom(
 	dp *livekit.DataPacket,
 	logger logger.Logger,
 ) {
-	dp.Kind = kind // backward compatibility
+	normalizeDataPacket(kind, dp)
 	dest := dp.GetUser().GetDestinationSids()
-	if u := dp.GetUser(); u != nil {
-		if r.IsDataMessageUserPacketDuplicate(u) {
-			logger.Infow("dropping duplicate data message", "nonce", u.Nonce)
-			return
-		}
-		if len(dp.DestinationIdentities) == 0 {
-			dp.DestinationIdentities = u.DestinationIdentities
-		} else {
-			u.DestinationIdentities = dp.DestinationIdentities
-		}
-		if dp.ParticipantIdentity != "" {
-			u.ParticipantIdentity = dp.ParticipantIdentity
-		} else {
-			dp.ParticipantIdentity = u.ParticipantIdentity
-		}
+	if u := dp.GetUser(); u != nil && r.IsDataMessageUserPacketDuplicate(u) {
+		logger.Infow("dropping duplicate data message", "nonce", u.Nonce)
+		return
 	}
 	destIdentities := dp.DestinationIdentities
 
@@ -2152,6 +2173,9 @@ func BroadcastDataPacketForRoom(
 			if !slices.Contains(dest, string(op.ID())) && !slices.Contains(destIdentities, string(op.Identity())) {
 				continue
 			}
+		}
+		if !op.CanReceiveDataPacket(dp) {
+			continue
 		}
 		if dpData == nil {
 			var err error
@@ -2203,6 +2227,9 @@ func BroadcastMetricsForRoom(r types.Room, source types.Participant, dp *livekit
 	switch payload := dp.Value.(type) {
 	case *livekit.DataPacket_Metrics:
 		utils.ParallelExec(r.GetLocalParticipants(), dataForwardLoadBalanceThreshold, 1, func(op types.LocalParticipant) {
+			if !op.CanReceiveDataPacket(dp) {
+				return
+			}
 			// echoing back to sender too
 			op.HandleMetrics(source.ID(), payload.Metrics)
 		})
@@ -2218,6 +2245,32 @@ func IsParticipantExemptFromTrackPermissionsRestrictions(p types.LocalParticipan
 	// egress/recorder participants bypass permissions as auto-egress does not
 	// have enough context to check permissions
 	return p.IsRecorder()
+}
+
+// allowedSubscribersMapThreshold balances one-time map allocation against repeated slices.Contains scans.
+const allowedSubscribersMapThreshold = 8
+
+// buildAllowedSubscriberSet materializes allowed subscriber identities into an O(1) lookup set
+// when prebuilding avoids O(N*M) linear scans, or returns nil otherwise.
+func buildAllowedSubscriberSet(numSubscribers int, allowed []livekit.ParticipantIdentity) map[livekit.ParticipantIdentity]struct{} {
+	if numSubscribers <= 1 || len(allowed) <= allowedSubscribersMapThreshold {
+		return nil
+	}
+
+	set := make(map[livekit.ParticipantIdentity]struct{}, len(allowed))
+	for _, identity := range allowed {
+		set[identity] = struct{}{}
+	}
+	return set
+}
+
+// isSubscriberAllowed checks identity against allowedSet when built, falling back to slices.Contains otherwise.
+func isSubscriberAllowed(allowed []livekit.ParticipantIdentity, allowedSet map[livekit.ParticipantIdentity]struct{}, identity livekit.ParticipantIdentity) bool {
+	if allowedSet != nil {
+		_, ok := allowedSet[identity]
+		return ok
+	}
+	return slices.Contains(allowed, identity)
 }
 
 func CompareParticipant(pi1 *livekit.ParticipantInfo, pi2 *livekit.ParticipantInfo) int {
