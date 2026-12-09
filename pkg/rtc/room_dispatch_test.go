@@ -194,6 +194,35 @@ func TestAgentDispatchFailedStoreChangesNothing(t *testing.T) {
 	require.Empty(t, store.deleted)
 }
 
+// At the limit, a dispatch that starts a job while the new dispatch is stored is not replaced.
+func TestAgentDispatchCapRechecksAfterStore(t *testing.T) {
+	room := newRoomWithParticipants(t, testRoomOpts{})
+	maxDispatches := config.DefaultConfig.Limit.MaxAgentDispatchesPerRoom
+	for i := range maxDispatches {
+		_, err := room.createAgentDispatch(&livekit.AgentDispatch{Id: fmt.Sprint(i)})
+		require.NoError(t, err)
+	}
+	// "0" is a room dispatch whose agent has left, the only one that can be replaced
+	candidate := room.agentDispatches["0"]
+	candidate.State.Jobs = []*livekit.Job{
+		{Id: "job-0", Type: livekit.JobType_JT_ROOM, State: &livekit.JobState{ParticipantIdentity: "agent-0"}},
+	}
+	var jobsLaunched func()
+	store := &blockingDispatchStore{
+		dispatches: make(map[string]*livekit.AgentDispatch),
+		// a participant joins during the store call, and a job launch starts on "0"
+		beforeStore: func() { jobsLaunched = candidate.jobsLaunching() },
+	}
+	room.agentStore = store
+
+	_, err := room.createAgentDispatch(&livekit.AgentDispatch{Id: "new"})
+	jobsLaunched()
+	require.Error(t, err)
+	require.Contains(t, room.agentDispatches, "0")
+	require.NotContains(t, room.agentDispatches, "new")
+	require.NotContains(t, store.dispatches, "new")
+}
+
 type blockingDispatchStore struct {
 	nopAgentStore
 	mu           sync.Mutex
