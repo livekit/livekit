@@ -195,8 +195,9 @@ func (d *dynacastQualityVideo) reset() {
 }
 
 func (d *dynacastQualityVideo) updateQualityChange(force bool) {
-	// without this, a value computed earlier could be delivered after a later one, and the
-	// unchanged-quality check below would then keep the listener on the stale value
+	// held across computing the value and delivering it, so the listener receives values in
+	// the order they were computed and ends on the latest one, which the unchanged-quality
+	// check below relies on
 	d.notifyLock.Lock()
 	defer d.notifyLock.Unlock()
 

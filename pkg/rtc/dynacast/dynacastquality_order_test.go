@@ -26,14 +26,14 @@ import (
 	"github.com/livekit/protocol/logger"
 )
 
-// how long a test waits for the second subscriber's notification to reach the listener
-// while the first one is held. It only starts once the second subscriber's update has
-// begun, so the update needs no more than this to compute and deliver its value; with
-// the fix it is blocked behind the held notification, and the wait runs out.
+// how long a test waits, once the second subscriber's update has started, for its
+// notification to reach the listener while the first is held. Computing and delivering
+// it takes far less than this; when notifications are serialized it stays blocked behind
+// the held one until the wait runs out.
 const secondNotifyWait = time.Second
 
-// how long a test waits for any other step before failing, so a regression fails with a
-// message naming the step instead of hanging until the test binary times out
+// how long a test waits for any other step, so a stuck step fails with a message naming
+// it instead of hanging until the test binary times out
 const stepTimeout = 5 * time.Second
 
 // gatedQualityListener records the last value it was told. When armed, the next call
@@ -145,7 +145,9 @@ func TestDynacastQualityVideoConcurrentNotifyOrder(t *testing.T) {
 		Logger:   logger.GetLogger(),
 	}).(*dynacastQualityVideo)
 	dq.Start()
-	defer dq.Stop()
+	// a cleanup, not a defer: cleanups run last registered first, so the held notification
+	// is released before Stop, which takes dq.lock
+	t.Cleanup(dq.Stop)
 	// the initial forced update is another notifier: keep it from firing into the held sequence
 	dq.stopMaxQualityTimer()
 
@@ -194,7 +196,9 @@ func TestDynacastQualityAudioConcurrentNotifyOrder(t *testing.T) {
 		Logger:   logger.GetLogger(),
 	}).(*dynacastQualityAudio)
 	dq.Start()
-	defer dq.Stop()
+	// a cleanup, not a defer: cleanups run last registered first, so the held notification
+	// is released before Stop
+	t.Cleanup(dq.Stop)
 
 	dq.NotifySubscription("s1", true)
 	require.True(t, listener.enabled())
