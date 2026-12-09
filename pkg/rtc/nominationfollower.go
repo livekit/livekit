@@ -83,6 +83,11 @@ func (f *nominationFollower) handleBindingRequest(m *stun.Message, local, remote
 		"nominatedPair", pair,
 		"selectedIdle", idle,
 	)
+
+	// pion reports the new selection on another goroutine, so record it now
+	f.lock.Lock()
+	f.selected = key
+	f.lock.Unlock()
 	return true
 }
 
@@ -90,6 +95,13 @@ func (f *nominationFollower) setSelectedPair(pair *webrtc.ICECandidatePair) {
 	f.lock.Lock()
 	defer f.lock.Unlock()
 	f.selected = webrtcCandidatePairKey(pair)
+
+	// drop pairs of earlier selections and ICE generations, a nomination brings its pair back
+	for key := range f.pairs {
+		if key != f.selected {
+			delete(f.pairs, key)
+		}
+	}
 }
 
 // -----------------------------------------------------------

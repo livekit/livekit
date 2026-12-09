@@ -56,7 +56,7 @@ func TestNominationFollower(t *testing.T) {
 
 		tcp := &ice.CandidatePair{Local: tcpLocal, Remote: tcpRemote}
 		tcp.UpdateRoundTripTime(time.Millisecond)
-		now = time.Now()
+		now = udp.LastRequestReceivedAt()
 		return f, udp, tcp, &now
 	}
 
@@ -64,6 +64,22 @@ func TestNominationFollower(t *testing.T) {
 		f, _, tcp, now := setup()
 		*now = now.Add(nominationFollowStaleAfter)
 		require.True(t, f.handleBindingRequest(useCandidate, tcpLocal, tcpRemote, tcp))
+	})
+
+	t.Run("follows once while pion reports the selection", func(t *testing.T) {
+		f, _, tcp, now := setup()
+		*now = now.Add(nominationFollowStaleAfter)
+		require.True(t, f.handleBindingRequest(useCandidate, tcpLocal, tcpRemote, tcp))
+		require.False(t, f.handleBindingRequest(useCandidate, tcpLocal, tcpRemote, tcp))
+	})
+
+	t.Run("drops pairs other than the selected one", func(t *testing.T) {
+		f, _, tcp, _ := setup()
+		require.False(t, f.handleBindingRequest(plain, tcpLocal, tcpRemote, tcp))
+		require.Len(t, f.pairs, 2)
+		f.setSelectedPair(webrtcPair(webrtc.ICEProtocolTCP, 1001, 2001))
+		require.Len(t, f.pairs, 1)
+		require.Same(t, tcp, f.pairs[f.selected])
 	})
 
 	t.Run("keeps an active selected pair", func(t *testing.T) {
