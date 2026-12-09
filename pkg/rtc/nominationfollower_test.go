@@ -92,6 +92,7 @@ func TestNominationFollower(t *testing.T) {
 		udp2Local, udp2Remote := host("udp", 1002), host("udp", 2002)
 		udp2 := &ice.CandidatePair{Local: udp2Local, Remote: udp2Remote}
 		udp2.UpdateRequestReceived()
+		*now = udp2.LastRequestReceivedAt()
 		require.False(t, f.handleBindingRequest(plain, udp2Local, udp2Remote, udp2))
 		require.Len(t, f.pairs, 2)
 
