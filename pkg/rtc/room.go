@@ -1983,41 +1983,36 @@ func (r *Room) createAgentDispatch(dispatch *livekit.AgentDispatch) (*agentDispa
 	}
 	ad := newAgentDispatch(dispatch)
 
-	r.lock.Lock()
-	prev, replaced := r.agentDispatches[ad.Id]
+	r.lock.RLock()
 	var evicted *agentDispatch
-	if !replaced && !r.limitConfig.CheckAgentDispatchCount(len(r.agentDispatches)+1) {
-		// at the limit, make room by removing the oldest finished dispatch
+	if _, ok := r.agentDispatches[ad.Id]; !ok && !r.limitConfig.CheckAgentDispatchCount(len(r.agentDispatches)+1) {
+		// at the limit, make room by replacing the oldest finished dispatch
 		evicted = r.oldestFinishedAgentDispatchLocked()
 		if evicted == nil {
-			r.lock.Unlock()
+			r.lock.RUnlock()
 			return nil, psrpc.NewErrorf(psrpc.ResourceExhausted, "agent dispatch limit exceeded")
 		}
+	}
+	r.lock.RUnlock()
+
+	// Store before the dispatch is visible, so a failed store leaves nothing that can launch jobs.
+	// agentDispatchMu keeps creates and deletes from changing the map meanwhile.
+	if r.agentStore != nil {
+		if err := r.agentStore.StoreAgentDispatch(context.Background(), ad.AgentDispatch); err != nil {
+			return nil, err
+		}
+	}
+
+	r.lock.Lock()
+	if evicted != nil {
 		delete(r.agentDispatches, evicted.Id)
 	}
 	r.agentDispatches[ad.Id] = ad
 	r.lock.Unlock()
-	if r.agentStore != nil {
-		if err := r.agentStore.StoreAgentDispatch(context.Background(), ad.AgentDispatch); err != nil {
-			// undo the map change, so a failed create does not hold a slot or lose the evicted dispatch
-			r.lock.Lock()
-			if r.agentDispatches[ad.Id] == ad {
-				if replaced {
-					r.agentDispatches[ad.Id] = prev
-				} else {
-					delete(r.agentDispatches, ad.Id)
-				}
-			}
-			if evicted != nil {
-				r.agentDispatches[evicted.Id] = evicted
-			}
-			r.lock.Unlock()
-			return nil, err
-		}
-		if evicted != nil {
-			if err := r.agentStore.DeleteAgentDispatch(context.Background(), evicted.AgentDispatch); err != nil {
-				r.logger.Warnw("failed to delete finished agent dispatch", err, "dispatchID", evicted.Id)
-			}
+
+	if evicted != nil && r.agentStore != nil {
+		if err := r.agentStore.DeleteAgentDispatch(context.Background(), evicted.AgentDispatch); err != nil {
+			r.logger.Warnw("failed to delete finished agent dispatch", err, "dispatchID", evicted.Id)
 		}
 	}
 

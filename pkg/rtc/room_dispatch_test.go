@@ -153,10 +153,14 @@ func TestAgentDispatchCapKeepsActiveDispatches(t *testing.T) {
 
 type failingDispatchStore struct {
 	nopAgentStore
+	room    *Room
+	visible bool
 	deleted []string
 }
 
-func (*failingDispatchStore) StoreAgentDispatch(context.Context, *livekit.AgentDispatch) error {
+func (s *failingDispatchStore) StoreAgentDispatch(_ context.Context, dispatch *livekit.AgentDispatch) error {
+	ads, _ := s.room.GetAgentDispatches(dispatch.Id)
+	s.visible = len(ads) > 0
 	return errors.New("store failed")
 }
 
@@ -165,8 +169,9 @@ func (s *failingDispatchStore) DeleteAgentDispatch(_ context.Context, dispatch *
 	return nil
 }
 
-// At the limit, a create that fails to store keeps the finished dispatch it would replace.
-func TestAgentDispatchCapRollsBackFailedStore(t *testing.T) {
+// A dispatch is not visible, so it cannot launch jobs, until it is stored. At the limit, a
+// create that fails to store keeps the finished dispatch it would replace.
+func TestAgentDispatchFailedStoreChangesNothing(t *testing.T) {
 	room := newRoomWithParticipants(t, testRoomOpts{})
 	maxDispatches := config.DefaultConfig.Limit.MaxAgentDispatchesPerRoom
 	for i := range maxDispatches {
@@ -177,11 +182,12 @@ func TestAgentDispatchCapRollsBackFailedStore(t *testing.T) {
 	room.agentDispatches["0"].State.Jobs = []*livekit.Job{
 		{Id: "job-0", Type: livekit.JobType_JT_ROOM, State: &livekit.JobState{ParticipantIdentity: "agent-0"}},
 	}
-	store := &failingDispatchStore{}
+	store := &failingDispatchStore{room: room}
 	room.agentStore = store
 
 	_, err := room.createAgentDispatch(&livekit.AgentDispatch{Id: "new"})
 	require.Error(t, err)
+	require.False(t, store.visible)
 	require.Len(t, room.agentDispatches, maxDispatches)
 	require.Contains(t, room.agentDispatches, "0")
 	require.NotContains(t, room.agentDispatches, "new")

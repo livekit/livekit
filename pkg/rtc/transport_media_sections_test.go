@@ -502,8 +502,8 @@ func TestICERestartRepeatedCandidateExpansion(t *testing.T) {
 	}
 	_, err = tr.HandleICERestartSDPFragment(fragment)
 	require.NoError(t, err)
-	// Nine input candidates become 288 attributes across the 32 media sections.
-	// Those internal copies must not prevent another valid restart.
+	// A restart patches the current description, so the next restart starts from the patched one.
+	// It must still succeed.
 	_, err = tr.HandleICERestartSDPFragment(strings.ReplaceAll(fragment, "restartUfrag", "secondUfrag"))
 	require.NoError(t, err)
 
