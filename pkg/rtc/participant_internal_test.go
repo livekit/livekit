@@ -15,6 +15,7 @@
 package rtc
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"regexp"
@@ -31,6 +32,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/twitchtv/twirp"
 	"go.uber.org/atomic"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
@@ -45,8 +47,10 @@ import (
 	"github.com/livekit/protocol/signalling"
 	"github.com/livekit/protocol/utils"
 	"github.com/livekit/protocol/utils/guid"
+	"github.com/livekit/psrpc"
 
 	"github.com/livekit/livekit-server/pkg/config"
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/livekit-server/pkg/routing"
 	"github.com/livekit/livekit-server/pkg/routing/routingfakes"
 	rtcsignalling "github.com/livekit/livekit-server/pkg/rtc/signalling"
@@ -199,6 +203,29 @@ func TestTrackPublishing(t *testing.T) {
 		require.Equal(t, livekit.TrackType_VIDEO, published.Track.Type)
 		require.Equal(t, uint32(1024), published.Track.Width)
 		require.Equal(t, uint32(768), published.Track.Height)
+	})
+
+	t.Run("bounds track source", func(t *testing.T) {
+		for source, want := range map[livekit.TrackSource]livekit.TrackSource{
+			livekit.TrackSource_CAMERA:   livekit.TrackSource_CAMERA,
+			MaxTrackSource - 1:           MaxTrackSource - 1, // newer source, passes through
+			MaxTrackSource:               livekit.TrackSource_UNKNOWN,
+			livekit.TrackSource(-1):      livekit.TrackSource_UNKNOWN,
+			livekit.TrackSource(1 << 30): livekit.TrackSource_UNKNOWN,
+		} {
+			p := newParticipantForTest("test")
+			sink := p.params.Sink.(*routingfakes.FakeMessageSink)
+			p.AddTrack(&livekit.AddTrackRequest{
+				Cid:    "cid",
+				Name:   "webcam",
+				Type:   livekit.TrackType_VIDEO,
+				Source: source,
+			})
+			require.Equal(t, 1, sink.WriteMessageCallCount())
+			res := sink.WriteMessageArgsForCall(0).(*livekit.SignalResponse)
+			published := res.Message.(*livekit.SignalResponse_TrackPublished).TrackPublished
+			require.Equal(t, want, published.Track.Source, "source %d", source)
+		}
 	})
 
 	t.Run("should not allow adding of duplicate tracks", func(t *testing.T) {
@@ -1603,16 +1630,14 @@ func TestUnsequencedReliableDataBufferedWhileJoining(t *testing.T) {
 		require.Empty(t, p.reliableDataInfo.joiningUnsequencedMessages)
 	})
 
-	t.Run("unlabeled data is buffered as a user packet", func(t *testing.T) {
+	t.Run("unlabeled data is not buffered once writable", func(t *testing.T) {
 		p := newParticipantForTest("test")
+		defer p.Close(false, types.ParticipantCloseReasonNone, false)
+		p.replayJoiningReliableMessages()
 
-		require.NoError(t, p.SendDataMessageUnlabeled([]byte("one"), false, "alice"))
-
-		require.Len(t, p.reliableDataInfo.joiningUnsequencedMessages, 1)
-		dp := &livekit.DataPacket{}
-		require.NoError(t, proto.Unmarshal(p.reliableDataInfo.joiningUnsequencedMessages[0], dp))
-		require.Equal(t, "alice", dp.ParticipantIdentity)
-		require.Equal(t, []byte("one"), dp.GetUser().GetPayload())
+		// No data channel in this test: delivery is attempted and fails.
+		require.Error(t, p.SendDataMessageUnlabeled([]byte("one"), false, "alice"))
+		require.Empty(t, p.reliableDataInfo.joiningUnsequencedMessages)
 	})
 }
 
@@ -2300,6 +2325,225 @@ func TestICEConfigChangedReportsOnlyLearned(t *testing.T) {
 	p.SimulateICEFallback(&livekit.ICEConfig{})
 	p.SimulateICEFallback(&livekit.ICEConfig{PreferenceSubscriber: 99, PreferencePublisher: 99})
 	require.Len(t, reported, 4)
+}
+
+func TestJoiningReliablePacketsRespectDestinationSIDs(t *testing.T) {
+	p := newParticipantForTest("joiner")
+	defer p.Close(false, types.ParticipantCloseReasonNone, false)
+	helper := p.params.ParticipantHelper.(*typesfakes.FakeLocalParticipantHelper)
+	helper.GetCachedReliableDataMessageReturns([]*types.DataMessageCache{
+		{SenderID: "private", Seq: 1, DestSIDs: []livekit.ParticipantID{"someone-else"}},
+		{SenderID: "broadcast", Seq: 2},
+		{SenderID: "sid-match", Seq: 3, DestSIDs: []livekit.ParticipantID{p.ID()}},
+		{SenderID: "identity-match", Seq: 4, DestSIDs: []livekit.ParticipantID{"someone-else"}, DestIdentities: []livekit.ParticipantIdentity{p.Identity()}},
+	})
+	p.replayJoiningReliableMessages()
+	require.NotContains(t, p.reliableDataInfo.joiningMessageLastWrittenSeqs, livekit.ParticipantID("private"))
+	require.EqualValues(t, 2, p.reliableDataInfo.joiningMessageLastWrittenSeqs["broadcast"])
+	require.EqualValues(t, 3, p.reliableDataInfo.joiningMessageLastWrittenSeqs["sid-match"])
+	require.EqualValues(t, 4, p.reliableDataInfo.joiningMessageLastWrittenSeqs["identity-match"])
+}
+
+func TestParticipantUnsequencedMessagesDoNotFillServerJoinQueue(t *testing.T) {
+	p := newParticipantForTest("joining")
+	defer p.Close(false, types.ParticipantCloseReasonNone, false)
+	require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, make([]byte, cMaxJoiningUnsequencedReliableBytes), "publisher", 0))
+	require.Empty(t, p.reliableDataInfo.joiningUnsequencedMessages)
+	require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("server"), "", 0))
+	require.Len(t, p.reliableDataInfo.joiningUnsequencedMessages, 1)
+}
+
+func TestUnlabeledParticipantMessagesDoNotFillServerJoinQueue(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		sourceID livekit.ParticipantID
+		identity livekit.ParticipantIdentity
+	}{
+		{name: "local", sourceID: "publisher", identity: "alice"},
+		{name: "relayed", identity: "alice"},
+		{name: "relayed without identity"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newParticipantForTest("joining")
+			defer p.Close(false, types.ParticipantCloseReasonNone, false)
+			room := &typesfakes.FakeRoom{}
+			room.GetLocalParticipantsReturns([]types.LocalParticipant{p})
+			BroadcastDataMessageForRoomFrom(room, tc.sourceID, tc.identity, make([]byte, 60000), logger.GetLogger())
+
+			require.Empty(t, p.reliableDataInfo.joiningUnsequencedMessages)
+			require.Zero(t, p.reliableDataInfo.joiningUnsequencedBytes)
+			require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, make([]byte, cMaxJoiningUnsequencedReliableBytes), "", 0))
+			require.Len(t, p.reliableDataInfo.joiningUnsequencedMessages, 1)
+			require.Zero(t, p.reliableDataInfo.joiningUnsequencedDropped)
+		})
+	}
+}
+
+func TestUpdateMetadataLimitErrors(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		update *livekit.UpdateParticipantMetadata
+	}{
+		{name: "name", update: &livekit.UpdateParticipantMetadata{Name: "too long a name"}},
+		{name: "metadata", update: &livekit.UpdateParticipantMetadata{Metadata: "too much metadata"}},
+		{name: "attributes", update: &livekit.UpdateParticipantMetadata{Attributes: map[string]string{"a": "too much data"}}},
+		{name: "merged attributes", update: &livekit.UpdateParticipantMetadata{Attributes: map[string]string{"b": "12345"}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := newParticipantForTest("metadata-limits")
+			defer p.Close(false, types.ParticipantCloseReasonNone, false)
+			p.params.LimitConfig.MaxParticipantNameLength = 10
+			p.params.LimitConfig.MaxMetadataSize = 10
+			p.params.LimitConfig.MaxAttributesSize = 10
+			p.SetAttributes(map[string]string{"a": "12345"})
+			sink := p.params.Sink.(*routingfakes.FakeMessageSink)
+			before := sink.WriteMessageCallCount()
+
+			err := p.UpdateMetadata(tt.update, true)
+			var rpcErr psrpc.Error
+			require.ErrorAs(t, err, &rpcErr)
+			require.Equal(t, psrpc.InvalidArgument, rpcErr.Code())
+			require.Equal(t, before+1, sink.WriteMessageCallCount())
+			rr := sink.WriteMessageArgsForCall(before).(*livekit.SignalResponse).GetRequestResponse()
+			require.NotNil(t, rr)
+			require.Equal(t, livekit.RequestResponse_LIMIT_EXCEEDED, rr.Reason)
+			require.Equal(t, map[string]string{"a": "12345"}, p.ClaimGrants().Attributes)
+		})
+	}
+}
+
+func TestAttributesLimitAfterMerge(t *testing.T) {
+	p := newParticipantForTest("attributes")
+	defer p.Close(false, types.ParticipantCloseReasonNone, false)
+	p.params.LimitConfig.MaxAttributesSize = 10
+	require.NoError(t, p.UpdateMetadata(&livekit.UpdateParticipantMetadata{Attributes: map[string]string{"a": "12345"}}, true))
+	require.Error(t, p.UpdateMetadata(&livekit.UpdateParticipantMetadata{Attributes: map[string]string{"b": "12345"}}, true))
+	require.Equal(t, map[string]string{"a": "12345"}, p.ClaimGrants().Attributes)
+	require.NoError(t, p.UpdateMetadata(&livekit.UpdateParticipantMetadata{Attributes: map[string]string{"a": "", "b": "12345"}}, true))
+	require.Equal(t, map[string]string{"b": "12345"}, p.ClaimGrants().Attributes)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Go(func() { _ = p.setAttributes(map[string]string{fmt.Sprint(i): "12"}) })
+	}
+	wg.Wait()
+	require.True(t, p.params.LimitConfig.CheckAttributesSize(p.ClaimGrants().Attributes))
+}
+
+func TestClientSpeakerDataPacketIsNotForwarded(t *testing.T) {
+	p := newParticipantForTest("publisher")
+	defer p.Close(false, types.ParticipantCloseReasonNone, false)
+	listener := p.params.ParticipantListener.(*typesfakes.FakeLocalParticipantListener)
+
+	p.handleReceivedDataMessage(livekit.DataPacket_RELIABLE, &livekit.DataPacket{
+		Value: &livekit.DataPacket_Speaker{Speaker: &livekit.ActiveSpeakerUpdate{}},
+	})
+	require.Zero(t, listener.OnDataMessageCallCount())
+
+	// payloads unknown to this server are still forwarded
+	p.handleReceivedDataMessage(livekit.DataPacket_RELIABLE, &livekit.DataPacket{})
+	require.Equal(t, 1, listener.OnDataMessageCallCount())
+}
+
+func TestAddTrackDescriptionLimits(t *testing.T) {
+	good := &livekit.AddTrackRequest{Cid: "cid", Type: livekit.TrackType_VIDEO, Source: livekit.TrackSource_CAMERA, Name: strings.Repeat("a", limits.MaxIdentifierLength), Stream: "camera", Layers: []*livekit.VideoLayer{{Quality: livekit.VideoQuality_HIGH}}}
+	require.True(t, validAddTrackRequest(good))
+	bad := proto.CloneOf(good)
+	bad.Name += "x"
+	require.False(t, validAddTrackRequest(bad))
+	bad = proto.CloneOf(good)
+	bad.Layers = make([]*livekit.VideoLayer, 4)
+	require.False(t, validAddTrackRequest(bad))
+	bad = proto.CloneOf(good)
+	bad.Layers[0].ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, 100, protowire.BytesType), make([]byte, 17*1024)))
+	require.False(t, validAddTrackRequest(bad), "unknown retained fields count toward the description cap")
+}
+
+func TestMediaTrackRequiresNegotiatedCodecAndKind(t *testing.T) {
+	opus := webrtc.RTPCodecParameters{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: "audio/opus", ClockRate: 48000}, PayloadType: 111}
+	params := webrtc.RTPParameters{Codecs: []webrtc.RTPCodecParameters{opus}}
+	require.True(t, validMediaTrackCodec(webrtc.RTPCodecTypeAudio, params, opus))
+	require.False(t, validMediaTrackCodec(webrtc.RTPCodecTypeVideo, params, opus))
+	require.False(t, validMediaTrackCodec(webrtc.RTPCodecType(0), params, opus))
+	require.False(t, validMediaTrackCodec(webrtc.RTPCodecTypeAudio, webrtc.RTPParameters{}, opus))
+	bad := opus
+	bad.PayloadType = 112
+	require.False(t, validMediaTrackCodec(webrtc.RTPCodecTypeAudio, params, bad))
+	bad = opus
+	bad.ClockRate = 0
+	require.False(t, validMediaTrackCodec(webrtc.RTPCodecTypeAudio, params, bad))
+}
+
+func TestTrackSourceKindAndPendingMatch(t *testing.T) {
+	for _, tc := range []struct {
+		source livekit.TrackSource
+		kind   livekit.TrackType
+		valid  bool
+	}{
+		{livekit.TrackSource_MICROPHONE, livekit.TrackType_VIDEO, false},
+		{livekit.TrackSource_CAMERA, livekit.TrackType_AUDIO, false},
+		{livekit.TrackSource_SCREEN_SHARE_AUDIO, livekit.TrackType_AUDIO, true},
+		{livekit.TrackSource_SCREEN_SHARE, livekit.TrackType_VIDEO, true},
+	} {
+		require.Equal(t, tc.valid, validTrackSourceKind(tc.source, tc.kind))
+	}
+
+	mismatched := newParticipantForTest("mismatched")
+	defer mismatched.Close(false, types.ParticipantCloseReasonNone, false)
+	sink := mismatched.params.Sink.(*routingfakes.FakeMessageSink)
+	mismatched.AddTrack(&livekit.AddTrackRequest{Cid: "cid", Type: livekit.TrackType_VIDEO, Source: livekit.TrackSource_MICROPHONE})
+	require.Equal(t, 1, sink.WriteMessageCallCount())
+	res := sink.WriteMessageArgsForCall(0).(*livekit.SignalResponse)
+	require.IsType(t, &livekit.SignalResponse_RequestResponse{}, res.Message)
+	require.Equal(t, livekit.RequestResponse_INVALID_REQUEST, res.Message.(*livekit.SignalResponse_RequestResponse).RequestResponse.Reason)
+	require.Empty(t, mismatched.pendingTracks)
+
+	p := newParticipantForTest("publisher")
+	defer p.Close(false, types.ParticipantCloseReasonNone, false)
+	p.AddTrack(&livekit.AddTrackRequest{Cid: "cid", Type: livekit.TrackType_AUDIO, Source: livekit.TrackSource_MICROPHONE})
+	_, ti, _, _, _ := p.getPendingTrack("cid", livekit.TrackType_VIDEO, false)
+	require.Nil(t, ti, "a matching cid must not override media kind")
+	_, ti, _, _, _ = p.getPendingTrack("cid", livekit.TrackType_AUDIO, false)
+	require.NotNil(t, ti)
+}
+
+func TestCloseCallbackRegistrationDuringClose(t *testing.T) {
+	p := &ParticipantImpl{onClose: make(map[string]func(types.LocalParticipant))}
+	p.lock.Lock()
+	callback := make(chan struct{}, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.AddOnClose("callback", func(types.LocalParticipant) { callback <- struct{}{} })
+	}()
+	require.Eventually(t, func() bool {
+		b := make([]byte, 64*1024)
+		for {
+			n := runtime.Stack(b, true)
+			if n < len(b) {
+				return strings.Contains(string(b[:n]), "ParticipantImpl).AddOnClose(")
+			}
+			b = make([]byte, 2*len(b))
+		}
+	}, time.Second, time.Millisecond)
+	p.isClosed.Store(true)
+	p.lock.Unlock()
+	<-done
+	select {
+	case <-callback:
+	case <-time.After(time.Second):
+		t.Fatal("callback registered during close was lost")
+	}
+	require.Empty(t, p.onClose)
+}
+
+func TestSignalDispatchDiagnosticsAreBounded(t *testing.T) {
+	capture := &capturedClientLogs{Logger: logger.GetLogger()}
+	p := &typesfakes.FakeLocalParticipant{}
+	p.UpdateAudioTrackReturns(errors.New("missing track"))
+	handler := rtcsignalling.NewSignalHandler(rtcsignalling.SignalHandlerParams{Logger: capture, Participant: p})
+	require.NoError(t, handler.HandleMessage(&livekit.SignalRequest{Message: &livekit.SignalRequest_UpdateAudioTrack{UpdateAudioTrack: &livekit.UpdateLocalAudioTrack{TrackSid: strings.Repeat("\x01", 200000)}}}))
+	require.Equal(t, 1, capture.warnings)
+	require.Less(t, capture.bytes, 16*1024)
 }
 
 func TestDisconnectTimerWaitsForMigrationOut(t *testing.T) {

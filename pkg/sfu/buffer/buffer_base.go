@@ -321,7 +321,7 @@ func (b *BufferBase) Bind(rtpParameters webrtc.RTPParameters, codec webrtc.RTPCo
 
 func (b *BufferBase) BindLocked(rtpParameters webrtc.RTPParameters, codec webrtc.RTPCodecCapability, bitrate int) error {
 	b.logger.Debugw("binding track")
-	if codec.ClockRate == 0 {
+	if codec.ClockRate == 0 || len(rtpParameters.Codecs) == 0 {
 		b.logger.Warnw("invalid codec", nil, "rtpParameters", rtpParameters, "codec", codec, "bitrate", bitrate)
 		return errInvalidCodec
 	}
@@ -1222,9 +1222,7 @@ func (b *BufferBase) updateNACKState(sequenceNumber uint16, flowState rtpstats.R
 
 	b.nacker.Remove(sequenceNumber)
 
-	for lost := flowState.LossStartInclusive; lost != flowState.LossEndExclusive; lost++ {
-		b.nacker.Push(uint16(lost))
-	}
+	b.nacker.PushRange(uint16(flowState.LossEndExclusive), flowState.LossEndExclusive-flowState.LossStartInclusive)
 }
 
 func (b *BufferBase) updateOOBNACKState(sequenceNumber uint16, arrivalTime int64, size int) {
@@ -1239,9 +1237,7 @@ func (b *BufferBase) updateOOBNACKState(sequenceNumber uint16, arrivalTime int64
 
 	b.nacker.Remove(sequenceNumber)
 
-	for lost := fsLite.LossStartInclusive; lost != fsLite.LossEndExclusive; lost++ {
-		b.nacker.Push(uint16(lost))
-	}
+	b.nacker.PushRange(uint16(fsLite.LossEndExclusive), fsLite.LossEndExclusive-fsLite.LossStartInclusive)
 }
 
 func (b *BufferBase) processAudioSsrcLevelHeaderExtension(p *rtp.Packet, arrivalTime int64) {
@@ -1414,6 +1410,9 @@ func (b *BufferBase) processVideoPacket(ep *ExtPacket) error {
 				b.logger.Warnw("could not unmarshal VP9 packet", err)
 				return err
 			}
+			if len(vp9Packet.Payload) == 0 {
+				return errors.New("VP9 packet has no frame payload")
+			}
 			ep.VideoLayer = VideoLayer{
 				Spatial:  int32(vp9Packet.SID),
 				Temporal: int32(vp9Packet.TID),
@@ -1465,6 +1464,10 @@ func (b *BufferBase) processVideoPacket(ep *ExtPacket) error {
 				}
 			}
 		}
+	}
+
+	if ep.Temporal < 0 || ep.Temporal > DefaultMaxLayerTemporal || ep.Spatial > DefaultMaxLayerSpatial {
+		return errors.New("video layer out of range")
 	}
 
 	if ep.IsKeyFrame {

@@ -40,6 +40,7 @@ import (
 
 	"github.com/livekit/livekit-server/pkg/agent"
 	"github.com/livekit/livekit-server/pkg/config"
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/livekit-server/pkg/routing"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/sfu"
@@ -62,6 +63,8 @@ const (
 
 	dataMessageCacheTTL  = 10 * time.Second
 	dataMessageCacheSize = 100_000
+
+	publisherUpdateInterval = 100 * time.Millisecond
 )
 
 var (
@@ -110,12 +113,15 @@ type Room struct {
 
 	config          WebRTCConfig
 	roomConfig      config.RoomConfig
+	limitConfig     config.LimitConfig
 	audioConfig     *sfu.AudioConfig
 	serverInfo      *livekit.ServerInfo
 	telemetry       telemetry.TelemetryService
 	egressLauncher  EgressLauncher
 	trackManager    *RoomTrackManager
 	agentDispatches map[string]*agentDispatch
+	// Order dispatch map and store changes without holding the room lock during store I/O.
+	agentDispatchMu sync.Mutex
 
 	// agents
 	agentClient agent.Client
@@ -134,6 +140,9 @@ type Room struct {
 	// batch update participant info for non-publishers
 	batchedUpdates   map[livekit.ParticipantIdentity]*ParticipantUpdate
 	batchedUpdatesMu sync.Mutex
+	// publisher updates are sent at most once per publisherUpdateInterval, extra updates are queued in batchedUpdates
+	publisherUpdatesSentAt      map[livekit.ParticipantIdentity]time.Time
+	publisherUpdatesFlushQueued bool
 
 	closed chan struct{}
 
@@ -144,6 +153,7 @@ type Room struct {
 	onClose              func(types.RoomCloseReason)
 
 	simulationLock                                 sync.Mutex
+	simulatedSpeakerUpdates                        map[livekit.ParticipantID]struct{}
 	disconnectSignalOnResumeParticipants           map[livekit.ParticipantIdentity]time.Time
 	disconnectSignalOnResumeNoMessagesParticipants map[livekit.ParticipantIdentity]*disconnectSignalOnResumeNoMessages
 
@@ -197,6 +207,12 @@ func (ad *agentDispatch) jobsLaunching() (jobsLaunched func()) {
 	}
 }
 
+func (ad *agentDispatch) hasPendingJobs() bool {
+	ad.lock.Lock()
+	defer ad.lock.Unlock()
+	return len(ad.pending) > 0
+}
+
 func (ad *agentDispatch) waitForPendingJobs() {
 	ad.lock.Lock()
 	cs := slices.Collect(maps.Keys(ad.pending))
@@ -248,6 +264,7 @@ func NewRoom(
 	internal *livekit.RoomInternal,
 	config WebRTCConfig,
 	roomConfig config.RoomConfig,
+	limitConfig config.LimitConfig,
 	audioConfig *sfu.AudioConfig,
 	serverInfo *livekit.ServerInfo,
 	telemetry telemetry.TelemetryService,
@@ -265,6 +282,7 @@ func NewRoom(
 		),
 		config:                               config,
 		roomConfig:                           roomConfig,
+		limitConfig:                          limitConfig,
 		audioConfig:                          audioConfig,
 		telemetry:                            telemetry,
 		egressLauncher:                       egressLauncher,
@@ -281,6 +299,7 @@ func NewRoom(
 		agentParticpants:                     make(map[livekit.ParticipantIdentity]*agentJob),
 		bufferFactory:                        buffer.NewFactoryOfBufferFactory(config.Receiver.PacketBufferSizeVideo, config.Receiver.PacketBufferSizeAudio).WithFlexFEC(config.Publisher.FlexFEC.Enabled),
 		batchedUpdates:                       make(map[livekit.ParticipantIdentity]*ParticipantUpdate),
+		publisherUpdatesSentAt:               make(map[livekit.ParticipantIdentity]time.Time),
 		closed:                               make(chan struct{}),
 		trailer:                              []byte(utils.RandomSecret()),
 		disconnectSignalOnResumeParticipants: make(map[livekit.ParticipantIdentity]time.Time),
@@ -500,11 +519,13 @@ func (r *Room) Join(
 		r.onParticipantChanged(participant)
 	}
 
-	time.AfterFunc(time.Minute, func() {
+	joinTimer := time.AfterFunc(time.Minute, func() {
 		if !participant.Verify() {
 			r.RemoveParticipant(participant.Identity(), participant.ID(), types.ParticipantCloseReasonJoinTimeout)
 		}
 	})
+
+	participant.AddOnClose(types.ParticipantCloseKeyJoinTimer, func(types.LocalParticipant) { joinTimer.Stop() })
 
 	joinResponse := r.createJoinResponseLocked(participant, iceServers)
 	if err := participant.SendJoinResponse(joinResponse); err != nil {
@@ -714,12 +735,11 @@ func (r *Room) ResolveMediaTrackForSubscriber(sub types.LocalParticipant, trackI
 	res := types.MediaResolverResult{}
 
 	info := r.trackManager.GetTrackInfo(trackID)
-	res.TrackChangedNotifier = r.trackManager.GetOrCreateTrackChangeNotifier(trackID)
-
 	if info == nil {
 		return res
 	}
 
+	res.TrackChangedNotifier = r.trackManager.GetOrCreateTrackChangeNotifier(trackID)
 	res.Track = info.Track
 	res.TrackRemovedNotifier = r.trackManager.GetOrCreateTrackRemoveNotifier(trackID)
 	res.PublisherIdentity = info.PublisherIdentity
@@ -738,12 +758,11 @@ func (r *Room) ResolveDataTrackForSubscriber(sub types.LocalParticipant, trackID
 	res := types.DataResolverResult{}
 
 	info := r.trackManager.GetDataTrackInfo(trackID)
-	res.TrackChangedNotifier = r.trackManager.GetOrCreateTrackChangeNotifier(trackID)
-
 	if info == nil {
 		return res
 	}
 
+	res.TrackChangedNotifier = r.trackManager.GetOrCreateTrackChangeNotifier(trackID)
 	res.DataTrack = info.DataTrack
 	res.TrackRemovedNotifier = r.trackManager.GetOrCreateTrackRemoveNotifier(trackID)
 	res.PublisherIdentity = info.PublisherIdentity
@@ -900,6 +919,9 @@ func (r *Room) AddAgentDispatch(dispatch *livekit.AgentDispatch) (*livekit.Agent
 }
 
 func (r *Room) DeleteAgentDispatch(dispatchID string) (*livekit.AgentDispatch, error) {
+	r.agentDispatchMu.Lock()
+	defer r.agentDispatchMu.Unlock()
+
 	r.lock.Lock()
 	ad := r.agentDispatches[dispatchID]
 	if ad == nil {
@@ -909,6 +931,12 @@ func (r *Room) DeleteAgentDispatch(dispatchID string) (*livekit.AgentDispatch, e
 
 	delete(r.agentDispatches, dispatchID)
 	r.lock.Unlock()
+
+	if r.agentStore != nil {
+		if err := r.agentStore.DeleteAgentDispatch(context.Background(), ad.AgentDispatch); err != nil {
+			r.logger.Warnw("failed deleting agent dispatch", err, "dispatchID", dispatchID)
+		}
+	}
 
 	// Should Delete be synchronous instead?
 	go func() {
@@ -958,15 +986,36 @@ func (r *Room) OnRoomUpdated(f func()) {
 func (r *Room) onSimulateScenario(participant types.LocalParticipant, simulateScenario *livekit.SimulateScenario) error {
 	switch scenario := simulateScenario.Scenario.(type) {
 	case *livekit.SimulateScenario_SpeakerUpdate:
+		if scenario.SpeakerUpdate < 1 || scenario.SpeakerUpdate > limits.MaxSimulatedSpeakerUpdateSeconds {
+			return fmt.Errorf("speaker update duration must be between 1 and %d seconds", limits.MaxSimulatedSpeakerUpdateSeconds)
+		}
+		// at most one pending simulated speaker update per participant
+		r.simulationLock.Lock()
+		if _, ok := r.simulatedSpeakerUpdates[participant.ID()]; ok {
+			r.simulationLock.Unlock()
+			return nil
+		}
+		if r.simulatedSpeakerUpdates == nil {
+			r.simulatedSpeakerUpdates = make(map[livekit.ParticipantID]struct{})
+		}
+		r.simulatedSpeakerUpdates[participant.ID()] = struct{}{}
+		r.simulationLock.Unlock()
+
 		r.logger.Infow("simulating speaker update", "participant", participant.Identity(), "duration", scenario.SpeakerUpdate)
-		go func() {
-			<-time.After(time.Duration(scenario.SpeakerUpdate) * time.Second)
+		time.AfterFunc(time.Duration(scenario.SpeakerUpdate)*time.Second, func() {
+			r.simulationLock.Lock()
+			delete(r.simulatedSpeakerUpdates, participant.ID())
+			r.simulationLock.Unlock()
+
+			if participant.IsClosed() || r.IsClosed() {
+				return
+			}
 			r.sendSpeakerChanges([]*livekit.SpeakerInfo{{
 				Sid:    string(participant.ID()),
 				Active: false,
 				Level:  0,
 			}})
-		}()
+		})
 		r.sendSpeakerChanges([]*livekit.SpeakerInfo{{
 			Sid:    string(participant.ID()),
 			Active: true,
@@ -1228,6 +1277,14 @@ func (r *Room) onParticipantUpdate(p types.Participant) {
 }
 
 func (r *Room) onStateChange(p types.LocalParticipant) {
+	// ignore sessions that are not (or no longer) the room's participant for this identity.
+	// DISCONNECTED of a removed session is still handled: RemoveParticipant does not broadcast
+	// for an already disconnected participant and relies on this callback.
+	if current := r.GetParticipant(p.Identity()); current == nil || current.ID() != p.ID() {
+		if current != nil || p.State() != livekit.ParticipantInfo_DISCONNECTED {
+			return
+		}
+	}
 	if r.onParticipantChanged != nil {
 		r.onParticipantChanged(p)
 	}
@@ -1296,6 +1353,7 @@ func (r *Room) onDataMessage(source types.LocalParticipant, kind livekit.DataPac
 			Seq:            dp.GetSequence(),
 			Data:           data,
 			DestIdentities: livekit.StringsAsIDs[livekit.ParticipantIdentity](dp.DestinationIdentities),
+			DestSIDs:       livekit.StringsAsIDs[livekit.ParticipantID](dp.GetUser().GetDestinationSids()),
 		}, len(data))
 	}
 	BroadcastDataPacketForRoom(r, source, kind, dp, r.logger)
@@ -1393,6 +1451,9 @@ func (r *Room) onUpdateDataSubscriptions(participant types.LocalParticipant, req
 
 func (r *Room) onGetDataBlob(participant types.LocalParticipant, req *livekit.GetDataBlobRequest) {
 	publisher := r.GetParticipant(livekit.ParticipantIdentity(req.ParticipantIdentity))
+	if publisher != nil && publisher.Hidden() && publisher.ID() != participant.ID() {
+		publisher = nil
+	}
 	participant.ProcessGetDataBlobRequest(req, publisher)
 }
 
@@ -1565,18 +1626,59 @@ func (r *Room) broadcastParticipantState(p types.Participant, opts broadcastOpti
 	}
 
 	r.batchedUpdatesMu.Lock()
-	updates := PushAndDequeueUpdates(
+	identity := livekit.ParticipantIdentity(pi.Identity)
+	disconnected := pi.State == livekit.ParticipantInfo_DISCONNECTED
+	throttled := pi.IsPublisher && !disconnected && time.Since(r.publisherUpdatesSentAt[identity]) < publisherUpdateInterval
+	updates := pushAndDequeueUpdates(
 		pi,
 		p.CloseReason(),
 		opts.immediate,
-		r.GetParticipant(livekit.ParticipantIdentity(pi.Identity)),
+		r.GetParticipant(identity),
 		r.batchedUpdates,
+		throttled,
 	)
+	switch {
+	case disconnected:
+		delete(r.publisherUpdatesSentAt, identity)
+	case len(updates) != 0 && pi.IsPublisher:
+		r.publisherUpdatesSentAt[identity] = time.Now()
+	case throttled && !r.publisherUpdatesFlushQueued:
+		r.publisherUpdatesFlushQueued = true
+		time.AfterFunc(time.Until(r.publisherUpdatesSentAt[identity].Add(publisherUpdateInterval)), r.flushPublisherUpdates)
+	}
 	r.batchedUpdatesMu.Unlock()
 	if len(updates) != 0 {
 		selfSent = true
 		SendParticipantUpdates(updates, r.GetParticipants(), r.roomConfig.UpdateBatchTargetSize)
 	}
+}
+
+func (r *Room) flushPublisherUpdates() {
+	r.batchedUpdatesMu.Lock()
+	r.publisherUpdatesFlushQueued = false
+	var updates []*ParticipantUpdate
+	now := time.Now()
+	var nextFlush time.Duration
+	for identity, update := range r.batchedUpdates {
+		if update.ParticipantInfo.IsPublisher {
+			if remaining := publisherUpdateInterval - now.Sub(r.publisherUpdatesSentAt[identity]); remaining > 0 {
+				if nextFlush == 0 || remaining < nextFlush {
+					nextFlush = remaining
+				}
+				continue
+			}
+			updates = append(updates, update)
+			delete(r.batchedUpdates, identity)
+			r.publisherUpdatesSentAt[identity] = now
+		}
+	}
+	if nextFlush > 0 {
+		r.publisherUpdatesFlushQueued = true
+		time.AfterFunc(nextFlush, r.flushPublisherUpdates)
+	}
+	r.batchedUpdatesMu.Unlock()
+
+	SendParticipantUpdates(updates, r.GetParticipants(), r.roomConfig.UpdateBatchTargetSize)
 }
 
 // for protocol 3, send only changed updates
@@ -1596,6 +1698,9 @@ func (r *Room) updateProto() *livekit.Room {
 	room.NumPublishers = 0
 	room.NumParticipants = 0
 	for _, p := range r.GetParticipants() {
+		if p.Hidden() {
+			continue
+		}
 		if !p.IsDependent() {
 			room.NumParticipants++
 		}
@@ -1628,11 +1733,16 @@ func (r *Room) changeUpdateWorker() {
 				r.batchedUpdatesMu.Unlock()
 				continue
 			}
-			updatesMap := r.batchedUpdates
-			r.batchedUpdates = make(map[livekit.ParticipantIdentity]*ParticipantUpdate)
+			var updates []*ParticipantUpdate
+			for identity, update := range r.batchedUpdates {
+				if !update.ParticipantInfo.IsPublisher {
+					updates = append(updates, update)
+					delete(r.batchedUpdates, identity)
+				}
+			}
 			r.batchedUpdatesMu.Unlock()
 
-			SendParticipantUpdates(slices.Collect(maps.Values(updatesMap)), r.GetParticipants(), r.roomConfig.UpdateBatchTargetSize)
+			SendParticipantUpdates(updates, r.GetParticipants(), r.roomConfig.UpdateBatchTargetSize)
 
 		case <-cleanDataMessageTicker.C:
 			r.dataMessageCache.Prune()
@@ -1865,15 +1975,33 @@ func (r *Room) DebugInfo() map[string]any {
 }
 
 func (r *Room) createAgentDispatch(dispatch *livekit.AgentDispatch) (*agentDispatch, error) {
+	r.agentDispatchMu.Lock()
+	defer r.agentDispatchMu.Unlock()
+
 	dispatch.State = &livekit.AgentDispatchState{
 		CreatedAt: time.Now().UnixNano(),
 	}
 	ad := newAgentDispatch(dispatch)
 
 	r.lock.Lock()
+	var evicted *agentDispatch
+	if _, ok := r.agentDispatches[ad.Id]; !ok && !r.limitConfig.CheckAgentDispatchCount(len(r.agentDispatches)+1) {
+		// at the limit, make room by removing the oldest finished dispatch
+		evicted = r.oldestFinishedAgentDispatchLocked()
+		if evicted == nil {
+			r.lock.Unlock()
+			return nil, psrpc.NewErrorf(psrpc.ResourceExhausted, "agent dispatch limit exceeded")
+		}
+		delete(r.agentDispatches, evicted.Id)
+	}
 	r.agentDispatches[ad.Id] = ad
 	r.lock.Unlock()
 	if r.agentStore != nil {
+		if evicted != nil {
+			if err := r.agentStore.DeleteAgentDispatch(context.Background(), evicted.AgentDispatch); err != nil {
+				r.logger.Warnw("failed to delete finished agent dispatch", err, "dispatchID", evicted.Id)
+			}
+		}
 		err := r.agentStore.StoreAgentDispatch(context.Background(), ad.AgentDispatch)
 		if err != nil {
 			return nil, err
@@ -1881,6 +2009,45 @@ func (r *Room) createAgentDispatch(dispatch *livekit.AgentDispatch) (*agentDispa
 	}
 
 	return ad, nil
+}
+
+func (r *Room) oldestFinishedAgentDispatchLocked() *agentDispatch {
+	var oldest *agentDispatch
+	for _, ad := range r.agentDispatches {
+		if r.isAgentDispatchFinishedLocked(ad) && (oldest == nil || ad.State.CreatedAt < oldest.State.CreatedAt) {
+			oldest = ad
+		}
+	}
+	return oldest
+}
+
+// isAgentDispatchFinishedLocked reports whether a dispatch can no longer start or
+// run a job. A room job is launched only when its dispatch is created, so a
+// dispatch whose jobs are all room jobs that have ended is finished. A dispatch
+// with participant or publisher jobs launches a job for each new participant,
+// so it is never finished.
+func (r *Room) isAgentDispatchFinishedLocked(ad *agentDispatch) bool {
+	if ad.State == nil || len(ad.State.Jobs) == 0 || ad.hasPendingJobs() {
+		return false
+	}
+	for _, job := range ad.State.Jobs {
+		if job.Type != livekit.JobType_JT_ROOM || !r.isAgentJobEndedLocked(job) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *Room) isAgentJobEndedLocked(job *livekit.Job) bool {
+	if job.State == nil {
+		return false
+	}
+	if job.State.ParticipantIdentity == "" {
+		return job.State.Status == livekit.JobStatus_JS_SUCCESS || job.State.Status == livekit.JobStatus_JS_FAILED
+	}
+	// the entry is added when the job is accepted and removed when its agent leaves
+	aj := r.agentParticpants[livekit.ParticipantIdentity(job.State.ParticipantIdentity)]
+	return aj == nil || aj.Job != job
 }
 
 func (r *Room) createAgentDispatchFromRoomDispatch(rad *livekit.RoomAgentDispatch) (*agentDispatch, error) {
@@ -2321,10 +2488,21 @@ func PushAndDequeueUpdates(
 	existingParticipant types.Participant,
 	cache map[livekit.ParticipantIdentity]*ParticipantUpdate,
 ) []*ParticipantUpdate {
+	return pushAndDequeueUpdates(pi, closeReason, isImmediate, existingParticipant, cache, false)
+}
+
+func pushAndDequeueUpdates(
+	pi *livekit.ParticipantInfo,
+	closeReason types.ParticipantCloseReason,
+	isImmediate bool,
+	existingParticipant types.Participant,
+	cache map[livekit.ParticipantIdentity]*ParticipantUpdate,
+	throttled bool,
+) []*ParticipantUpdate {
 	var updates []*ParticipantUpdate
 	identity := livekit.ParticipantIdentity(pi.Identity)
 	existing := cache[identity]
-	shouldSend := isImmediate || pi.IsPublisher
+	shouldSend := isImmediate || (pi.IsPublisher && !throttled)
 
 	if existing != nil {
 		if pi.Sid == existing.ParticipantInfo.Sid {

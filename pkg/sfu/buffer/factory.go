@@ -19,7 +19,15 @@ import (
 	"sync"
 
 	"github.com/pion/transport/v5/packetio"
+
+	"github.com/livekit/livekit-server/pkg/limits"
 )
+
+type rejectedPacketBuffer struct{}
+
+func (rejectedPacketBuffer) Read([]byte) (int, error)  { return 0, io.EOF }
+func (rejectedPacketBuffer) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+func (rejectedPacketBuffer) Close() error              { return nil }
 
 type FactoryOfBufferFactory struct {
 	trackingPacketsVideo int
@@ -61,6 +69,39 @@ type Factory struct {
 	rtcpReaders          map[uint32]*RTCPReader
 	rtxPair              map[uint32]uint32 // repair -> base
 	fecPair              map[uint32]uint32 // fec -> base
+	overflowed           bool
+	onOverflow           []func()
+}
+
+// OnOverflow registers transport cleanup. All transports sharing the factory
+// must terminate on overflow; capping these maps alone would leave SRTP stream
+// state retained outside this package. Callbacks run outside the factory lock.
+func (f *Factory) OnOverflow(fn func()) {
+	if fn == nil {
+		return
+	}
+	f.Lock()
+	if f.overflowed {
+		f.Unlock()
+		go fn()
+		return
+	}
+	f.onOverflow = append(f.onOverflow, fn)
+	f.Unlock()
+}
+
+func (f *Factory) rejectNewBufferLocked() bool {
+	if !f.overflowed && len(f.rtpBuffers)+len(f.rtcpReaders) < limits.MaxMediaBuffers {
+		return false
+	}
+	if !f.overflowed {
+		f.overflowed = true
+		for _, fn := range f.onOverflow {
+			go fn()
+		}
+		f.onOverflow = nil
+	}
+	return true
 }
 
 // SetFlexFECEnabled permits upstream FlexFEC in the buffers this factory creates
@@ -87,6 +128,9 @@ func (f *Factory) GetOrNew(packetType packetio.BufferPacketType, ssrc uint32) io
 		if reader, ok := f.rtcpReaders[ssrc]; ok {
 			return reader
 		}
+		if f.rejectNewBufferLocked() {
+			return rejectedPacketBuffer{}
+		}
 		reader := NewRTCPReader(ssrc)
 		f.rtcpReaders[ssrc] = reader
 		reader.OnClose(func() {
@@ -98,6 +142,9 @@ func (f *Factory) GetOrNew(packetType packetio.BufferPacketType, ssrc uint32) io
 	case packetio.RTPBufferPacket:
 		if reader, ok := f.rtpBuffers[ssrc]; ok {
 			return reader
+		}
+		if f.rejectNewBufferLocked() {
+			return rejectedPacketBuffer{}
 		}
 		buffer := NewBuffer(ssrc, f.trackingPacketsVideo, f.trackingPacketsAudio)
 		buffer.SetFlexFECEnabled(f.flexFECEnabled)

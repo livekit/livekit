@@ -82,6 +82,7 @@ type RoomManager struct {
 	router            routing.Router
 	roomAllocator     RoomAllocator
 	roomManagerServer rpc.TypedRoomManagerServer
+	whipService       *whipService
 	whipServer        rpc.WHIPServer[livekit.NodeID]
 	roomStore         ObjectStore
 	telemetry         telemetry.TelemetryService
@@ -164,6 +165,12 @@ func NewLocalRoomManager(
 		},
 	}
 
+	initialized := false
+	defer func() {
+		if !initialized {
+			r.cleanupOwnedResources()
+		}
+	}()
 	r.roomManagerServer, err = rpc.NewTypedRoomManagerServer(r, bus, rpc.WithServerLogger(logger.GetLogger()), middleware.WithServerMetrics(rpc.PSRPCMetricsObserver{}), psrpc.WithServerChannelSize(conf.PSRPC.BufferSize))
 	if err != nil {
 		return nil, err
@@ -176,6 +183,7 @@ func NewLocalRoomManager(
 	if err != nil {
 		return nil, err
 	}
+	r.whipService = whipService
 	r.whipServer, err = rpc.NewWHIPServer[livekit.NodeID](whipService, bus, rpc.WithDefaultServerOptions(conf.PSRPC, logger.GetLogger()))
 	if err != nil {
 		return nil, err
@@ -184,7 +192,32 @@ func NewLocalRoomManager(
 		return nil, err
 	}
 
+	initialized = true
 	return r, nil
+}
+
+// cleanupOwnedResources releases the resources NewLocalRoomManager creates. It
+// runs from Stop and when the constructor fails part way, so each field may be
+// nil. Passed-in dependencies, such as the message bus, belong to the caller.
+func (r *RoomManager) cleanupOwnedResources() {
+	if r.whipServer != nil {
+		r.whipServer.Kill()
+	}
+	if r.whipService != nil {
+		r.whipService.ingressRpcCli.Close()
+	}
+	if r.roomManagerServer != nil {
+		r.roomManagerServer.Kill()
+	}
+	if r.rtcConfig != nil {
+		if r.rtcConfig.UDPMux != nil {
+			_ = r.rtcConfig.UDPMux.Close()
+		}
+		if r.rtcConfig.TCPMuxListener != nil {
+			_ = r.rtcConfig.TCPMuxListener.Close()
+		}
+	}
+	r.iceConfigCache.Stop()
 }
 
 func (r *RoomManager) GetRoom(_ context.Context, roomName livekit.RoomName) *rtc.Room {
@@ -254,24 +287,13 @@ func (r *RoomManager) Stop() {
 		room.Close(types.RoomCloseReasonServerShutdown)
 	}
 
-	r.roomManagerServer.Kill()
-	r.whipServer.Kill()
 	r.roomServers.Kill()
 	r.agentDispatchServers.Kill()
 	r.participantServers.Kill()
 	r.httpSignalParticipantServers.Kill()
 	r.whipParticipantServers.Kill()
 
-	if r.rtcConfig != nil {
-		if r.rtcConfig.UDPMux != nil {
-			_ = r.rtcConfig.UDPMux.Close()
-		}
-		if r.rtcConfig.TCPMuxListener != nil {
-			_ = r.rtcConfig.TCPMuxListener.Close()
-		}
-	}
-
-	r.iceConfigCache.Stop()
+	r.cleanupOwnedResources()
 
 	if r.forwardStats != nil {
 		r.forwardStats.Stop()
@@ -565,7 +587,7 @@ func (r *RoomManager) StartSession(
 	if pi.AutoSubscribeDataTrack != nil {
 		opts.AutoSubscribeDataTrack = *pi.AutoSubscribeDataTrack
 	}
-	iceServers := r.iceServersForParticipant(apiKey, participant, iceConfig.PreferenceSubscriber == livekit.ICECandidateType_ICT_TLS)
+	iceServers := r.iceServersForParticipant(apiKey, room.Name(), participant, iceConfig.PreferenceSubscriber == livekit.ICECandidateType_ICT_TLS)
 	if err = room.Join(participant, requestSource, &opts, iceServers); err != nil {
 		pLogger.Errorw("could not join room", err)
 		_ = participant.Close(true, types.ParticipantCloseReasonJoinFailed, false)
@@ -683,7 +705,7 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 	}
 
 	// construct ice servers
-	newRoom := rtc.NewRoom(ri, internal, *r.rtcConfig, r.config.Room, &r.config.Audio, r.serverInfo, r.telemetry, r.agentClient, r.agentStore, r.egressLauncher)
+	newRoom := rtc.NewRoom(ri, internal, *r.rtcConfig, r.config.Room, r.config.Limit, &r.config.Audio, r.serverInfo, r.telemetry, r.agentClient, r.agentStore, r.egressLauncher)
 
 	roomTopic := rpc.FormatRoomTopic(roomName)
 	roomServer := must.Get(rpc.NewTypedRoomServer(r, r.bus))
@@ -1070,7 +1092,7 @@ func (r *RoomManager) DeleteDispatch(ctx context.Context, req *livekit.DeleteAge
 	return disp, nil
 }
 
-func (r *RoomManager) iceServersForParticipant(apiKey string, participant types.LocalParticipant, tlsOnly bool) []*livekit.ICEServer {
+func (r *RoomManager) iceServersForParticipant(apiKey string, roomName livekit.RoomName, participant types.LocalParticipant, tlsOnly bool) []*livekit.ICEServer {
 	var iceServers []*livekit.ICEServer
 	rtcConf := r.config.RTC
 
@@ -1093,8 +1115,9 @@ func (r *RoomManager) iceServersForParticipant(apiKey string, participant types.
 			urls = append(urls, fmt.Sprintf("turns:%s:443?transport=tcp", r.config.TURN.Domain))
 		}
 		if len(urls) > 0 {
-			username, expiry := r.turnAuthHandler.CreateUsername(apiKey, participant.ID(), r.config.TURN.TTLSeconds)
-			password, err := r.turnAuthHandler.CreatePassword(apiKey, participant.ID(), expiry)
+			principal := turnQuotaPrincipal(apiKey, roomName, participant.Identity())
+			username, expiry := r.turnAuthHandler.CreateUsername(apiKey, principal, r.config.TURN.TTLSeconds)
+			password, err := r.turnAuthHandler.CreatePassword(apiKey, principal, expiry)
 			if err != nil {
 				participant.GetLogger().Warnw("could not create turn password", err)
 				hasSTUN = false
@@ -1216,7 +1239,7 @@ func (r *RoomManager) setIceConfig(roomName livekit.RoomName, participant types.
 // resumeICE applies the ICE config for a resume and returns it with the ICE servers that match it.
 func (r *RoomManager) resumeICE(roomName livekit.RoomName, participant types.LocalParticipant, apiKey string, requested livekit.CandidateProtocol) (*livekit.ICEConfig, []*livekit.ICEServer) {
 	iceConfig := r.setIceConfig(roomName, participant, resumeCandidateProtocol(r.supportedCandidateProtocol(requested), participant.GetCandidateProtocol()))
-	return iceConfig, r.iceServersForParticipant(apiKey, participant, iceConfig.PreferenceSubscriber == livekit.ICECandidateType_ICT_TLS)
+	return iceConfig, r.iceServersForParticipant(apiKey, roomName, participant, iceConfig.PreferenceSubscriber == livekit.ICECandidateType_ICT_TLS)
 }
 
 // getIceConfig returns the stronger of the learned fallback and the client preference (NONE < TCP < TLS).

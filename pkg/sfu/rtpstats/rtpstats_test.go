@@ -879,3 +879,16 @@ func Test_RTPStatsSender_Seed(t *testing.T) {
 		}
 	})
 }
+
+func TestSenderMetadataUsesUnsignedSequenceSlots(t *testing.T) {
+	r := NewRTPStatsSender(RTPStatsParams{}, 256)
+	esn := uint64(1)<<63 + 3
+	require.NotPanics(t, func() {
+		r.setSnInfo(esn, esn, 100, 12, 88, true, false)
+		require.Equal(t, 3, r.getSnInfoOutOfOrderSlot(esn, esn))
+		require.False(t, r.isSnInfoLost(esn, esn))
+		require.Equal(t, uint64(1), r.getIntervalStats(esn, esn+1, esn).packets)
+		r.clearSnInfos(esn, esn+1)
+		require.True(t, r.isSnInfoLost(esn, esn))
+	})
+}

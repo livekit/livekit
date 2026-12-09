@@ -20,12 +20,14 @@ import (
 	"io"
 	"math"
 	"sync"
+	syncatomic "sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/sdp/v3"
+	"github.com/pion/transport/v5/packetio"
 	"github.com/pion/webrtc/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -34,9 +36,12 @@ import (
 	"github.com/livekit/mediatransportutil/pkg/bucket"
 	"github.com/livekit/mediatransportutil/pkg/nack"
 
+	"github.com/livekit/livekit-server/pkg/limits"
 	act "github.com/livekit/livekit-server/pkg/sfu/rtpextension/abscapturetime"
 	dd "github.com/livekit/livekit-server/pkg/sfu/rtpextension/dependencydescriptor"
+	"github.com/livekit/livekit-server/pkg/sfu/rtpstats"
 	"github.com/livekit/livekit-server/pkg/sfu/utils"
+	"github.com/livekit/protocol/codecs/mime"
 )
 
 var h265Codec = webrtc.RTPCodecParameters{
@@ -1098,6 +1103,139 @@ func TestHandleIncomingPacketStreamGeneration(t *testing.T) {
 	n, err = b.GetPacketForStream(buf, esn, generation)
 	require.NoError(t, err)
 	require.Equal(t, raw, buf[:n])
+}
+
+func TestTemporalLayerFpsRejectsNegativeSpatial(t *testing.T) {
+	b := NewBuffer(123, 1, 1)
+	require.Nil(t, b.GetTemporalLayerFpsForSpatial(-1))
+	require.Nil(t, b.GetTemporalLayerFpsForSpatial(DefaultMaxLayerSpatial+1))
+}
+
+func TestNACKGapOnlyPushesRetainedPackets(t *testing.T) {
+	for _, gap := range []uint64{0, 1, 50, 100, 32767, 65535, 1 << 40} {
+		b := NewBuffer(123, 1, 1)
+		b.nacker = nack.NewNACKQueue(nack.NackQueueParamsDefault)
+		end := uint64(1 << 50)
+		b.updateNACKState(uint16(end), rtpstats.RTPFlowState{LossStartInclusive: end - gap, LossEndExclusive: end})
+		require.Len(t, b.nacker.Nacks(), int(min(gap, uint64(nack.NackQueueParamsDefault.MaxNacks))))
+	}
+}
+
+func TestVP9PacketRejectsEmptyFramePayload(t *testing.T) {
+	b := NewBuffer(123, 1, 1)
+	b.codecType = webrtc.RTPCodecTypeVideo
+	b.mime = mime.MimeTypeVP9
+	require.Error(t, b.processVideoPacket(&ExtPacket{Packet: &rtp.Packet{Payload: []byte{0x08}}}))
+}
+
+func TestVideoPacketRejectsUnsupportedLayers(t *testing.T) {
+	for _, tc := range []struct {
+		name, mime string
+		payload    []byte
+		valid      bool
+	}{
+		{"supported temporal", "video/vp9", []byte{0x28, 3 << 5, 0, 1}, true},
+		{"unsupported temporal", "video/vp9", []byte{0x28, 7 << 5, 0, 1}, false},
+		{"unsupported spatial", "video/vp9", []byte{0x28, 3 << 1, 0, 1}, false},
+		{"invalid h265 temporal", "video/h265", []byte{0, 0}, false},
+		{"unsupported h265 temporal", "video/h265", []byte{0, 7}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := NewBuffer(123, 1, 1)
+			b.codecType = webrtc.RTPCodecTypeVideo
+			b.mime = mime.NormalizeMimeType(tc.mime)
+			ep := &ExtPacket{Packet: &rtp.Packet{Payload: tc.payload}}
+			err := b.processVideoPacket(ep)
+			if tc.valid {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
+}
+
+func TestBindRejectsEmptyNegotiatedCodecs(t *testing.T) {
+	b := NewBuffer(123, 1, 1)
+	require.ErrorIs(t, b.Bind(webrtc.RTPParameters{}, vp8Codec.RTPCodecCapability, 0), errInvalidCodec)
+	require.Nil(t, b.rtpStats)
+}
+
+func TestFactoryBoundsRTPAndRTCPStreams(t *testing.T) {
+	for _, packetType := range []packetio.BufferPacketType{packetio.RTPBufferPacket, packetio.RTCPBufferPacket} {
+		t.Run(map[packetio.BufferPacketType]string{packetio.RTPBufferPacket: "RTP", packetio.RTCPBufferPacket: "RTCP"}[packetType], func(t *testing.T) {
+			f := NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()
+			var calls syncatomic.Int32
+			notified := make(chan struct{}, 2)
+			// Cleanup may re-enter the factory; callback execution must not hold its lock.
+			f.OnOverflow(func() { f.GetBufferPair(0); calls.Add(1); notified <- struct{}{} })
+			existing := f.GetOrNew(packetType, 0)
+			for ssrc := uint32(1); ssrc < limits.MaxMediaBuffers; ssrc++ {
+				f.GetOrNew(packetType, ssrc)
+			}
+			for ssrc := uint32(limits.MaxMediaBuffers); ssrc < limits.MaxMediaBuffers+1000; ssrc++ {
+				rejected := f.GetOrNew(packetType, ssrc)
+				_, err := rejected.Write([]byte{1})
+				require.ErrorIs(t, err, io.ErrClosedPipe)
+				_, err = rejected.Read(nil)
+				require.ErrorIs(t, err, io.EOF)
+				require.NoError(t, rejected.Close())
+			}
+			select {
+			case <-notified:
+			case <-time.After(time.Second):
+				t.Fatal("overflow did not terminate owner")
+			}
+			require.Equal(t, int32(1), calls.Load())
+			require.Len(t, f.rtpBuffers, map[bool]int{true: limits.MaxMediaBuffers, false: 0}[packetType == packetio.RTPBufferPacket])
+			require.Equal(t, limits.MaxMediaBuffers, len(f.rtpBuffers)+len(f.rtcpReaders))
+			require.Same(t, existing, f.GetOrNew(packetType, 0))
+			// A transport attaching after overflow is also notified.
+			f.OnOverflow(func() { notified <- struct{}{} })
+			select {
+			case <-notified:
+			case <-time.After(time.Second):
+				t.Fatal("late owner was not terminated")
+			}
+			for _, b := range f.rtpBuffers {
+				require.NoError(t, b.Close())
+			}
+			for _, b := range f.rtcpReaders {
+				require.NoError(t, b.Close())
+			}
+		})
+	}
+}
+
+func TestFactoryCombinedBudgetAndTerminalOverflow(t *testing.T) {
+	f := NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()
+	var existing io.ReadWriteCloser
+	for ssrc := uint32(0); ssrc < limits.MaxMediaBuffers/2; ssrc++ {
+		f.GetOrNew(packetio.RTPBufferPacket, ssrc)
+		existing = f.GetOrNew(packetio.RTCPBufferPacket, ssrc)
+	}
+	// Concurrent creation cannot bypass the shared budget or multiply cleanup.
+	var calls syncatomic.Int32
+	done := make(chan struct{})
+	f.OnOverflow(func() { calls.Add(1); close(done) })
+	var wg sync.WaitGroup
+	for ssrc := uint32(10000); ssrc < 10100; ssrc++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); f.GetOrNew(packetio.RTCPBufferPacket, ssrc) }()
+	}
+	wg.Wait()
+	<-done
+	require.Equal(t, int32(1), calls.Load())
+	require.Equal(t, limits.MaxMediaBuffers, len(f.rtpBuffers)+len(f.rtcpReaders))
+	require.NoError(t, existing.Close())
+	_, err := f.GetOrNew(packetio.RTCPBufferPacket, 50000).Write(nil)
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	for _, b := range f.rtpBuffers {
+		require.NoError(t, b.Close())
+	}
+	for _, b := range f.rtcpReaders {
+		require.NoError(t, b.Close())
+	}
 }
 
 func TestGetTemporalLayerFpsForSpatialOutOfRange(t *testing.T) {

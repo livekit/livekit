@@ -78,3 +78,26 @@ func gaugeValue(t *testing.T, gauge promclient.Gauge) float64 {
 	require.NoError(t, gauge.Write(metric))
 	return metric.GetGauge().GetValue()
 }
+
+func TestClientMetricLabelDomains(t *testing.T) {
+	require.NoError(t, Init("test", livekit.NodeType_SERVER))
+
+	labels := func(count string) []string {
+		return []string{"subscribe", "CAMERA", "VIDEO", "", "JS", "STANDARD", count}
+	}
+	before := histogramCount(t, promPubSubTime.WithLabelValues(labels("100+")...))
+	for _, count := range []int{100, 1 << 30} {
+		RecordSubscribeTime("", livekit.TrackSource_CAMERA, livekit.TrackType_VIDEO, 0, livekit.ClientInfo_JS, livekit.ParticipantInfo_STANDARD, count)
+	}
+	require.Equal(t, before+2, histogramCount(t, promPubSubTime.WithLabelValues(labels("100+")...)))
+	require.Equal(t, "99", subscribeCountLabel(99))
+	require.Equal(t, "0", subscribeCountLabel(-1))
+}
+
+func histogramCount(t *testing.T, observer promclient.Observer) uint64 {
+	t.Helper()
+
+	metric := &dto.Metric{}
+	require.NoError(t, observer.(promclient.Metric).Write(metric))
+	return metric.GetHistogram().GetSampleCount()
+}

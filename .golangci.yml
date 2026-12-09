@@ -11,6 +11,13 @@ linters:
           deny:
             - pkg: google.golang.org/protobuf/encoding/protojson
               desc: use github.com/livekit/protocol/utils/protojson instead — it sets DiscardUnknown by default to avoid schema-drift footguns
+        limits:
+          # pkg/limits must stay a leaf so that any package can share a bound
+          list-mode: strict
+          files:
+            - "**/pkg/limits/*.go"
+          allow:
+            - $gostd
     staticcheck:
       checks:
         - "all"

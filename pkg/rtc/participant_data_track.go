@@ -17,6 +17,7 @@ package rtc
 import (
 	"google.golang.org/protobuf/proto"
 
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/protocol/datatrack"
 	"github.com/livekit/protocol/livekit"
@@ -31,7 +32,7 @@ func isValidDataTrackHandle(h uint32) bool {
 
 func (p *ParticipantImpl) HandlePublishDataTrackRequest(req *livekit.PublishDataTrackRequest) {
 	if !p.CanPublishData() || !p.params.EnableDataTracks {
-		p.pubLogger.Warnw("no permission to publish data track", nil, "req", logger.Proto(req))
+		p.pubLogger.Warnw("no permission to publish data track", nil, "req", logger.ProtoWithLimit(req, limits.MaxLoggedProtoBytes))
 		p.sendRequestResponse(&livekit.RequestResponse{
 			Reason:  livekit.RequestResponse_NOT_ALLOWED,
 			Message: "does not have permission to publish data",
@@ -43,7 +44,7 @@ func (p *ParticipantImpl) HandlePublishDataTrackRequest(req *livekit.PublishData
 	}
 
 	if !isValidDataTrackHandle(req.PubHandle) {
-		p.pubLogger.Warnw("invalid data track handle", nil, "req", logger.Proto(req))
+		p.pubLogger.Warnw("invalid data track handle", nil, "req", logger.ProtoWithLimit(req, limits.MaxLoggedProtoBytes))
 		p.sendRequestResponse(&livekit.RequestResponse{
 			Reason:  livekit.RequestResponse_INVALID_HANDLE,
 			Message: "handle should be > 0 AND < 65536",
@@ -55,7 +56,7 @@ func (p *ParticipantImpl) HandlePublishDataTrackRequest(req *livekit.PublishData
 	}
 
 	if len(req.Name) == 0 || len(req.Name) > 256 {
-		p.pubLogger.Warnw("invalid data track name", nil, "req", logger.Proto(req))
+		p.pubLogger.Warnw("invalid data track name", nil, "req", logger.ProtoWithLimit(req, limits.MaxLoggedProtoBytes))
 		p.sendRequestResponse(&livekit.RequestResponse{
 			Reason:  livekit.RequestResponse_INVALID_NAME,
 			Message: "name should not be empty and should not exceed 256 characters",
@@ -66,9 +67,21 @@ func (p *ParticipantImpl) HandlePublishDataTrackRequest(req *livekit.PublishData
 		return
 	}
 
+	if proto.Size(req) > limits.MaxDataTrackDescriptionSize || len(req.GetSchema().GetName()) > limits.MaxIdentifierLength {
+		p.pubLogger.Warnw("data track description exceeds limits", nil, "pubHandle", req.PubHandle, "size", proto.Size(req))
+		p.sendRequestResponse(&livekit.RequestResponse{
+			Reason:  livekit.RequestResponse_INVALID_REQUEST,
+			Message: "data track description exceeds limits",
+			Request: &livekit.RequestResponse_PublishDataTrack{
+				PublishDataTrack: proto.CloneOf(req),
+			},
+		})
+		return
+	}
+
 	if !p.params.LimitConfig.CheckDataTrackFrameEncoding(req.FrameEncoding) ||
 		!p.params.LimitConfig.CheckDataTrackSchemaID(req.Schema) {
-		p.pubLogger.Warnw("invalid encoding identifier", nil, "req", logger.Proto(req))
+		p.pubLogger.Warnw("invalid encoding identifier", nil, "req", logger.ProtoWithLimit(req, limits.MaxLoggedProtoBytes))
 		p.sendRequestResponse(&livekit.RequestResponse{
 			Reason:  livekit.RequestResponse_INVALID_REQUEST,
 			Message: "encoding identifier is empty or exceeds the maximum length",
@@ -94,7 +107,7 @@ func (p *ParticipantImpl) HandlePublishDataTrackRequest(req *livekit.PublishData
 		if message != "" {
 			p.pubLogger.Warnw(
 				"cannot publish duplicate data track", nil,
-				"req", logger.Proto(req),
+				"req", logger.ProtoWithLimit(req, limits.MaxLoggedProtoBytes),
 				"existing", logger.Proto(dt.ToProto()),
 			)
 			p.sendRequestResponse(&livekit.RequestResponse{
@@ -135,7 +148,17 @@ func (p *ParticipantImpl) HandlePublishDataTrackRequest(req *livekit.PublishData
 		dti,
 	)
 
-	p.UpDataTrackManager.AddPublishedDataTrack(dt)
+	if reason := p.UpDataTrackManager.AddPublishedDataTrack(dt); reason != livekit.RequestResponse_OK {
+		p.pubLogger.Warnw("cannot publish data track", nil, "req", logger.Proto(req), "reason", reason)
+		p.sendRequestResponse(&livekit.RequestResponse{
+			Reason:  reason,
+			Message: "cannot publish data track",
+			Request: &livekit.RequestResponse_PublishDataTrack{
+				PublishDataTrack: proto.CloneOf(req),
+			},
+		})
+		return
+	}
 
 	p.sendPublishDataTrackResponse(dti)
 
@@ -145,7 +168,7 @@ func (p *ParticipantImpl) HandlePublishDataTrackRequest(req *livekit.PublishData
 
 func (p *ParticipantImpl) HandleUnpublishDataTrackRequest(req *livekit.UnpublishDataTrackRequest) {
 	if !isValidDataTrackHandle(req.PubHandle) {
-		p.pubLogger.Warnw("invalid data track handle", nil, "req", logger.Proto(req))
+		p.pubLogger.Warnw("invalid data track handle", nil, "req", logger.ProtoWithLimit(req, limits.MaxLoggedProtoBytes))
 		p.sendRequestResponse(&livekit.RequestResponse{
 			Reason:  livekit.RequestResponse_INVALID_HANDLE,
 			Message: "handle should be > 0 AND < 65536",
@@ -158,7 +181,7 @@ func (p *ParticipantImpl) HandleUnpublishDataTrackRequest(req *livekit.Unpublish
 
 	dt := p.UpDataTrackManager.GetPublishedDataTrack(uint16(req.PubHandle))
 	if dt == nil {
-		p.pubLogger.Warnw("unpublish data track not found", nil, "req", logger.Proto(req))
+		p.pubLogger.Warnw("unpublish data track not found", nil, "req", logger.ProtoWithLimit(req, limits.MaxLoggedProtoBytes))
 		p.sendRequestResponse(&livekit.RequestResponse{
 			Reason: livekit.RequestResponse_NOT_FOUND,
 			Request: &livekit.RequestResponse_UnpublishDataTrack{
@@ -222,10 +245,12 @@ func (p *ParticipantImpl) GetNextSubscribedDataTrackHandle() uint16 {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
-	p.nextSubscribedDataTrackHandle++
-	if p.nextSubscribedDataTrackHandle == 0 {
-		p.nextSubscribedDataTrackHandle++
+	// Handles remain unambiguous for the lifetime of the session. Returning
+	// zero signals exhaustion; zero must never be installed on a downtrack.
+	if p.nextSubscribedDataTrackHandle == 65535 {
+		return 0
 	}
+	p.nextSubscribedDataTrackHandle++
 
 	return p.nextSubscribedDataTrackHandle
 }

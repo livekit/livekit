@@ -48,6 +48,7 @@ type WebsocketClient interface {
 	WriteMessage(messageType int, data []byte) error
 	WriteControl(messageType int, data []byte, deadline time.Time) error
 	SetReadDeadline(deadline time.Time) error
+	SetWriteDeadline(deadline time.Time) error
 	Close() error
 }
 
@@ -302,8 +303,9 @@ func (s SignallingCloseReason) String() string {
 // ---------------------------------------------
 
 const (
-	ParticipantCloseKeyNormal = "normal"
-	ParticipantCloseKeyWHIP   = "whip"
+	ParticipantCloseKeyNormal    = "normal"
+	ParticipantCloseKeyWHIP      = "whip"
+	ParticipantCloseKeyJoinTimer = "joinTimer"
 )
 
 // ---------------------------------------------
@@ -459,6 +461,7 @@ type DataMessageCache struct {
 	SenderID       livekit.ParticipantID
 	Seq            uint32
 	DestIdentities []livekit.ParticipantIdentity
+	DestSIDs       []livekit.ParticipantID
 }
 
 //counterfeiter:generate . LocalParticipantHelper

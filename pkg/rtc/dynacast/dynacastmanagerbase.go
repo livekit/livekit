@@ -73,6 +73,9 @@ func (d *dynacastManagerBase) AddCodec(mime mime.MimeType) {
 }
 
 func (d *dynacastManagerBase) HandleCodecRegression(fromMime, toMime mime.MimeType) {
+	if fromMime == toMime {
+		return
+	}
 	fromDq := d.getOrCreateDynacastQuality(fromMime)
 	var toDq dynacastQuality
 	if fromDq != nil {
@@ -104,6 +107,12 @@ func (d *dynacastManagerBase) HandleCodecRegression(fromMime, toMime mime.MimeTy
 
 	d.params.OnUpdateNeeded(false)
 
+	d.lock.RLock()
+	closed := d.isClosed
+	d.lock.RUnlock()
+	if closed {
+		return // the track may have closed while updating the regression
+	}
 	fromDq.Stop()
 	fromDq.RegressTo(toDq)
 }

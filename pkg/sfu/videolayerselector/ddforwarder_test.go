@@ -288,3 +288,18 @@ func TestDDForwarderAllocations(t *testing.T) {
 	})
 	require.Zero(t, allocs)
 }
+
+func TestDDForwarderDropsUnseenStructure(t *testing.T) {
+	fixture := newDDForwarderTest(t)
+	f := NewDDForwarder(logger.GetLogger())
+	first := fixture.packet(1, 10, true, 0)
+	first.DependencyDescriptor.ExtKeyFrameNum = 10
+	require.NotNil(t, fixture.forward(f, first, 0))
+	delta := fixture.packet(1, 12, false, 0)
+	delta.DependencyDescriptor.ExtKeyFrameNum = 11 // frame 11's structure was filtered upstream
+	delta.DependencyDescriptor.Descriptor.FrameDependencies = &dd.FrameDependencyTemplate{}
+	require.Nil(t, fixture.forward(f, delta, 0))
+	key := fixture.packet(1, 13, true, 0)
+	key.DependencyDescriptor.ExtKeyFrameNum = 13
+	require.NotNil(t, fixture.forward(f, key, 0))
+}

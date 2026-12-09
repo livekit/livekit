@@ -67,10 +67,16 @@ func (r *Router[T]) Match(path string, q Mask) (T, Result) {
 // uncorrelated with depth, so a match is not a stopping condition; only the
 // minIdx prune cuts the scan short.
 func (r *Router[T]) walk(ni uint32, pos int, st *state[T]) bool {
+	if !st.spend(1) {
+		return false
+	}
 	n := &r.nodes[ni]
 
 	if pos == len(st.path) || pos == st.acc {
 		for i := range n.leaves {
+			if !st.spend(1) {
+				return false
+			}
 			lf := &n.leaves[i]
 			if lf.idx >= st.best {
 				break
@@ -87,13 +93,22 @@ func (r *Router[T]) walk(ni uint32, pos int, st *state[T]) bool {
 
 	rest := st.path[pos:]
 	for i := range n.kids {
+		if !st.spend(1) {
+			return false
+		}
 		e := &n.kids[i]
 		if e.minIdx >= st.best {
 			break // kids ascend by minIdx, so no later one can improve on best
 		}
 
 		if e.kind == kindLiteral {
-			if len(e.lit) > len(rest) || rest[0] != e.first || !strings.HasPrefix(rest, e.lit) {
+			if len(e.lit) > len(rest) || rest[0] != e.first {
+				continue
+			}
+			if !st.spend(len(e.lit)) {
+				return false
+			}
+			if !strings.HasPrefix(rest, e.lit) {
 				continue
 			}
 			if !r.walk(e.to, pos+len(e.lit), st) {
@@ -102,7 +117,12 @@ func (r *Router[T]) walk(ni uint32, pos int, st *state[T]) bool {
 			continue
 		}
 
+		// a scan reads about as many bytes as it consumes; charge them so a
+		// revisit cannot rescan a long run for free
 		k := e.kind.scan(rest)
+		if !st.spend(max(k, 0) + 1) {
+			return false
+		}
 		if k < 0 {
 			continue
 		}
@@ -113,8 +133,7 @@ func (r *Router[T]) walk(ni uint32, pos int, st *state[T]) bool {
 			continue
 		}
 		for ; k >= 0; k = e.kind.next(rest, k) {
-			st.steps++
-			if st.steps > maxSteps {
+			if !st.spend(1) {
 				return false
 			}
 			if !r.walk(e.to, pos+k, st) {
@@ -125,5 +144,13 @@ func (r *Router[T]) walk(ni uint32, pos int, st *state[T]) bool {
 			}
 		}
 	}
+	return true
+}
+
+func (st *state[T]) spend(n int) bool {
+	if n > maxSteps-st.steps {
+		return false
+	}
+	st.steps += n
 	return true
 }

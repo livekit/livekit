@@ -15,6 +15,7 @@
 package rtc
 
 import (
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -38,6 +39,8 @@ func newUpDataTrackManagerForTest() (*UpDataTrackManager, *typesfakes.FakePartic
 func newFakeDataTrackForTest(handle uint16) *typesfakes.FakeDataTrack {
 	dt := &typesfakes.FakeDataTrack{}
 	dt.PubHandleReturns(handle)
+	// the manager rejects a second track with the same name
+	dt.NameReturns(strconv.Itoa(int(handle)))
 	return dt
 }
 

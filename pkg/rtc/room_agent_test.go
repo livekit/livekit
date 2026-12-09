@@ -72,6 +72,7 @@ func newRoomWithAgentClient(t *testing.T, internal *livekit.RoomInternal, client
 		internal,
 		WebRTCConfig{},
 		config.RoomConfig{EmptyTimeout: 5 * 60, DepartureTimeout: 1},
+		config.LimitConfig{},
 		&sfu.AudioConfig{},
 		&livekit.ServerInfo{NodeId: "testnode"},
 		telemetry.NewTelemetryService(nil, &telemetryfakes.FakeAnalyticsService{}),

@@ -68,10 +68,15 @@ const (
 	DefaultExternalTURNTTLSeconds = 14400
 
 	// DefaultTURNPerUserRelayAllocationLimit bounds how many concurrent relay
-	// allocations a single participant credential may hold on the embedded TURN
-	// server. It prevents one authenticated participant from exhausting the
-	// shared relay-port range for everyone else. A value <= 0 disables the quota.
-	DefaultTURNPerUserRelayAllocationLimit = 12
+	// allocations a single participant identity in a room may hold on the
+	// embedded TURN server. It prevents one authenticated participant from
+	// exhausting the shared relay-port range for everyone else. The quota spans
+	// rejoins, so it allows about three sessions: after an abrupt disconnect, the
+	// allocations of the earlier session stay until they expire (up to 10
+	// minutes). A value <= 0 disables the quota.
+	DefaultTURNPerUserRelayAllocationLimit = 24
+
+	DefaultTURNPerAllocationPermissionLimit = 32
 )
 
 var (
@@ -343,11 +348,16 @@ type TURNConfig struct {
 	// loopback only, for a proxy on the same host.
 	ProxyProtocolTrustedCIDRs []string `yaml:"proxy_protocol_trusted_cidrs,omitempty"`
 	// PerUserRelayAllocationLimit caps the number of concurrent relay allocations
-	// a single participant credential may hold, keyed by the participant ID. This
-	// stops one authenticated participant from consuming the shared relay-port
-	// range and denying TURN relays to others. Defaults to
+	// a single participant identity in a room may hold, keyed by its signed
+	// quota principal. This stops one authenticated participant from consuming
+	// the shared relay-port range and denying TURN relays to others. Defaults to
 	// DefaultTURNPerUserRelayAllocationLimit; a value <= 0 disables the quota.
 	PerUserRelayAllocationLimit int `yaml:"per_user_relay_allocation_limit,omitempty"`
+	// PerAllocationPermissionLimit bounds the distinct peer IPs admitted during
+	// an allocation's lifetime. Allocations sharing a client source address
+	// conservatively share this budget because Pion's permission callback omits
+	// the destination. A value <= 0 disables this limit.
+	PerAllocationPermissionLimit int `yaml:"per_allocation_permission_limit,omitempty"`
 	// TTL of the TURN credentials in seconds - defaults to 300. Values <= 0 fall back to the
 	// 300s (5m) default and large values are capped at TURNMaxTTLSeconds.
 	TTLSeconds int `yaml:"ttl_seconds,omitempty"`
@@ -410,6 +420,10 @@ type LimitConfig struct {
 
 	TokenRoomConfigLimitsWarnOnly bool `yaml:"-"`
 
+	// maximum number of data tracks that one participant can publish. This also
+	// bounds the permission notifications sent for each update. 0 means no limit.
+	MaxDataTracksPerParticipant int `yaml:"max_data_tracks_per_participant,omitempty"`
+
 	// video subscribes per second on this node at which to measure, in shadow, how long
 	// pacing would delay subscribes; empty turns the measurement off
 	SubscribePaceShadowRates []float64 `yaml:"subscribe_pace_shadow_rates,omitempty"`
@@ -427,6 +441,12 @@ type LimitConfig struct {
 	// this are rejected before their body is decoded, so large messages cannot
 	// exhaust memory. A value of 0 disables the limit (unbounded).
 	MaxAPIRequestBodySize int64 `yaml:"max_api_request_body_size,omitempty"`
+
+	// maximum number of agent dispatches that one room keeps. At the limit, a new
+	// dispatch replaces the oldest finished room dispatch, which is a dispatch whose
+	// room jobs have all ended. If there is none, the new dispatch is rejected.
+	// 0 means no limit.
+	MaxAgentDispatchesPerRoom int `yaml:"max_agent_dispatches_per_room,omitempty"`
 }
 
 func (l LimitConfig) CheckRoomNameLength(name string) bool {
@@ -505,6 +525,10 @@ func (l LimitConfig) CheckDataTrackSchemaID(schema *livekit.DataTrackSchemaId) b
 	return len(custom.Custom) != 0 && l.CheckDataTrackCustomEncodingLength(custom.Custom)
 }
 
+func (l LimitConfig) CanAddDataTrack(numPublished int) bool {
+	return l.MaxDataTracksPerParticipant == 0 || numPublished < l.MaxDataTracksPerParticipant
+}
+
 func (l LimitConfig) CheckDataBlobsSize(dataBlobs []*livekit.DataBlob) bool {
 	if l.MaxDataBlobSize == 0 {
 		return true
@@ -530,6 +554,10 @@ func (l LimitConfig) CanAddDataBlob(dataBlobs []*livekit.DataBlob, toAdd *liveki
 		total += DataBlobKeyLength(dataBlob.GetKey()) + len(dataBlob.Contents)
 	}
 	return uint32(total+DataBlobKeyLength(toAdd.GetKey())+len(toAdd.Contents)) <= l.MaxDataBlobSize
+}
+
+func (l LimitConfig) CheckAgentDispatchCount(numDispatches int) bool {
+	return l.MaxAgentDispatchesPerRoom == 0 || numDispatches <= l.MaxAgentDispatchesPerRoom
 }
 
 // ---------------------------------
@@ -689,19 +717,22 @@ var DefaultConfig = Config{
 		MaxDataBlobKeyLength:             256,
 		MaxDataBlobSize:                  64000,
 		MaxDataTrackCustomEncodingLength: 32,
+		MaxDataTracksPerParticipant:      20,
 		SignalMessageSizeLimit:           2 << 20,  // 2 MiB
 		AgentSignalMessageSizeLimit:      2 << 20,  // 2 MiB
 		MaxAPIRequestBodySize:            10 << 20, // 10 MiB
+		MaxAgentDispatchesPerRoom:        100,
 	},
 	Logging: LoggingConfig{
 		PionLevel: "error",
 	},
 	TURN: TURNConfig{
-		Enabled:                     false,
-		BindAddresses:               []string{"0.0.0.0"},
-		ProxyProtocolTrustedCIDRs:   []string{"127.0.0.0/8", "::1/128"},
-		TTLSeconds:                  DefaultTURNTTLSeconds,
-		PerUserRelayAllocationLimit: DefaultTURNPerUserRelayAllocationLimit,
+		Enabled:                      false,
+		BindAddresses:                []string{"0.0.0.0"},
+		ProxyProtocolTrustedCIDRs:    []string{"127.0.0.0/8", "::1/128"},
+		TTLSeconds:                   DefaultTURNTTLSeconds,
+		PerUserRelayAllocationLimit:  DefaultTURNPerUserRelayAllocationLimit,
+		PerAllocationPermissionLimit: DefaultTURNPerAllocationPermissionLimit,
 	},
 	NodeSelector: NodeSelectorConfig{
 		Kind:         "any",

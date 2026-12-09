@@ -121,7 +121,7 @@ func TestIceServersForParticipantTLSOnly(t *testing.T) {
 
 	urls := func(tlsOnly bool) []string {
 		var out []string
-		for _, s := range r.iceServersForParticipant("key", p, tlsOnly) {
+		for _, s := range r.iceServersForParticipant("key", "room", p, tlsOnly) {
 			out = append(out, s.Urls...)
 		}
 		return out

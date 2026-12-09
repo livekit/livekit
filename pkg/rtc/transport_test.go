@@ -25,16 +25,23 @@ import (
 	"github.com/pion/dtls/v4/pkg/protocol/handshake"
 	"github.com/pion/sdp/v3"
 	"github.com/pion/stun/v4"
+	"github.com/pion/transport/v5/packetio"
 	"github.com/pion/webrtc/v4"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/livekit-server/pkg/rtc/transport"
 	"github.com/livekit/livekit-server/pkg/rtc/transport/transportfakes"
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
+	"github.com/livekit/livekit-server/pkg/sfu/datachannel"
 	"github.com/livekit/livekit-server/pkg/testutils"
 	"github.com/livekit/protocol/codecs/mime"
 	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/logger"
+	"github.com/livekit/protocol/logger/zaputil"
 	lksdp "github.com/livekit/protocol/sdp"
 )
 
@@ -1547,4 +1554,288 @@ func TestShutdownICE(t *testing.T) {
 	require.Equal(t, answerCount, handlerB.OnAnswerCallCount())
 	require.Zero(t, handlerB.OnOfferCallCount())
 	require.Zero(t, handlerB.OnFailedCallCount())
+}
+
+func TestConcurrentOneShotICEFragments(t *testing.T) {
+	codecs := []*livekit.Codec{{Mime: mime.MimeTypeVP8.String()}}
+	tr, err := NewPCTransport(TransportParams{
+		Config:               &WebRTCConfig{BufferFactory: buffer.NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()},
+		EnabledPublishCodecs: codecs, UseOneShotSignallingMode: true, Handler: &transportfakes.FakeHandler{},
+	})
+	require.NoError(t, err)
+	defer tr.Close()
+	var me webrtc.MediaEngine
+	require.NoError(t, registerCodecs(&me, codecs, RTCPFeedbackConfig{}, false))
+	client, err := webrtc.NewAPI(webrtc.WithMediaEngine(&me)).NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	defer client.Close()
+	_, err = client.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
+	require.NoError(t, err)
+	offer, err := client.CreateOffer(nil)
+	require.NoError(t, err)
+	require.NoError(t, client.SetLocalDescription(offer))
+	require.NoError(t, tr.HandleRemoteDescription(offer, 1))
+	_, _, err = tr.GetAnswer()
+	require.NoError(t, err)
+	mid := client.GetTransceivers()[0].Mid()
+	fragment := "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:" + mid + "\r\na=ice-ufrag:restartUfrag\r\na=ice-pwd:restartPwd0123456789abcdef\r\na=candidate:1 1 udp 2122260223 192.0.2.1 61764 typ host\r\n"
+	errs := make(chan error, 12)
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Go(func() { _, err := tr.HandleICERestartSDPFragment(fragment); errs <- err })
+		wg.Go(func() { _ = tr.HandleICETrickleSDPFragment(fragment) })
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+}
+
+func TestBufferFactoryOverflowClosesOwningTransport(t *testing.T) {
+	factory := buffer.NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()
+	handler := &transportfakes.FakeHandler{}
+	tr, err := NewPCTransport(TransportParams{Config: &WebRTCConfig{BufferFactory: factory}, Handler: handler})
+	require.NoError(t, err)
+	defer tr.Close()
+	handler.OnNegotiationFailedCalls(func() { tr.Close() })
+	for i := range limits.MaxMediaBuffers + 1 {
+		factory.GetOrNew(packetio.RTCPBufferPacket, uint32(i))
+	}
+	require.Eventually(t, func() bool { return tr.pc.ConnectionState() == webrtc.PeerConnectionStateClosed }, time.Second, time.Millisecond)
+	require.Equal(t, 1, handler.OnNegotiationFailedCallCount())
+}
+
+func TestBufferFactoryOverflowNotifiesOnceWithoutSDPs(t *testing.T) {
+	for _, mode := range []string{"standalone", "dual", "single", "one-shot"} {
+		t.Run(mode, func(t *testing.T) {
+			core, logs := observer.New(zapcore.WarnLevel)
+			lgr, err := logger.NewZapLogger(&logger.Config{Level: "warn"}, logger.WithTee(zaputil.NewTee(func(zapcore.LevelEnabler) zapcore.Core { return core })))
+			require.NoError(t, err)
+			conf := &WebRTCConfig{}
+			conf.SetBufferFactory(buffer.NewFactoryOfBufferFactory(500, 200).CreateBufferFactory())
+			publisherHandler := &transportfakes.FakeHandler{}
+			subscriberHandler := &transportfakes.FakeHandler{}
+			var transports []*PCTransport
+			if mode == "standalone" {
+				tr, err := NewPCTransport(TransportParams{Config: conf, Handler: publisherHandler, Logger: lgr})
+				require.NoError(t, err)
+				defer tr.Close()
+				transports = append(transports, tr)
+			} else {
+				manager, err := NewTransportManager(TransportManagerParams{
+					Config: conf, Logger: lgr,
+					PublisherHandler: publisherHandler, SubscriberHandler: subscriberHandler,
+					UseSinglePeerConnection: mode == "single", UseOneShotSignallingMode: mode == "one-shot",
+				})
+				require.NoError(t, err)
+				defer manager.Close()
+				transports = append(transports, manager.publisher)
+				if manager.subscriber != nil {
+					transports = append(transports, manager.subscriber)
+				}
+			}
+
+			// Factory callbacks for both owners may run at the same time.
+			var wg sync.WaitGroup
+			for _, tr := range transports {
+				wg.Go(tr.onBufferFactoryOverflow)
+			}
+			wg.Wait()
+			require.Equal(t, 1, publisherHandler.OnNegotiationFailedCallCount()+subscriberHandler.OnNegotiationFailedCallCount())
+			entries := logs.All()
+			require.Len(t, entries, 1)
+			for _, key := range []string{"localCurrent", "localPending", "remoteCurrent", "remotePending"} {
+				require.NotContains(t, entries[0].ContextMap(), key)
+			}
+		})
+	}
+}
+
+func TestOneShotICEFragmentsWithConcurrentPionCandidate(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
+			tr, offer := newOneShotMediaSectionsOffer(t, 1)
+			require.NoError(t, tr.HandleRemoteDescription(offer, 1))
+			_, _, err := tr.GetAnswer()
+			require.NoError(t, err)
+			ufrag, pwd, err := lksdp.ExtractICECredential(tr.RemoteOfferParsed())
+			require.NoError(t, err)
+			fragment := "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:" + tr.pc.GetTransceivers()[0].Mid() +
+				"\r\na=ice-ufrag:" + ufrag + "\r\na=ice-pwd:" + pwd + "\r\n"
+
+			// The ufrag extension makes Pion read its cached remote parse while
+			// the fragment handler parses the same description.
+			candidate := webrtc.ICECandidateInit{Candidate: "candidate:1 1 udp 2122260223 192.0.2.1 61764 typ host ufrag " + ufrag}
+			stop := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				for {
+					select {
+					case <-stop:
+						done <- nil
+						return
+					default:
+					}
+					if err := tr.pc.AddICECandidate(candidate); err != nil {
+						done <- err
+						return
+					}
+				}
+			}()
+			t.Cleanup(func() {
+				close(stop)
+				require.NoError(t, <-done)
+			})
+			for range 20 {
+				if restart {
+					_, err = tr.HandleICERestartSDPFragment(fragment)
+				} else {
+					err = tr.HandleICETrickleSDPFragment(fragment)
+				}
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestRemoteDescriptionQueueBound(t *testing.T) {
+	handler := &transportfakes.FakeHandler{}
+	tr, err := NewPCTransport(TransportParams{Config: &WebRTCConfig{}, Handler: handler})
+	require.NoError(t, err)
+	gate := make(chan struct{})
+	started := make(chan struct{})
+	tr.eventsQueue.Enqueue(func(event) { close(started); <-gate }, event{})
+	<-started
+	t.Cleanup(func() { close(gate); tr.Close() })
+	offer := webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"}
+	for i := range limits.MaxPendingRemoteDescriptions {
+		require.NoError(t, tr.HandleRemoteDescription(offer, uint32(i+1)))
+	}
+	require.ErrorIs(t, tr.HandleRemoteDescription(offer, 20), ErrRemoteDescriptionQueueFull)
+	require.EqualValues(t, limits.MaxPendingRemoteDescriptions, tr.pendingRemoteDescriptions.Load())
+}
+
+func TestDataChannelAdmissionBound(t *testing.T) {
+	handler := &transportfakes.FakeHandler{}
+	tr, err := NewPCTransport(TransportParams{Config: &WebRTCConfig{}, Handler: handler})
+	require.NoError(t, err)
+	defer tr.Close()
+	for i := range limits.MaxRemoteDataChannels + 1 {
+		dc, err := tr.pc.CreateDataChannel(fmt.Sprintf("custom-%d", i), nil)
+		require.NoError(t, err)
+		tr.onDataChannel(dc)
+		if i == limits.MaxRemoteDataChannels {
+			require.Equal(t, webrtc.DataChannelStateClosing, dc.ReadyState())
+		}
+	}
+	tr.lock.RLock()
+	require.Equal(t, limits.MaxRemoteDataChannels, tr.numDataChannels)
+	tr.lock.RUnlock()
+	require.Eventually(t, func() bool { return handler.OnNegotiationFailedCallCount() == 1 }, time.Second, time.Millisecond)
+}
+
+func TestICECandidateAdmissionBound(t *testing.T) {
+	handler := &transportfakes.FakeHandler{}
+	tr, err := NewPCTransport(TransportParams{Config: &WebRTCConfig{}, Handler: handler})
+	require.NoError(t, err)
+	defer tr.Close()
+	for i := range limits.MaxICECandidates + 1 {
+		tr.AddICECandidate(webrtc.ICECandidateInit{Candidate: fmt.Sprintf("candidate:%d 1 udp 1 192.0.2.1 %d typ host", i, 10000+i)})
+	}
+	require.Eventually(t, func() bool { return len(tr.connectionDetails.GetInfo().Remote) == limits.MaxICECandidates }, time.Second, time.Millisecond)
+	// candidates over the bound are ignored; the transport stays up
+	time.Sleep(50 * time.Millisecond)
+	require.Len(t, tr.connectionDetails.GetInfo().Remote, limits.MaxICECandidates)
+	require.Zero(t, handler.OnNegotiationFailedCallCount())
+}
+
+func TestICETrickleFragmentCandidateBound(t *testing.T) {
+	tr, offer := newOneShotMediaSectionsOffer(t, 1)
+	require.NoError(t, tr.HandleRemoteDescription(offer, 1))
+	_, _, err := tr.GetAnswer()
+	require.NoError(t, err)
+	ufrag, pwd, err := lksdp.ExtractICECredential(tr.RemoteOfferParsed())
+	require.NoError(t, err)
+	header := "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:" + tr.pc.GetTransceivers()[0].Mid() +
+		"\r\na=ice-ufrag:" + ufrag + "\r\na=ice-pwd:" + pwd + "\r\n"
+	port := 10000
+	fragment := func(n int) string {
+		f := header
+		for range n {
+			f += fmt.Sprintf("a=candidate:%d 1 udp 2122260223 192.0.2.1 %d typ host\r\n", port, port)
+			port++
+		}
+		return f
+	}
+	before := len(tr.connectionDetails.GetInfo().Remote)
+
+	// the second fragment fills the budget and its extra candidates are ignored
+	require.NoError(t, tr.HandleICETrickleSDPFragment(fragment(200)))
+	require.NoError(t, tr.HandleICETrickleSDPFragment(fragment(200)))
+	require.Len(t, tr.connectionDetails.GetInfo().Remote, before+limits.MaxICECandidates)
+
+	// a later fragment is accepted but adds nothing
+	require.NoError(t, tr.HandleICETrickleSDPFragment(fragment(1)))
+	require.Len(t, tr.connectionDetails.GetInfo().Remote, before+limits.MaxICECandidates)
+}
+
+func TestRejectedDataTrackChannelsReleaseAdmissionSlots(t *testing.T) {
+	handlerA := &transportfakes.FakeHandler{}
+	transportA, err := NewPCTransport(TransportParams{Config: &WebRTCConfig{}, IsOfferer: true, Handler: handlerA})
+	require.NoError(t, err)
+	defer transportA.Close()
+	_, err = transportA.pc.CreateDataChannel(ReliableDataChannel, nil)
+	require.NoError(t, err)
+
+	handlerB := &transportfakes.FakeHandler{}
+	transportB, err := NewPCTransport(TransportParams{Config: &WebRTCConfig{}, Handler: handlerB, EnableDataTracks: false})
+	require.NoError(t, err)
+	defer transportB.Close()
+
+	handleICEExchange(t, transportA, transportB, handlerA, handlerB)
+	connectTransports(t, transportA, transportB, handlerA, handlerB, false, 1, 1)
+
+	// Each rejected channel is fully closed before the next is opened, so at most two are ever open at once.
+	for i := range limits.MaxRemoteDataChannels + 8 {
+		dc, err := transportA.pc.CreateDataChannel(DataTrackDataChannel, nil)
+		require.NoError(t, err)
+		closed := make(chan struct{})
+		dc.OnOpen(func() {
+			raw, err := dc.Detach()
+			if err != nil {
+				close(closed)
+				return
+			}
+			go func() {
+				defer close(closed)
+				buf := make([]byte, 1500)
+				for {
+					if _, err := raw.Read(buf); err != nil {
+						return
+					}
+				}
+			}()
+		})
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("server did not close rejected data track channel %d", i)
+		}
+	}
+
+	time.Sleep(200 * time.Millisecond)
+	require.Zero(t, handlerB.OnNegotiationFailedCallCount(), "transport failed after %d sequential rejected data track channels", limits.MaxRemoteDataChannels+8)
+}
+
+func TestDataChannelBufferLimitFailsConnection(t *testing.T) {
+	handler := &transportfakes.FakeHandler{}
+	tr, err := NewPCTransport(TransportParams{Config: &WebRTCConfig{}, Handler: handler})
+	require.NoError(t, err)
+	defer tr.Close()
+	dc, err := tr.pc.CreateDataChannel(ReliableDataChannel, nil)
+	require.NoError(t, err)
+	writer := datachannel.NewDataChannelWriterReliable(dc, nil, 0)
+	require.ErrorIs(t, tr.sendDataMessage(writer, make([]byte, limits.MaxDataChannelBufferedAmount+1)), ErrDataChannelBufferFull)
+	require.Eventually(t, func() bool { return handler.OnNegotiationFailedCallCount() == 1 }, time.Second, time.Millisecond)
 }
