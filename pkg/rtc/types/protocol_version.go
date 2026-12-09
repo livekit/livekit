@@ -18,7 +18,9 @@ import "strconv"
 
 type ProtocolVersion int
 
-const CurrentProtocol = 19
+// 20: DataPacket.DataStreamOnBehalfOfIdentity and DataStreamActualSenderIdentity are set
+// whenever an agent sends a packet on behalf of another participant.
+const CurrentProtocol = 20
 
 // MaxProtocolVersion bounds client-sent protocol versions in metric labels.
 // Versions below it pass through, including ones newer than this server.
