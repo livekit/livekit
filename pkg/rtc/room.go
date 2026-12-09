@@ -1984,8 +1984,9 @@ func (r *Room) createAgentDispatch(dispatch *livekit.AgentDispatch) (*agentDispa
 	ad := newAgentDispatch(dispatch)
 
 	r.lock.Lock()
+	prev, replaced := r.agentDispatches[ad.Id]
 	var evicted *agentDispatch
-	if _, ok := r.agentDispatches[ad.Id]; !ok && !r.limitConfig.CheckAgentDispatchCount(len(r.agentDispatches)+1) {
+	if !replaced && !r.limitConfig.CheckAgentDispatchCount(len(r.agentDispatches)+1) {
 		// at the limit, make room by removing the oldest finished dispatch
 		evicted = r.oldestFinishedAgentDispatchLocked()
 		if evicted == nil {
@@ -1997,14 +1998,26 @@ func (r *Room) createAgentDispatch(dispatch *livekit.AgentDispatch) (*agentDispa
 	r.agentDispatches[ad.Id] = ad
 	r.lock.Unlock()
 	if r.agentStore != nil {
+		if err := r.agentStore.StoreAgentDispatch(context.Background(), ad.AgentDispatch); err != nil {
+			// undo the map change, so a failed create does not hold a slot or lose the evicted dispatch
+			r.lock.Lock()
+			if r.agentDispatches[ad.Id] == ad {
+				if replaced {
+					r.agentDispatches[ad.Id] = prev
+				} else {
+					delete(r.agentDispatches, ad.Id)
+				}
+			}
+			if evicted != nil {
+				r.agentDispatches[evicted.Id] = evicted
+			}
+			r.lock.Unlock()
+			return nil, err
+		}
 		if evicted != nil {
 			if err := r.agentStore.DeleteAgentDispatch(context.Background(), evicted.AgentDispatch); err != nil {
 				r.logger.Warnw("failed to delete finished agent dispatch", err, "dispatchID", evicted.Id)
 			}
-		}
-		err := r.agentStore.StoreAgentDispatch(context.Background(), ad.AgentDispatch)
-		if err != nil {
-			return nil, err
 		}
 	}
 

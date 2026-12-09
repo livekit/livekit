@@ -2049,10 +2049,9 @@ func (t *PCTransport) HandleICERestartSDPFragment(sdpFragment string) (string, e
 		return "", err
 	}
 
-	// The current description was validated on receipt. Restarts copy candidates
-	// into every media section, so its candidate count can exceed the input limit.
-	// Bound the repeated candidate and credential copies before the protocol helper allocates them.
-	if len(crd.SDP)+len(parsedRemote.MediaDescriptions)*len(sdpFragment) > limits.MaxRemoteSDPSize {
+	// The protocol helper patches candidates into one media section and replaces
+	// credentials in place, so the patched description grows by about one fragment.
+	if len(crd.SDP)+len(sdpFragment) > limits.MaxRemoteSDPSize {
 		return "", ErrRemoteDescriptionLimit
 	}
 	if err := parsedFragment.PatchICECredentialAndCandidatesIntoSDP(parsedRemote); err != nil {

@@ -16,6 +16,7 @@ package rtc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -148,6 +149,43 @@ func TestAgentDispatchCapKeepsActiveDispatches(t *testing.T) {
 	require.Len(t, room.agentDispatches, maxDispatches)
 	require.NotContains(t, room.agentDispatches, "3")
 	require.Contains(t, room.agentDispatches, "2")
+}
+
+type failingDispatchStore struct {
+	nopAgentStore
+	deleted []string
+}
+
+func (*failingDispatchStore) StoreAgentDispatch(context.Context, *livekit.AgentDispatch) error {
+	return errors.New("store failed")
+}
+
+func (s *failingDispatchStore) DeleteAgentDispatch(_ context.Context, dispatch *livekit.AgentDispatch) error {
+	s.deleted = append(s.deleted, dispatch.Id)
+	return nil
+}
+
+// At the limit, a create that fails to store keeps the finished dispatch it would replace.
+func TestAgentDispatchCapRollsBackFailedStore(t *testing.T) {
+	room := newRoomWithParticipants(t, testRoomOpts{})
+	maxDispatches := config.DefaultConfig.Limit.MaxAgentDispatchesPerRoom
+	for i := range maxDispatches {
+		_, err := room.createAgentDispatch(&livekit.AgentDispatch{Id: fmt.Sprint(i)})
+		require.NoError(t, err)
+	}
+	// "0" is a room dispatch whose agent has left
+	room.agentDispatches["0"].State.Jobs = []*livekit.Job{
+		{Id: "job-0", Type: livekit.JobType_JT_ROOM, State: &livekit.JobState{ParticipantIdentity: "agent-0"}},
+	}
+	store := &failingDispatchStore{}
+	room.agentStore = store
+
+	_, err := room.createAgentDispatch(&livekit.AgentDispatch{Id: "new"})
+	require.Error(t, err)
+	require.Len(t, room.agentDispatches, maxDispatches)
+	require.Contains(t, room.agentDispatches, "0")
+	require.NotContains(t, room.agentDispatches, "new")
+	require.Empty(t, store.deleted)
 }
 
 type blockingDispatchStore struct {

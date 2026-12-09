@@ -471,7 +471,8 @@ func newOneShotMediaSectionsOffer(t *testing.T, numMediaSections int) (*PCTransp
 	return tr, offer
 }
 
-func TestICERestartRejectsFragmentExpansionBeforePatching(t *testing.T) {
+// Candidates go to one media section, so a large fragment fits even with many sections.
+func TestICERestartAcceptsLargeFragmentWithManySections(t *testing.T) {
 	tr, offer := newOneShotMediaSectionsOffer(t, 32)
 	require.NoError(t, tr.HandleRemoteDescription(offer, 1))
 	_, _, err := tr.GetAnswer()
@@ -482,15 +483,11 @@ func TestICERestartRejectsFragmentExpansionBeforePatching(t *testing.T) {
 	for i := range limits.MaxICECandidates {
 		fragment += fmt.Sprintf("a=candidate:%d 1 udp 2122260223 %s 61764 typ host generation 0\r\n", i, address)
 	}
-	// Each input independently fits its limits; only their repeated expansion
-	// exceeds the budget. It must be rejected before mutating the current offer.
-	require.Less(t, len(fragment), limits.MaxRemoteSDPSize)
-	parsed := &lksdp.SDPFragment{}
-	require.NoError(t, parsed.Unmarshal(fragment))
-	require.NoError(t, validateICEFragment(parsed))
+	// A copy per media section would exceed the limit.
+	require.Greater(t, len(before)+32*len(fragment), limits.MaxRemoteSDPSize)
 	_, err = tr.HandleICERestartSDPFragment(fragment)
-	require.ErrorIs(t, err, ErrRemoteDescriptionLimit)
-	require.Equal(t, before, tr.pc.CurrentRemoteDescription().SDP)
+	require.NoError(t, err)
+	require.Equal(t, limits.MaxICECandidates, strings.Count(tr.pc.RemoteDescription().SDP, "a=candidate:"))
 }
 
 func TestICERestartRepeatedCandidateExpansion(t *testing.T) {
