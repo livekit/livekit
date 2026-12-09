@@ -113,6 +113,40 @@ func TestCreateJobToken(t *testing.T) {
 		require.Empty(t, res.Token)
 	})
 
+	t.Run("refuses privileged claims, kinds and kind details", func(t *testing.T) {
+		server := testutils.NewTestServer(psrpc.NewLocalMessageBus())
+		t.Cleanup(server.Close)
+		w, job := startJob(t, server)
+
+		for claims, refused := range map[string]string{
+			`{"video":{"roomJoin":true,"recorder":true}}`: "video.recorder",
+			`{"sip":{"admin":true}}`:                      "sip.admin",
+			`{"agent":{"admin":true}}`:                    "agent.admin",
+			`{"agent":{"simulationAdmin":true}}`:          "agent.simulationAdmin",
+			`{"agentThread":{"all":true}}`:                "agentThread.all",
+			`{"agentDatabase":{"create":true}}`:           "agentDatabase.create",
+			`{"agentDatabase":{"list":true}}`:             "agentDatabase.list",
+			`{"kind":"egress"}`:                           `kind "egress"`,
+			`{"kindDetails":["cloud_agent"]}`:             `kindDetails "cloud_agent"`,
+			`{"kindDetails":["unknown"]}`:                 `kindDetails "unknown"`,
+		} {
+			res := request(t, w, &livekit.CreateJobTokenRequest{RequestId: claims, JobId: job.Id, Claims: claims})
+			require.Equal(t, "claim not allowed: "+refused, res.Error, claims)
+			require.Empty(t, res.Token, claims)
+		}
+
+		// what a job needs for the server APIs and a second room stays allowed
+		for _, claims := range []string{
+			`{"video":{"roomCreate":true,"roomList":true,"roomAdmin":true,"room":"other-room"}}`,
+			`{"sip":{"call":true}}`,
+			`{"kind":"standard","video":{"roomJoin":true,"room":"other-room"}}`,
+		} {
+			res := request(t, w, &livekit.CreateJobTokenRequest{RequestId: claims, JobId: job.Id, Claims: claims})
+			require.Empty(t, res.Error, claims)
+			require.NotEmpty(t, res.Token, claims)
+		}
+	})
+
 	t.Run("drops claims it does not know and refuses malformed claims", func(t *testing.T) {
 		server := testutils.NewTestServer(psrpc.NewLocalMessageBus())
 		t.Cleanup(server.Close)
