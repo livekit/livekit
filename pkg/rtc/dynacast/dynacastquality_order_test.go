@@ -32,6 +32,10 @@ import (
 // the fix it is blocked behind the held notification, and the wait runs out.
 const secondNotifyWait = time.Second
 
+// how long a test waits for any other step before failing, so a regression fails with a
+// message naming the step instead of hanging until the test binary times out
+const stepTimeout = 5 * time.Second
+
 // gatedQualityListener records the last value it was told. When armed, the next call
 // parks until the test releases it, which lets a test hold one notification between its
 // computation and its delivery.
@@ -42,6 +46,7 @@ type gatedQualityListener struct {
 	armed        bool
 	parked       chan struct{}
 	release      chan struct{}
+	releaseOnce  sync.Once
 	otherArrived chan struct{}
 }
 
@@ -93,7 +98,23 @@ func (g *gatedQualityListener) releaseAfterOther() {
 	case <-g.otherArrived:
 	case <-time.After(secondNotifyWait):
 	}
-	close(g.release)
+	g.releaseNow()
+}
+
+// releaseNow releases the parked call, if any. It is safe to call more than once, so a
+// test can also register it as a cleanup for when it stops early.
+func (g *gatedQualityListener) releaseNow() {
+	g.releaseOnce.Do(func() { close(g.release) })
+}
+
+// waitFor fails the test if ch is not closed within stepTimeout.
+func waitFor(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(stepTimeout):
+		t.Fatalf("timed out waiting for %s", what)
+	}
 }
 
 func (g *gatedQualityListener) OnUpdateMaxQualityForMime(_ mime.MimeType, maxQuality livekit.VideoQuality) {
@@ -125,18 +146,23 @@ func TestDynacastQualityVideoConcurrentNotifyOrder(t *testing.T) {
 	}).(*dynacastQualityVideo)
 	dq.Start()
 	defer dq.Stop()
+	// the initial forced update is another notifier: keep it from firing into the held sequence
+	dq.stopMaxQualityTimer()
 
 	dq.NotifySubscriberMaxQuality("s1", livekit.VideoQuality_HIGH)
 	require.Equal(t, livekit.VideoQuality_HIGH, listener.quality())
 
 	// s1 drops to LOW: the max is computed as LOW, and its delivery is held
 	listener.arm()
+	// if the test stops before releasing it, let the held notification go, so it does not
+	// stay parked holding the notify lock and block the updates queued behind it
+	t.Cleanup(listener.releaseNow)
 	firstDone := make(chan struct{})
 	go func() {
 		defer close(firstDone)
 		dq.NotifySubscriberMaxQuality("s1", livekit.VideoQuality_LOW)
 	}()
-	<-listener.parked
+	waitFor(t, listener.parked, "the first notification to be held")
 
 	// meanwhile s2 subscribes at HIGH, so the max is HIGH again
 	secondDone := make(chan struct{})
@@ -149,10 +175,10 @@ func TestDynacastQualityVideoConcurrentNotifyOrder(t *testing.T) {
 		defer dq.lock.RUnlock()
 		_, ok := dq.maxSubscriberQuality["s2"]
 		return ok
-	}, 5*time.Second, time.Millisecond)
+	}, stepTimeout, time.Millisecond, "the second subscriber's update did not start")
 	listener.releaseAfterOther()
-	<-firstDone
-	<-secondDone
+	waitFor(t, firstDone, "the first notification to be delivered")
+	waitFor(t, secondDone, "the second notification to be delivered")
 
 	// a later change that leaves the max unchanged must not leave the listener stale
 	dq.NotifySubscriberMaxQuality("s3", livekit.VideoQuality_LOW)
@@ -175,12 +201,15 @@ func TestDynacastQualityAudioConcurrentNotifyOrder(t *testing.T) {
 
 	// the only subscriber unsubscribes: enabled is computed as false, and its delivery is held
 	listener.arm()
+	// if the test stops before releasing it, let the held notification go, so it does not
+	// stay parked holding the notify lock and block the updates queued behind it
+	t.Cleanup(listener.releaseNow)
 	firstDone := make(chan struct{})
 	go func() {
 		defer close(firstDone)
 		dq.NotifySubscription("s1", false)
 	}()
-	<-listener.parked
+	waitFor(t, listener.parked, "the first notification to be held")
 
 	// meanwhile another subscriber subscribes
 	secondDone := make(chan struct{})
@@ -192,10 +221,10 @@ func TestDynacastQualityAudioConcurrentNotifyOrder(t *testing.T) {
 		dq.lock.RLock()
 		defer dq.lock.RUnlock()
 		return dq.subscriberEnables["s2"]
-	}, 5*time.Second, time.Millisecond)
+	}, stepTimeout, time.Millisecond, "the second subscriber's update did not start")
 	listener.releaseAfterOther()
-	<-firstDone
-	<-secondDone
+	waitFor(t, firstDone, "the first notification to be delivered")
+	waitFor(t, secondDone, "the second notification to be delivered")
 
 	require.True(t, listener.enabled(), "listener must end enabled while a subscriber is subscribed")
 }
