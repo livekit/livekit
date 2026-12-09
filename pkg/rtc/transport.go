@@ -294,6 +294,7 @@ type PCTransport struct {
 
 	connectionDetails      *types.ICEConnectionDetails
 	selectedPair           atomic.Pointer[webrtc.ICECandidatePair]
+	nominationFollower     *nominationFollower
 	mayFailedICEStats      []iceCandidatePairStats
 	mayFailedICEStatsTimer *time.Timer
 
@@ -348,12 +349,16 @@ type TransportParams struct {
 	EnableWarp       bool
 	EnableDTLSPQC    bool
 
+	// kill switch for following a nomination away from an idle selected pair
+	DisableNominationFollower bool
+
 	// Shared by the publisher and subscriber transports of one participant.
 	bufferFactoryOverflowOnce *sync.Once
 }
 
 func newPeerConnection(
 	params TransportParams,
+	nominationFollower *nominationFollower,
 	onBandwidthEstimator func(estimator cc.BandwidthEstimator),
 ) (*webrtc.PeerConnection, *webrtc.MediaEngine, *sfuinterceptor.RTXInfoExtractorFactory, error) {
 	directionConfig := params.DirectionConfig
@@ -532,6 +537,9 @@ func newPeerConnection(
 		// resulting peer reflexive pair behind the still writable pair to the previous node, keeps that
 		// pair and sends the DTLS handshake to the previous node.
 		se.SetLite(params.Migration)
+		if !params.Migration && !params.DisableNominationFollower {
+			se.SetICEBindingRequestHandler(nominationFollower.handleBindingRequest)
+		}
 	}
 	if len(params.SimTracks) > 0 {
 		f, err := sfuinterceptor.NewUnhandleSimulcastInterceptorFactory(sfuinterceptor.UnhandleSimulcastTracks(params.Logger, params.SimTracks))
@@ -688,7 +696,8 @@ func NewPCTransport(params TransportParams) (*PCTransport, error) {
 
 func (t *PCTransport) createPeerConnection() (cc.BandwidthEstimator, error) {
 	var bwe cc.BandwidthEstimator
-	pc, me, rtxInfoExtractorFactory, err := newPeerConnection(t.params, func(estimator cc.BandwidthEstimator) {
+	t.nominationFollower = newNominationFollower(t.params.Logger)
+	pc, me, rtxInfoExtractorFactory, err := newPeerConnection(t.params, t.nominationFollower, func(estimator cc.BandwidthEstimator) {
 		bwe = estimator
 	})
 	if err != nil {
@@ -714,6 +723,7 @@ func (t *PCTransport) createPeerConnection() (cc.BandwidthEstimator, error) {
 	t.iceTransport.OnSelectedCandidatePairChange(func(pair *webrtc.ICECandidatePair) {
 		t.params.Logger.Debugw("selected ICE candidate pair changed", "pair", wrappedICECandidatePairLogger{pair})
 		t.connectionDetails.SetSelectedPair(pair)
+		t.nominationFollower.setSelectedPair(pair)
 		existingPair := t.selectedPair.Load()
 		if existingPair != nil {
 			t.params.Logger.Infow(

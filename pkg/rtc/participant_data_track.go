@@ -137,6 +137,7 @@ func (p *ParticipantImpl) HandlePublishDataTrackRequest(req *livekit.PublishData
 			BytesTrackStats: NewBytesTrackStats(
 				p.params.Country,
 				livekit.TrackID(dti.Sid),
+				dti.Name,
 				p.ID(),
 				p.Kind(),
 				p.KindDetails(),
