@@ -102,6 +102,7 @@ type TransportManagerParams struct {
 	ExcludeIPv6LocalCandidates        bool
 	EnableWarp                        bool
 	EnableDTLSPQC                     bool
+	DisableNominationFollower         bool
 }
 
 type TransportManager struct {
@@ -177,6 +178,7 @@ func NewTransportManager(params TransportManagerParams) (*TransportManager, erro
 		ExcludeIPv6LocalCandidates:        params.ExcludeIPv6LocalCandidates,
 		EnableWarp:                        params.EnableWarp,
 		EnableDTLSPQC:                     params.EnableDTLSPQC,
+		DisableNominationFollower:         params.DisableNominationFollower,
 	})
 	if err != nil {
 		return nil, err
