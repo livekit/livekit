@@ -26,21 +26,29 @@ import (
 	"github.com/livekit/protocol/logger"
 )
 
+// how long a test waits for the second subscriber's notification to reach the listener
+// while the first one is held. It only starts once the second subscriber's update has
+// begun, so the update needs no more than this to compute and deliver its value; with
+// the fix it is blocked behind the held notification, and the wait runs out.
+const secondNotifyWait = time.Second
+
 // gatedQualityListener records the last value it was told. When armed, the next call
-// parks until another call has completed or a timeout passes, which lets a test hold
-// one notification between its computation and its delivery.
+// parks until the test releases it, which lets a test hold one notification between its
+// computation and its delivery.
 type gatedQualityListener struct {
 	lock         sync.Mutex
 	lastQuality  livekit.VideoQuality
 	lastEnabled  bool
 	armed        bool
 	parked       chan struct{}
+	release      chan struct{}
 	otherArrived chan struct{}
 }
 
 func newGatedQualityListener() *gatedQualityListener {
 	return &gatedQualityListener{
 		parked:       make(chan struct{}),
+		release:      make(chan struct{}),
 		otherArrived: make(chan struct{}),
 	}
 }
@@ -51,17 +59,15 @@ func (g *gatedQualityListener) arm() {
 	g.lock.Unlock()
 }
 
-// gate parks the armed call; any other call releases it after recording its value.
+// gate parks the armed call until release is closed; a call made while one is parked
+// records its value and signals otherArrived.
 func (g *gatedQualityListener) gate(record func()) {
 	g.lock.Lock()
 	if g.armed {
 		g.armed = false
 		g.lock.Unlock()
 		close(g.parked)
-		select {
-		case <-g.otherArrived:
-		case <-time.After(200 * time.Millisecond):
-		}
+		<-g.release
 		g.lock.Lock()
 		record()
 		g.lock.Unlock()
@@ -78,6 +84,16 @@ func (g *gatedQualityListener) gate(record func()) {
 	default:
 	}
 	g.lock.Unlock()
+}
+
+// releaseAfterOther releases the parked call once another call has reached the listener,
+// or once secondNotifyWait has passed. Call it only after the other update has started.
+func (g *gatedQualityListener) releaseAfterOther() {
+	select {
+	case <-g.otherArrived:
+	case <-time.After(secondNotifyWait):
+	}
+	close(g.release)
 }
 
 func (g *gatedQualityListener) OnUpdateMaxQualityForMime(_ mime.MimeType, maxQuality livekit.VideoQuality) {
@@ -106,7 +122,7 @@ func TestDynacastQualityVideoConcurrentNotifyOrder(t *testing.T) {
 		MimeType: mime.MimeTypeVP8,
 		Listener: listener,
 		Logger:   logger.GetLogger(),
-	})
+	}).(*dynacastQualityVideo)
 	dq.Start()
 	defer dq.Stop()
 
@@ -115,16 +131,28 @@ func TestDynacastQualityVideoConcurrentNotifyOrder(t *testing.T) {
 
 	// s1 drops to LOW: the max is computed as LOW, and its delivery is held
 	listener.arm()
-	done := make(chan struct{})
+	firstDone := make(chan struct{})
 	go func() {
-		defer close(done)
+		defer close(firstDone)
 		dq.NotifySubscriberMaxQuality("s1", livekit.VideoQuality_LOW)
 	}()
 	<-listener.parked
 
 	// meanwhile s2 subscribes at HIGH, so the max is HIGH again
-	dq.NotifySubscriberMaxQuality("s2", livekit.VideoQuality_HIGH)
-	<-done
+	secondDone := make(chan struct{})
+	go func() {
+		defer close(secondDone)
+		dq.NotifySubscriberMaxQuality("s2", livekit.VideoQuality_HIGH)
+	}()
+	require.Eventually(t, func() bool {
+		dq.lock.RLock()
+		defer dq.lock.RUnlock()
+		_, ok := dq.maxSubscriberQuality["s2"]
+		return ok
+	}, 5*time.Second, time.Millisecond)
+	listener.releaseAfterOther()
+	<-firstDone
+	<-secondDone
 
 	// a later change that leaves the max unchanged must not leave the listener stale
 	dq.NotifySubscriberMaxQuality("s3", livekit.VideoQuality_LOW)
@@ -138,7 +166,7 @@ func TestDynacastQualityAudioConcurrentNotifyOrder(t *testing.T) {
 		MimeType: mime.MimeTypeOpus,
 		Listener: listener,
 		Logger:   logger.GetLogger(),
-	})
+	}).(*dynacastQualityAudio)
 	dq.Start()
 	defer dq.Stop()
 
@@ -147,16 +175,27 @@ func TestDynacastQualityAudioConcurrentNotifyOrder(t *testing.T) {
 
 	// the only subscriber unsubscribes: enabled is computed as false, and its delivery is held
 	listener.arm()
-	done := make(chan struct{})
+	firstDone := make(chan struct{})
 	go func() {
-		defer close(done)
+		defer close(firstDone)
 		dq.NotifySubscription("s1", false)
 	}()
 	<-listener.parked
 
 	// meanwhile another subscriber subscribes
-	dq.NotifySubscription("s2", true)
-	<-done
+	secondDone := make(chan struct{})
+	go func() {
+		defer close(secondDone)
+		dq.NotifySubscription("s2", true)
+	}()
+	require.Eventually(t, func() bool {
+		dq.lock.RLock()
+		defer dq.lock.RUnlock()
+		return dq.subscriberEnables["s2"]
+	}, 5*time.Second, time.Millisecond)
+	listener.releaseAfterOther()
+	<-firstDone
+	<-secondDone
 
 	require.True(t, listener.enabled(), "listener must end enabled while a subscriber is subscribed")
 }
