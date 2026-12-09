@@ -387,6 +387,10 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 	}
 
 	roomName, pi, code, err = s.validateInternal(pLogger, r, needsJoinRequest, false)
+	participantIdentity = pi.Identity
+	if pi.ID != "" {
+		pID = pi.ID
+	}
 	if err != nil {
 		prometheus.IncrementParticipantJoinValidationFail(1)
 		resolveLogger(true)
@@ -394,10 +398,6 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 		return
 	}
 
-	participantIdentity = pi.Identity
-	if pi.ID != "" {
-		pID = pi.ID
-	}
 	pLogger.Debugw("join request validated", append(getLoggerFields(), "participantInit", &pi)...)
 
 	// before node selection and the connect attempts below, which are part of the user's wait
