@@ -127,6 +127,7 @@ func TestCreateJobToken(t *testing.T) {
 			`{"agentDatabase":{"create":true}}`:           "agentDatabase.create",
 			`{"agentDatabase":{"list":true}}`:             "agentDatabase.list",
 			`{"kind":"egress"}`:                           `kind "egress"`,
+			`{"kind":"EGRESS"}`:                           `kind "EGRESS"`,
 			`{"kindDetails":["cloud_agent"]}`:             `kindDetails "cloud_agent"`,
 			`{"kindDetails":["unknown"]}`:                 `kindDetails "unknown"`,
 		} {
@@ -140,6 +141,7 @@ func TestCreateJobToken(t *testing.T) {
 			`{"video":{"roomCreate":true,"roomList":true,"roomAdmin":true,"room":"other-room"}}`,
 			`{"sip":{"call":true}}`,
 			`{"kind":"standard","video":{"roomJoin":true,"room":"other-room"}}`,
+			`{"kind":"AGENT"}`,
 		} {
 			res := request(t, w, &livekit.CreateJobTokenRequest{RequestId: claims, JobId: job.Id, Claims: claims})
 			require.Empty(t, res.Error, claims)

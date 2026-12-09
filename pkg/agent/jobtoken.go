@@ -41,7 +41,8 @@ func (w *Worker) authorizeJobToken(_ *livekit.Job, grants *auth.ClaimGrants) (*a
 	if claim := refusedJobTokenClaim(grants); claim != "" {
 		return nil, fmt.Errorf("%w: %s", protoagent.ErrClaimNotAllowed, claim)
 	}
-	if !slices.Contains(jobTokenKinds, grants.Kind) {
+	// a token's kind is read without regard to case
+	if !slices.Contains(jobTokenKinds, strings.ToLower(grants.Kind)) {
 		return nil, fmt.Errorf("%w: kind %q", protoagent.ErrClaimNotAllowed, grants.Kind)
 	}
 	for _, d := range grants.KindDetails {
