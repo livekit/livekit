@@ -780,7 +780,7 @@ func (w *Worker) HandleMigrateJob(req *livekit.MigrateJobRequest) error {
 type JobTokenAuthorizer func(job *livekit.Job, grants *auth.ClaimGrants) (*auth.ClaimGrants, error)
 
 func (w *Worker) HandleCreateJobToken(req *livekit.CreateJobTokenRequest) error {
-	return w.CreateJobToken(req, nil)
+	return w.CreateJobToken(req, w.authorizeJobToken)
 }
 
 // CreateJobToken answers a job's request for a token, signed with the worker's
