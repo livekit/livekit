@@ -73,11 +73,28 @@ func TestNominationFollower(t *testing.T) {
 		require.False(t, f.handleBindingRequest(useCandidate, tcpLocal, tcpRemote, tcp))
 	})
 
-	t.Run("drops pairs other than the selected one", func(t *testing.T) {
-		f, _, tcp, _ := setup()
+	t.Run("keeps the selected pair across delayed selection reports", func(t *testing.T) {
+		f, _, tcp, now := setup()
+		udp2Local, udp2Remote := host("udp", 1002), host("udp", 2002)
+		udp2 := &ice.CandidatePair{Local: udp2Local, Remote: udp2Remote}
+		udp2.UpdateRequestReceived()
+		*now = udp2.LastRequestReceivedAt()
+		require.False(t, f.handleBindingRequest(useCandidate, udp2Local, udp2Remote, udp2))
+		f.setSelectedPair(webrtcPair(webrtc.ICEProtocolUDP, 1000, 2000))
+		f.setSelectedPair(webrtcPair(webrtc.ICEProtocolUDP, 1002, 2002))
+
+		*now = now.Add(nominationFollowStaleAfter)
+		require.True(t, f.handleBindingRequest(useCandidate, tcpLocal, tcpRemote, tcp))
+	})
+
+	t.Run("forgets idle pairs other than the selected one", func(t *testing.T) {
+		f, _, tcp, now := setup()
 		require.False(t, f.handleBindingRequest(plain, tcpLocal, tcpRemote, tcp))
-		require.Len(t, f.pairs, 2)
 		f.setSelectedPair(webrtcPair(webrtc.ICEProtocolTCP, 1001, 2001))
+		require.Len(t, f.pairs, 2)
+
+		*now = now.Add(nominationFollowForgetAfter + time.Second)
+		require.False(t, f.handleBindingRequest(plain, tcpLocal, tcpRemote, tcp))
 		require.Len(t, f.pairs, 1)
 		require.Same(t, tcp, f.pairs[f.selected])
 	})

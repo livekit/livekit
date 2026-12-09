@@ -30,6 +30,10 @@ import (
 // Above the 2 s keepalive interval and libwebrtc's 2.5 s ping interval on a stable pair.
 const nominationFollowStaleAfter = 3 * time.Second
 
+// A pair other than the selected one is dropped after no STUN for this long, which releases
+// pairs of earlier ICE generations. Far longer than pion takes to report a selection.
+const nominationFollowForgetAfter = 30 * time.Second
+
 // nominationFollower lets a full ICE controlled agent follow a USE-CANDIDATE on a
 // lower-priority pair once the selected pair has gone quiet. pion/ice ignores such a
 // nomination, so a client whose UDP path dies cannot move to its ICE-TCP pair.
@@ -58,7 +62,13 @@ func (f *nominationFollower) handleBindingRequest(m *stun.Message, local, remote
 	key := iceCandidatePairKey(local, remote)
 
 	f.lock.Lock()
+	now := f.now()
 	f.pairs[key] = pair
+	for k, p := range f.pairs {
+		if k != key && k != f.selected && now.Sub(lastSTUNReceivedAt(p)) > nominationFollowForgetAfter {
+			delete(f.pairs, k)
+		}
+	}
 	selected := f.pairs[f.selected]
 	f.lock.Unlock()
 
@@ -68,11 +78,7 @@ func (f *nominationFollower) handleBindingRequest(m *stun.Message, local, remote
 	}
 
 	// STUN only: pion credits received media to the selected pair whatever path it came on
-	lastReceived := selected.LastRequestReceivedAt()
-	if t := selected.LastResponseReceivedAt(); t.After(lastReceived) {
-		lastReceived = t
-	}
-	idle := f.now().Sub(lastReceived)
+	idle := now.Sub(lastSTUNReceivedAt(selected))
 	if idle < f.staleAfter {
 		return false
 	}
@@ -95,16 +101,17 @@ func (f *nominationFollower) setSelectedPair(pair *webrtc.ICECandidatePair) {
 	f.lock.Lock()
 	defer f.lock.Unlock()
 	f.selected = webrtcCandidatePairKey(pair)
-
-	// drop pairs of earlier selections and ICE generations, a nomination brings its pair back
-	for key := range f.pairs {
-		if key != f.selected {
-			delete(f.pairs, key)
-		}
-	}
 }
 
 // -----------------------------------------------------------
+
+func lastSTUNReceivedAt(pair *ice.CandidatePair) time.Time {
+	last := pair.LastRequestReceivedAt()
+	if t := pair.LastResponseReceivedAt(); t.After(last) {
+		last = t
+	}
+	return last
+}
 
 func iceCandidatePairKey(local, remote ice.Candidate) string {
 	return fmt.Sprintf(
