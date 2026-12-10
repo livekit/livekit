@@ -7,7 +7,7 @@ description: Build, lint, and test the LiveKit server from source with bootstrap
 
 ## Prerequisites
 
-- Go **1.26+** locally; CI and the published image use the version pinned in the root [`Dockerfile`](../../../../Dockerfile) (`golang:…` line). [`.github/scripts/go-version.sh`](../../../../.github/scripts/go-version.sh) extracts that version for workflows.
+- Go **1.26+** locally; CI and the published image use the version pinned in the root [`Dockerfile`](https://github.com/livekit/livekit/blob/master/Dockerfile) (`golang:…` line). [`.github/scripts/go-version.sh`](https://github.com/livekit/livekit/blob/master/.github/scripts/go-version.sh) extracts that version for workflows.
 - `GOPATH/bin` on `PATH`
 - Mage via the version in `go.mod` (CI runs `go run github.com/magefile/mage …`)
 
@@ -34,7 +34,7 @@ Wire DI for `pkg/service` is generated with `go run github.com/google/wire/cmd/w
 
 ## Match CI
 
-[`.github/workflows/buildtest.yaml`](../../../../.github/workflows/buildtest.yaml):
+[`.github/workflows/buildtest.yaml`](https://github.com/livekit/livekit/blob/master/.github/workflows/buildtest.yaml):
 
 1. Start Redis 6.x (`redis-cli ping`)
 2. Resolve Go version from the Dockerfile

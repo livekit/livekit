@@ -5,7 +5,7 @@ description: Configure LiveKit server via config-sample.yaml and CLI/env flags (
 
 # LiveKit server configuration
 
-Canonical reference: [`config-sample.yaml`](../../../../config-sample.yaml) at the repo root. Pass config with `--config`, `--config-body`, or `LIVEKIT_CONFIG`. Generated flags mirror YAML fields (`livekit-server help-verbose`).
+Canonical reference: [`config-sample.yaml`](https://github.com/livekit/livekit/blob/master/config-sample.yaml) at the repo root. Pass config with `--config`, `--config-body`, or `LIVEKIT_CONFIG`. Generated flags mirror YAML fields (`livekit-server help-verbose`).
 
 ## Keys (required for production)
 
@@ -33,7 +33,7 @@ redis:
   # password / tls / sentinel_* / cluster_addresses — see config-sample.yaml
 ```
 
-Managed Redis ACLs: see [`deploy/README.md`](../../../../deploy/README.md). Single-node needs `+@read +@write +@pubsub +@transaction +@scripting +@connection`; cluster also needs `+cluster`. Missing `PING` permission fails startup with `NOPERM`.
+Managed Redis ACLs: see [`deploy/README.md`](https://github.com/livekit/livekit/blob/master/deploy/README.md). Single-node needs `+@read +@write +@pubsub +@transaction +@scripting +@connection`; cluster also needs `+cluster`. Missing `PING` permission fails startup with `NOPERM`.
 
 `livekit-server list-nodes` lists the cluster when Redis is configured.
 
@@ -84,7 +84,7 @@ webhook:
 #   port: 7070   # /debug/pprof, /debug/rooms — keep off the public port
 ```
 
-Grafana dashboards for Prometheus metrics live under [`deploy/grafana`](../../../../deploy/grafana).
+Grafana dashboards for Prometheus metrics live under [`deploy/grafana`](https://github.com/livekit/livekit/tree/master/deploy/grafana).
 
 ## Room defaults
 

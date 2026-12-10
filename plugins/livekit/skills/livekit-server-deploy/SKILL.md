@@ -14,21 +14,27 @@ description: Deploy LiveKit server with Docker, Kubernetes/Helm, or LiveKit Clou
 - Docker: `livekit/livekit-server` on Docker Hub (`ENTRYPOINT` is `/livekit-server`)
 - Helm: https://github.com/livekit/livekit-helm
 - Guides: [VM](https://docs.livekit.io/deploy/vm), [Kubernetes](https://docs.livekit.io/deploy/kubernetes)
-- Repo notes: [`deploy/README.md`](../../../../deploy/README.md) (Redis ACLs, Grafana under `deploy/grafana`)
+- Repo notes: [`deploy/README.md`](https://github.com/livekit/livekit/blob/master/deploy/README.md) (Redis ACLs, Grafana under [`deploy/grafana`](https://github.com/livekit/livekit/tree/master/deploy/grafana))
 
-Example container start:
+Local Docker smoke test (loopback only). In `--dev`, RTC validation listens for WebRTC media on UDP `7882` (not the production `port_range_*` defaults). **`--dev` and the built-in `devkey`/`secret` credentials are for local development only — never expose them beyond localhost.**
 
 ```sh
 docker run --rm \
-  -p 7880:7880 \
-  -p 7881:7881 \
-  -p 50000-50100:50000-50100/udp \
-  -e LIVEKIT_KEYS="key1: secret1" \
+  -p 127.0.0.1:7880:7880 \
+  -p 127.0.0.1:7881:7881 \
+  -p 127.0.0.1:7882:7882/udp \
   livekit/livekit-server \
   --dev
 ```
 
-For production, mount a config file or pass `LIVEKIT_CONFIG`, drop `--dev`, and terminate TLS at a load balancer in front of port `7880`.
+For non-dev runs, generate real keys and pass them via environment (never hardcode secrets in commands or manifests):
+
+```sh
+livekit-server generate-keys
+# then: -e LIVEKIT_KEYS="<api-key>: <api-secret>"
+```
+
+For production, mount a config file or pass `LIVEKIT_CONFIG`, drop `--dev`, open the RTC UDP range from your config (defaults `50000–60000` when not in `--dev`), and terminate TLS at a load balancer in front of port `7880`.
 
 ## Checklist before going live
 
