@@ -575,7 +575,11 @@ func TestSetPermissionDataTrackSubscriptions(t *testing.T) {
 	// revoking canSubscribe should drop data track subscriptions, like media track subscriptions
 	require.True(t, p.SetPermission(&livekit.ParticipantPermission{CanSubscribe: false}))
 	require.False(t, dt.IsSubscriber(p.ID()))
-	require.Empty(t, p.GetSubscribedDataTracks())
+	// the subscribe can still be finishing: it records the down track before it installs the
+	// close handler that clears it, and that handler runs on the subscribe goroutine
+	require.Eventually(t, func() bool {
+		return len(p.GetSubscribedDataTracks()) == 0
+	}, 5*time.Second, 10*time.Millisecond, "data track subscription should be cleared")
 
 	// granting canSubscribe again should restore the subscription
 	require.True(t, p.SetPermission(&livekit.ParticipantPermission{CanSubscribe: true}))
