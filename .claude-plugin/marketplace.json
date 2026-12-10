@@ -1,0 +1,27 @@
+{
+  "name": "livekit",
+  "description": "Agent skills marketplace for the LiveKit media server (self-host, configure, build, and deploy)",
+  "owner": {
+    "name": "LiveKit",
+    "url": "https://livekit.io"
+  },
+  "plugins": [
+    {
+      "name": "livekit-server",
+      "displayName": "LiveKit Server",
+      "source": "./plugins/livekit",
+      "description": "Skills for running, configuring, building, and deploying the LiveKit WebRTC SFU server, plus the LiveKit Docs MCP server for current docs.",
+      "category": "development",
+      "homepage": "https://docs.livekit.io/transport/self-hosting/",
+      "keywords": [
+        "livekit",
+        "webrtc",
+        "sfu",
+        "realtime",
+        "self-hosting",
+        "golang",
+        "mcp"
+      ]
+    }
+  ]
+}
