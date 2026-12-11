@@ -352,7 +352,12 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 		}
 	}
 
-	resolveLogger := func(force bool) {
+	// the response pump updates the logger fields while the connection is up, and the
+	// handler resolves them when it returns, so once the pump runs they are only
+	// accessed under loggerMu
+	var loggerMu sync.Mutex
+
+	resolveLoggerLocked := func(force bool) {
 		if loggerResolved {
 			return
 		}
@@ -381,7 +386,21 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 		}
 	}
 
-	resetLogger := func() {
+	resolveLogger := func(force bool) {
+		loggerMu.Lock()
+		defer loggerMu.Unlock()
+		resolveLoggerLocked(force)
+	}
+
+	// updateLogger changes the logger fields in update, then resolves the logger if they are complete
+	updateLogger := func(update func()) {
+		loggerMu.Lock()
+		defer loggerMu.Unlock()
+		update()
+		resolveLoggerLocked(false)
+	}
+
+	resetLoggerLocked := func() {
 		loggerResolver.Reset()
 
 		roomName = ""
@@ -569,8 +588,7 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 		case *livekit.SignalResponse_RoomUpdate:
 			updateRoomID := livekit.RoomID(m.RoomUpdate.GetRoom().GetSid())
 			if updateRoomID != "" {
-				roomID = updateRoomID
-				resolveLogger(false)
+				updateLogger(func() { roomID = updateRoomID })
 			}
 			pLogger.Debugw("sending room update", "roomUpdate", logger.Proto(res))
 			signalStats.ResolveRoom(m.RoomUpdate.GetRoom())
@@ -579,17 +597,18 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 			pLogger.Debugw("sending participant update", "participantUpdate", logger.Proto(res))
 
 		case *livekit.SignalResponse_RoomMoved:
-			resetLogger()
 			signalStats.Reset()
 
-			roomName = livekit.RoomName(m.RoomMoved.GetRoom().GetName())
-			moveRoomID := livekit.RoomID(m.RoomMoved.GetRoom().GetSid())
-			if moveRoomID != "" {
-				roomID = moveRoomID
-			}
-			participantIdentity = livekit.ParticipantIdentity(m.RoomMoved.GetParticipant().GetIdentity())
-			pID = livekit.ParticipantID(m.RoomMoved.GetParticipant().GetSid())
-			resolveLogger(false)
+			updateLogger(func() {
+				resetLoggerLocked()
+				roomName = livekit.RoomName(m.RoomMoved.GetRoom().GetName())
+				moveRoomID := livekit.RoomID(m.RoomMoved.GetRoom().GetSid())
+				if moveRoomID != "" {
+					roomID = moveRoomID
+				}
+				participantIdentity = livekit.ParticipantIdentity(m.RoomMoved.GetParticipant().GetIdentity())
+				pID = livekit.ParticipantID(m.RoomMoved.GetParticipant().GetSid())
+			})
 
 			signalStats.ResolveRoom(m.RoomMoved.GetRoom())
 			signalStats.ResolveParticipant(m.RoomMoved.GetParticipant())
