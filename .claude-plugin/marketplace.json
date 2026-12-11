@@ -8,7 +8,6 @@
   "plugins": [
     {
       "name": "livekit-server",
-      "displayName": "LiveKit Server",
       "source": "./plugins/livekit",
       "description": "Skills for running, configuring, building, and deploying the LiveKit WebRTC SFU server, plus the LiveKit Docs MCP server for current docs.",
       "category": "development",
