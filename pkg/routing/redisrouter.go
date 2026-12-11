@@ -109,6 +109,28 @@ func (r *RedisRouter) GetNodeForRoom(_ context.Context, roomName livekit.RoomNam
 	return r.GetNode(livekit.NodeID(nodeID))
 }
 
+func (r *RedisRouter) GetNodeIDsForRooms(_ context.Context, roomNames []livekit.RoomName) (map[livekit.RoomName]livekit.NodeID, error) {
+	res := make(map[livekit.RoomName]livekit.NodeID, len(roomNames))
+	if len(roomNames) == 0 {
+		return res, nil
+	}
+
+	names := livekit.IDsAsStrings(roomNames)
+	vals, err := r.rc.HMGet(r.ctx, NodeRoomKey, names...).Result()
+	if err == redis.Nil {
+		return res, nil
+	} else if err != nil {
+		return nil, errors.Wrap(err, "could not get nodes for rooms")
+	}
+
+	for i, val := range vals {
+		if nodeID, ok := val.(string); ok && nodeID != "" {
+			res[roomNames[i]] = livekit.NodeID(nodeID)
+		}
+	}
+	return res, nil
+}
+
 func (r *RedisRouter) SetNodeForRoom(_ context.Context, roomName livekit.RoomName, nodeID livekit.NodeID) error {
 	return r.rc.HSet(r.ctx, NodeRoomKey, string(roomName), string(nodeID)).Err()
 }

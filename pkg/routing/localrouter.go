@@ -62,6 +62,15 @@ func (r *LocalRouter) GetNodeForRoom(_ context.Context, _ livekit.RoomName) (*li
 	return r.currentNode.Clone(), nil
 }
 
+func (r *LocalRouter) GetNodeIDsForRooms(_ context.Context, roomNames []livekit.RoomName) (map[livekit.RoomName]livekit.NodeID, error) {
+	nodeID := r.currentNode.NodeID()
+	res := make(map[livekit.RoomName]livekit.NodeID, len(roomNames))
+	for _, name := range roomNames {
+		res[name] = nodeID
+	}
+	return res, nil
+}
+
 func (r *LocalRouter) SetNodeForRoom(_ context.Context, _ livekit.RoomName, _ livekit.NodeID) error {
 	return nil
 }

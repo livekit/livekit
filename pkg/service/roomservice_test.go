@@ -50,6 +50,69 @@ func TestDeleteRoom(t *testing.T) {
 	})
 }
 
+func TestListRoomsDrainingOnly(t *testing.T) {
+	ctx := service.WithGrants(context.Background(), &auth.ClaimGrants{
+		Video: &auth.VideoGrant{RoomList: true},
+	}, "")
+	rooms := []*livekit.Room{{Name: "on-draining"}, {Name: "on-serving"}, {Name: "unmapped"}}
+	drainingNode := &livekit.Node{Id: "draining", State: livekit.NodeState_SHUTTING_DOWN}
+	servingNode := &livekit.Node{Id: "serving", State: livekit.NodeState_SERVING}
+	roomNodes := map[livekit.RoomName]livekit.NodeID{
+		"on-draining": livekit.NodeID(drainingNode.Id),
+		"on-serving":  livekit.NodeID(servingNode.Id),
+	}
+	setup := func(nodes []*livekit.Node) *TestRoomService {
+		svc := newTestRoomService(config.LimitConfig{})
+		svc.store.ListRoomsReturns(rooms, nil)
+		svc.router.ListNodesReturns(nodes, nil)
+		svc.router.GetNodeIDsForRoomsCalls(func(_ context.Context, names []livekit.RoomName) (map[livekit.RoomName]livekit.NodeID, error) {
+			res := make(map[livekit.RoomName]livekit.NodeID, len(names))
+			for _, name := range names {
+				if id, ok := roomNodes[name]; ok {
+					res[name] = id
+				}
+			}
+			return res, nil
+		})
+		return svc
+	}
+
+	t.Run("returns all rooms when unset", func(t *testing.T) {
+		svc := setup(nil)
+		res, err := svc.ListRooms(ctx, &livekit.ListRoomsRequest{})
+		require.NoError(t, err)
+		require.Len(t, res.Rooms, 3)
+		require.Zero(t, svc.router.ListNodesCallCount())
+	})
+
+	t.Run("returns only rooms on draining nodes", func(t *testing.T) {
+		svc := setup([]*livekit.Node{drainingNode, servingNode})
+		res, err := svc.ListRooms(ctx, &livekit.ListRoomsRequest{DrainingOnly: true})
+		require.NoError(t, err)
+		require.Len(t, res.Rooms, 1)
+		require.Equal(t, "on-draining", res.Rooms[0].Name)
+		require.Equal(t, 1, svc.router.GetNodeIDsForRoomsCallCount())
+	})
+
+	t.Run("skips room lookups when no node is draining", func(t *testing.T) {
+		svc := setup([]*livekit.Node{servingNode})
+		res, err := svc.ListRooms(ctx, &livekit.ListRoomsRequest{DrainingOnly: true})
+		require.NoError(t, err)
+		require.Empty(t, res.Rooms)
+		require.Zero(t, svc.router.GetNodeIDsForRoomsCallCount())
+	})
+
+	t.Run("skips node lookups when no rooms exist", func(t *testing.T) {
+		svc := setup([]*livekit.Node{drainingNode})
+		svc.store.ListRoomsReturns(nil, nil)
+		res, err := svc.ListRooms(ctx, &livekit.ListRoomsRequest{DrainingOnly: true})
+		require.NoError(t, err)
+		require.Empty(t, res.Rooms)
+		require.Zero(t, svc.router.ListNodesCallCount())
+		require.Zero(t, svc.router.GetNodeIDsForRoomsCallCount())
+	})
+}
+
 func TestMetaDataLimits(t *testing.T) {
 	adminCtx := func() context.Context {
 		return service.WithGrants(context.Background(), &auth.ClaimGrants{Video: &auth.VideoGrant{}}, "")
