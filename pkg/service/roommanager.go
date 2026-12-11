@@ -633,7 +633,7 @@ func (r *RoomManager) StartSession(
 	}
 
 	// update room store with new numParticipants
-	persistRoomForParticipantCount(room.ToProto())
+	persistRoomForParticipantCount(room.ToProtoUncached())
 
 	clientMeta := &livekit.AnalyticsClientMeta{Region: r.currentNode.Region(), Node: string(r.currentNode.NodeID())}
 	r.telemetry.ParticipantJoined(ctx, protoRoom, participant.ToProto(), pi.Client, clientMeta, true, participant.TelemetryGuard())
@@ -645,9 +645,8 @@ func (r *RoomManager) StartSession(
 		}
 
 		// update room store with new numParticipants
-		proto := room.ToProto()
-		persistRoomForParticipantCount(proto)
-		r.telemetry.ParticipantLeft(ctx, proto, p.ToProto(), true, participant.TelemetryGuard())
+		persistRoomForParticipantCount(room.ToProtoUncached())
+		r.telemetry.ParticipantLeft(ctx, room.ToProto(), p.ToProto(), true, participant.TelemetryGuard())
 	})
 	participant.OnClaimsChanged(func(participant types.LocalParticipant) {
 		pLogger.Debugw("refreshing client token after claims change")
