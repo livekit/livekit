@@ -15,6 +15,7 @@
 package rtc
 
 import (
+	"slices"
 	"sync"
 	"time"
 
@@ -83,6 +84,10 @@ type SubscribedTrack struct {
 	closedExpectedToResume bool
 
 	debouncer func(func())
+
+	// codecs this subscriber was credited a max layer on, withdrawn when the down track closes
+	maxLayerLock  sync.Mutex
+	maxLayerMimes []mime.MimeType
 
 	statsKey telemetry.StatsKey
 	reporter roomobs.TrackReporter
@@ -478,8 +483,35 @@ func (t *SubscribedTrack) OnStatsUpdate(stat *livekit.AnalyticsStat) {
 }
 
 func (t *SubscribedTrack) OnMaxSubscribedLayerChanged(layer int32) {
-	if t.params.OnSubscriberMaxQualityChange != nil {
-		t.params.OnSubscriberMaxQualityChange(t.downTrack.SubscriberID(), t.downTrack.Mime(), layer)
+	if t.params.OnSubscriberMaxQualityChange == nil {
+		return
+	}
+
+	subscriberID := t.downTrack.SubscriberID()
+	mimeType := t.downTrack.Mime()
+
+	t.maxLayerLock.Lock()
+	defer t.maxLayerLock.Unlock()
+
+	if layer == buffer.InvalidLayerSpatial && t.downTrack.IsClosed() {
+		// The down track's last notification. Its codec is the primary until it binds, but the
+		// subscriber may also have been credited on the codec it negotiated (OnCodecNegotiated)
+		// or on the primary before binding to another codec: withdraw every one of them.
+		t.addMaxLayerMimeLocked(mimeType)
+		for _, m := range t.maxLayerMimes {
+			t.params.OnSubscriberMaxQualityChange(subscriberID, m, buffer.InvalidLayerSpatial)
+		}
+		t.maxLayerMimes = nil
+		return
+	}
+
+	t.addMaxLayerMimeLocked(mimeType)
+	t.params.OnSubscriberMaxQualityChange(subscriberID, mimeType, layer)
+}
+
+func (t *SubscribedTrack) addMaxLayerMimeLocked(mimeType mime.MimeType) {
+	if !slices.Contains(t.maxLayerMimes, mimeType) {
+		t.maxLayerMimes = append(t.maxLayerMimes, mimeType)
 	}
 }
 
@@ -503,7 +535,13 @@ func (t *SubscribedTrack) OnCodecNegotiated(codec webrtc.RTPCodecCapability) {
 					t.params.MediaTrack.ToProto(),
 				)
 				if t.params.OnSubscriberMaxQualityChange != nil {
-					t.params.OnSubscriberMaxQualityChange(t.downTrack.SubscriberID(), mimeType, spatial)
+					t.maxLayerLock.Lock()
+					// a request landing after the down track closed would never be withdrawn
+					if !t.downTrack.IsClosed() {
+						t.addMaxLayerMimeLocked(mimeType)
+						t.params.OnSubscriberMaxQualityChange(t.downTrack.SubscriberID(), mimeType, spatial)
+					}
+					t.maxLayerLock.Unlock()
 				}
 
 			case livekit.TrackType_AUDIO:

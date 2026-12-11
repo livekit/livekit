@@ -1153,6 +1153,165 @@ func TestAddTrackRejectsInvalidQuality(t *testing.T) {
 	})
 }
 
+// A backup codec is published lazily, so until then its layers only carry the
+// indices set at track add. A subscriber that negotiates the backup maps its
+// requested quality to a spatial index and back (OnCodecNegotiated ->
+// MediaTrack); without per-layer indices a 2-layer backup maps to OFF and is
+// never requested from the publisher.
+func TestAddTrackBackupCodecLayersHaveSpatialIndex(t *testing.T) {
+	low := &livekit.VideoLayer{Quality: livekit.VideoQuality_LOW, Width: 320, Height: 180}
+	medium := &livekit.VideoLayer{Quality: livekit.VideoQuality_MEDIUM, Width: 640, Height: 360}
+	high := &livekit.VideoLayer{Quality: livekit.VideoQuality_HIGH, Width: 1280, Height: 720}
+
+	testCases := []struct {
+		name   string
+		layers []*livekit.VideoLayer
+		// backup layers in the request: nil = same as layers; backupNoLayers = none sent
+		// (livekit-client 2.22.3 behaviour, the server falls back to the request layers)
+		backup            []*livekit.VideoLayer
+		backupNoLayers    bool
+		wantSpatial       []int32
+		wantHighRoundTrip livekit.VideoQuality
+	}{
+		{
+			name:              "two layers",
+			layers:            []*livekit.VideoLayer{low, medium},
+			wantSpatial:       []int32{0, 1},
+			wantHighRoundTrip: livekit.VideoQuality_MEDIUM,
+		},
+		{
+			name:              "three layers",
+			layers:            []*livekit.VideoLayer{low, medium, high},
+			wantSpatial:       []int32{0, 1, 2},
+			wantHighRoundTrip: livekit.VideoQuality_HIGH,
+		},
+		{
+			name:              "one layer",
+			layers:            []*livekit.VideoLayer{high},
+			wantSpatial:       []int32{0},
+			wantHighRoundTrip: livekit.VideoQuality_HIGH,
+		},
+		// primary and backup layers differ: the backup is indexed against its own layers
+		{
+			name:              "three-layer primary, two-layer backup",
+			layers:            []*livekit.VideoLayer{low, medium, high},
+			backup:            []*livekit.VideoLayer{low, medium},
+			wantSpatial:       []int32{0, 1},
+			wantHighRoundTrip: livekit.VideoQuality_MEDIUM,
+		},
+		{
+			name:              "two-layer primary, three-layer backup",
+			layers:            []*livekit.VideoLayer{low, medium},
+			backup:            []*livekit.VideoLayer{low, medium, high},
+			wantSpatial:       []int32{0, 1, 2},
+			wantHighRoundTrip: livekit.VideoQuality_HIGH,
+		},
+		{
+			name:              "three-layer primary, medium+high backup",
+			layers:            []*livekit.VideoLayer{low, medium, high},
+			backup:            []*livekit.VideoLayer{medium, high},
+			wantSpatial:       []int32{0, 1},
+			wantHighRoundTrip: livekit.VideoQuality_HIGH,
+		},
+		{
+			name:              "two-layer primary, backup without layers",
+			layers:            []*livekit.VideoLayer{low, medium},
+			backupNoLayers:    true,
+			wantSpatial:       []int32{0, 1},
+			wantHighRoundTrip: livekit.VideoQuality_MEDIUM,
+		},
+	}
+
+	cloneLayers := func(layers []*livekit.VideoLayer) []*livekit.VideoLayer {
+		cloned := make([]*livekit.VideoLayer, 0, len(layers))
+		for _, l := range layers {
+			cloned = append(cloned, proto.CloneOf(l))
+		}
+		return cloned
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			participant := newParticipantForTestWithOpts("123", &participantOpts{publisher: true})
+
+			var backupLayers []*livekit.VideoLayer
+			switch {
+			case tc.backupNoLayers:
+			case tc.backup != nil:
+				backupLayers = cloneLayers(tc.backup)
+			default:
+				backupLayers = cloneLayers(tc.layers)
+			}
+
+			sink := &routingfakes.FakeMessageSink{}
+			participant.SwapResponseSink(sink, types.SignallingCloseReasonUnknown)
+			publishedCh := make(chan *livekit.TrackInfo, 1)
+			sink.WriteMessageCalls(func(msg proto.Message) error {
+				if res, ok := msg.(*livekit.SignalResponse); ok {
+					if published := res.GetTrackPublished(); published != nil {
+						select {
+						case publishedCh <- published.Track:
+						default:
+						}
+					}
+				}
+				return nil
+			})
+
+			participant.AddTrack(&livekit.AddTrackRequest{
+				Cid:    "cid1",
+				Type:   livekit.TrackType_VIDEO,
+				Width:  tc.layers[len(tc.layers)-1].Width,
+				Height: tc.layers[len(tc.layers)-1].Height,
+				Layers: cloneLayers(tc.layers),
+				SimulcastCodecs: []*livekit.SimulcastCodec{
+					{Codec: "h264", Cid: "cid1", Layers: cloneLayers(tc.layers)},
+					{Codec: "vp8", Cid: "", Layers: backupLayers},
+				},
+			})
+
+			var ti *livekit.TrackInfo
+			select {
+			case ti = <-publishedCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("track published not received")
+			}
+
+			require.Len(t, ti.Codecs, 2)
+			require.True(t, mime.IsMimeTypeStringH264(ti.Codecs[0].MimeType))
+			require.True(t, mime.IsMimeTypeStringVP8(ti.Codecs[1].MimeType))
+
+			// primary keeps the request layers as is (indexed at SDP time)
+			require.Len(t, ti.Codecs[0].Layers, len(tc.layers))
+			for i, layer := range ti.Codecs[0].Layers {
+				require.True(t, proto.Equal(tc.layers[i], layer), "primary layer %d changed: %v", i, layer)
+			}
+
+			backup := ti.Codecs[1].Layers
+			require.Len(t, backup, len(tc.wantSpatial))
+			gotSpatial := make([]int32, 0, len(backup))
+			for _, layer := range backup {
+				gotSpatial = append(gotSpatial, layer.SpatialLayer)
+				require.Empty(t, layer.Rid, "backup rid must stay unset until publish")
+			}
+			// what a subscriber negotiating the backup asks the publisher for
+			spatial := buffer.GetSpatialLayerForVideoQuality(mime.MimeTypeVP8, livekit.VideoQuality_HIGH, ti)
+			require.Equal(t, tc.wantHighRoundTrip, buffer.GetVideoQualityForSpatialLayer(mime.MimeTypeVP8, spatial, ti))
+
+			require.Equal(t, tc.wantSpatial, gotSpatial)
+
+			for _, layer := range backup {
+				require.Equal(
+					t,
+					layer.Quality,
+					buffer.GetVideoQualityForSpatialLayer(mime.MimeTypeVP8, layer.SpatialLayer, ti),
+					"quality round trip for %s", layer.Quality,
+				)
+			}
+		})
+	}
+}
+
 func TestPreferMediaCodecForPublisher(t *testing.T) {
 	testCases := []struct {
 		name                       string
