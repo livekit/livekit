@@ -17,6 +17,7 @@ package rtc
 import (
 	"errors"
 	"sync"
+	"time"
 
 	"github.com/frostbyte73/core"
 	"google.golang.org/protobuf/proto"
@@ -41,7 +42,14 @@ type DataTrackParams struct {
 	ParticipantIdentity livekit.ParticipantIdentity
 	BytesTrackStats     *BytesTrackStats
 	OnDemandChanged     func(hasSubscribers bool)
+	// DemandOffDelay is how long the track must have no subscribers before the publisher
+	// is told so. A subscriber that comes back within it, or moves to another node, does
+	// not stop the data. Defaults to DefaultDataTrackDemandOffDelay; negative means no delay.
+	DemandOffDelay time.Duration
 }
+
+// DefaultDataTrackDemandOffDelay is the default DataTrackParams.DemandOffDelay.
+const DefaultDataTrackDemandOffDelay = time.Second
 
 type subscribedDataTrack struct {
 	subscriber    types.LocalParticipant
@@ -58,7 +66,9 @@ type DataTrack struct {
 	subscribedTracks      map[livekit.ParticipantID]subscribedDataTrack
 	subscriberNodeEnables map[livekit.NodeID]struct{}
 	demandStarted         bool
-	hasSubscribers        bool
+	// hasSubscribers is the demand last reported to the publisher
+	hasSubscribers bool
+	demandOffTimer *time.Timer
 
 	notifyOpsQueue *utils.OpsQueue
 
@@ -96,6 +106,9 @@ func NewDataTrack(params DataTrackParams, dti *livekit.DataTrackInfo) *DataTrack
 func (d *DataTrack) Close() {
 	d.logger.Infow("closing data track")
 	d.closed.Break()
+	d.lock.Lock()
+	d.stopDemandOffTimerLocked()
+	d.lock.Unlock()
 	d.notifyOpsQueue.Stop()
 
 	d.stats.Close()
@@ -167,7 +180,7 @@ func (d *DataTrack) AddSubscriber(sub types.LocalParticipant) (types.DataDownTra
 		subscriber:    sub,
 		dataDownTrack: dataDownTrack,
 	}
-	d.updateDemandLocked(false)
+	d.updateDemandLocked()
 	return dataDownTrack, nil
 }
 
@@ -175,7 +188,7 @@ func (d *DataTrack) RemoveSubscriber(subID livekit.ParticipantID) {
 	d.lock.Lock()
 	subscribedTrack, ok := d.subscribedTracks[subID]
 	delete(d.subscribedTracks, subID)
-	d.updateDemandLocked(false)
+	d.updateDemandLocked()
 	d.lock.Unlock()
 
 	if ok {
@@ -192,7 +205,7 @@ func (d *DataTrack) NotifySubscriptionNode(nodeID livekit.NodeID, enabled bool) 
 	} else {
 		d.subscriberNodeEnables[nodeID] = struct{}{}
 	}
-	d.updateDemandLocked(false)
+	d.updateDemandLocked()
 }
 
 func (d *DataTrack) ClearSubscriberNodes() {
@@ -200,7 +213,7 @@ func (d *DataTrack) ClearSubscriberNodes() {
 	defer d.lock.Unlock()
 
 	clear(d.subscriberNodeEnables)
-	d.updateDemandLocked(false)
+	d.updateDemandLocked()
 }
 
 func (d *DataTrack) StartDemandUpdates() {
@@ -208,17 +221,75 @@ func (d *DataTrack) StartDemandUpdates() {
 	defer d.lock.Unlock()
 
 	d.demandStarted = true
-	d.updateDemandLocked(true)
+	d.reportDemandLocked(d.wantsDataLocked())
 }
 
-func (d *DataTrack) updateDemandLocked(force bool) {
-	hasSubscribers := len(d.subscribedTracks) != 0 || len(d.subscriberNodeEnables) != 0
-	if !d.demandStarted || (hasSubscribers == d.hasSubscribers && !force) {
+// ResendDemand sends the publisher the demand last reported again, for a signal
+// connection that may have dropped it, i. e. after a resume or a migration.
+func (d *DataTrack) ResendDemand() {
+	d.lock.Lock()
+	defer d.lock.Unlock()
+
+	if !d.demandStarted {
+		return
+	}
+	d.reportDemandLocked(d.hasSubscribers)
+}
+
+func (d *DataTrack) wantsDataLocked() bool {
+	return len(d.subscribedTracks) != 0 || len(d.subscriberNodeEnables) != 0
+}
+
+func (d *DataTrack) updateDemandLocked() {
+	if !d.demandStarted {
 		return
 	}
 
+	if d.wantsDataLocked() {
+		d.stopDemandOffTimerLocked()
+		if !d.hasSubscribers {
+			d.reportDemandLocked(true)
+		}
+		return
+	}
+
+	if !d.hasSubscribers || d.demandOffTimer != nil {
+		return
+	}
+	delay := d.params.DemandOffDelay
+	if delay == 0 {
+		delay = DefaultDataTrackDemandOffDelay
+	}
+	if delay < 0 {
+		d.reportDemandLocked(false)
+		return
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		d.lock.Lock()
+		defer d.lock.Unlock()
+
+		if d.demandOffTimer != timer {
+			return
+		}
+		d.demandOffTimer = nil
+		if !d.wantsDataLocked() && !d.closed.IsBroken() {
+			d.reportDemandLocked(false)
+		}
+	})
+	d.demandOffTimer = timer
+}
+
+func (d *DataTrack) stopDemandOffTimerLocked() {
+	if d.demandOffTimer != nil {
+		d.demandOffTimer.Stop()
+		d.demandOffTimer = nil
+	}
+}
+
+func (d *DataTrack) reportDemandLocked(hasSubscribers bool) {
 	d.hasSubscribers = hasSubscribers
-	d.logger.Infow("data track demand changed", "hasSubscribers", hasSubscribers, "force", force)
+	d.logger.Debugw("reporting data track demand", "hasSubscribers", hasSubscribers)
 	if d.params.OnDemandChanged != nil {
 		d.notifyOpsQueue.Enqueue(func() {
 			d.params.OnDemandChanged(hasSubscribers)
