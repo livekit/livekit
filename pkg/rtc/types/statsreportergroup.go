@@ -15,6 +15,8 @@
 package types
 
 import (
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -79,16 +81,14 @@ func (g *StatsReporterGroup) worker(interval time.Duration) {
 			return
 		case <-ticker.C:
 			g.mu.Lock()
-			for r := range g.members {
-				members = append(members, r)
-			}
+			members = slices.AppendSeq(members[:0], maps.Keys(g.members))
 			g.mu.Unlock()
 
 			for _, r := range members {
 				r.Report()
 			}
+			// drop the references so that removed members can be collected
 			clear(members)
-			members = members[:0]
 		}
 	}
 }
