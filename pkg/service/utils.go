@@ -196,7 +196,7 @@ func SetRoomConfiguration(createRequest *livekit.CreateRoomRequest, conf *liveki
 }
 
 func ParseClientInfo(r *http.Request) *livekit.ClientInfo {
-	values := r.Form
+	values := r.URL.Query()
 	ci := &livekit.ClientInfo{}
 	if pv, err := strconv.ParseInt(values.Get("protocol"), 10, 32); err == nil {
 		ci.Protocol = int32(pv)
@@ -299,9 +299,19 @@ func getUserAgentParser() *uaparser.Parser {
 	return userAgentParserCache
 }
 
+// MaxClientSDK bounds client-sent SDK values. SDKs below it pass through,
+// including ones that this server does not know.
+var MaxClientSDK = utils.EnumBound[livekit.ClientInfo_SDK](livekit.ClientInfo_SDK_name)
+
 func AugmentClientInfo(ci *livekit.ClientInfo, req *http.Request) {
 	if ci == nil {
 		return
+	}
+
+	// a client can send any SDK value in a join request. Keep values from newer
+	// SDKs, but bound them for metric labels
+	if ci.Sdk < 0 || ci.Sdk >= MaxClientSDK {
+		ci.Sdk = livekit.ClientInfo_UNKNOWN
 	}
 
 	// get real address (forwarded http header) - check Cloudflare headers first, fall back to X-Forwarded-For
@@ -314,7 +324,11 @@ func AugmentClientInfo(ci *livekit.ClientInfo, req *http.Request) {
 		ci.Sdk == livekit.ClientInfo_FLUTTER ||
 		ci.Sdk == livekit.ClientInfo_UNITY ||
 		ci.Sdk == livekit.ClientInfo_UNKNOWN {
-		client := getUserAgentParser().Parse(req.UserAgent())
+		ua := req.UserAgent()
+		if len(ua) > 1024 {
+			ua = ua[:1024]
+		}
+		client := getUserAgentParser().Parse(ua)
 		if ci.Browser == "" {
 			ci.Browser = client.UserAgent.Family
 			ci.BrowserVersion = client.UserAgent.ToVersionString()
@@ -414,18 +428,11 @@ func ValidateConnectRequest(
 		}
 	}
 
-	// this is new connection for existing participant -  with publish only permissions
+	// Token identities are authoritative; legacy client suffixes could select another session.
 	if params.publish != "" {
-		// Make sure grant has GetCanPublish set,
-		if !claims.Video.GetCanPublish() {
-			return res, http.StatusUnauthorized, rtc.ErrPermissionDenied
-		}
-		// Make sure by default subscribe is off
-		claims.Video.SetCanSubscribe(false)
-		claims.Identity += "#" + params.publish
+		return res, http.StatusBadRequest, errors.New("publish identity suffix is no longer supported")
 	}
 
-	// after the publish suffix, so the identity checked is the one StartSession sees
 	if err := CheckConnectLimits(lgr, limitConfig, claims.Identity, res.roomName, claims); err != nil {
 		return res, http.StatusBadRequest, err
 	}

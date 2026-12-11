@@ -41,6 +41,7 @@ func NewMockParticipant(
 	p.ProtocolVersionReturns(protocol)
 	p.CanSubscribeReturns(true)
 	p.CanReceiveDataPacketReturns(true)
+	p.GetNextSubscribedDataTrackHandleReturns(1)
 	p.CanPublishSourceReturns(!hidden)
 	p.CanPublishDataReturns(!hidden)
 	p.HiddenReturns(hidden)

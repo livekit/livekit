@@ -102,6 +102,7 @@ type TransportManagerParams struct {
 	ExcludeIPv6LocalCandidates        bool
 	EnableWarp                        bool
 	EnableDTLSPQC                     bool
+	DisableNominationFollower         bool
 }
 
 type TransportManager struct {
@@ -143,6 +144,8 @@ func NewTransportManager(params TransportManagerParams) (*TransportManager, erro
 	}
 	t.mediaLossProxy.OnMediaLossUpdate(t.onMediaLossUpdate)
 
+	// Both transports report overflow through the same participant handler.
+	bufferFactoryOverflowOnce := &sync.Once{}
 	lgr := LoggerWithPCTarget(params.Logger, livekit.SignalTarget_PUBLISHER)
 	// In single-PC mode the one PC carries both directions, so it needs both
 	// codec lists registered on its MediaEngine. In dual-PC mode the publisher
@@ -176,7 +179,9 @@ func NewTransportManager(params TransportManagerParams) (*TransportManager, erro
 		EnableDataTracks:                  params.EnableDataTracks,
 		ExcludeIPv6LocalCandidates:        params.ExcludeIPv6LocalCandidates,
 		EnableWarp:                        params.EnableWarp,
+		bufferFactoryOverflowOnce:         bufferFactoryOverflowOnce,
 		EnableDTLSPQC:                     params.EnableDTLSPQC,
+		DisableNominationFollower:         params.DisableNominationFollower,
 	})
 	if err != nil {
 		return nil, err
@@ -206,6 +211,7 @@ func NewTransportManager(params TransportManagerParams) (*TransportManager, erro
 			EnableDataTracks:                  params.EnableDataTracks,
 			ExcludeIPv6LocalCandidates:        params.ExcludeIPv6LocalCandidates,
 			EnableWarp:                        params.EnableWarp,
+			bufferFactoryOverflowOnce:         bufferFactoryOverflowOnce,
 			EnableDTLSPQC:                     params.EnableDTLSPQC,
 		})
 		if err != nil {

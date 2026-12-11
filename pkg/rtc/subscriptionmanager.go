@@ -27,6 +27,7 @@ import (
 	"github.com/pion/webrtc/v4/pkg/rtcerr"
 	"go.uber.org/atomic"
 
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/sfu"
 	"github.com/livekit/livekit-server/pkg/telemetry/prometheus"
@@ -185,6 +186,13 @@ func (m *SubscriptionManager) isClosed() bool {
 	}
 }
 
+// Caller holds m.lock. Bound all retained media/data entries together, including
+// settings received before subscribe. Track SIDs are server-generated short strings.
+func (m *SubscriptionManager) canCreateSubscriptionLocked(trackID livekit.TrackID) bool {
+	return !m.isClosed() && len(trackID) > 0 && len(trackID) <= limits.MaxIdentifierLength &&
+		len(m.subscriptions)+len(m.dataTrackSubscriptions) < limits.MaxSubscriptionEntries
+}
+
 func (m *SubscriptionManager) SubscribeToTrack(trackID livekit.TrackID, isSync bool) {
 	if m.isClosed() {
 		return
@@ -200,6 +208,10 @@ func (m *SubscriptionManager) SubscribeToTrack(trackID livekit.TrackID, isSync b
 	m.lock.Lock()
 	sub, ok := m.subscriptions[trackID]
 	if !ok {
+		if !m.canCreateSubscriptionLocked(trackID) {
+			m.lock.Unlock()
+			return
+		}
 		sLogger := m.params.Logger.WithValues(
 			"trackID", trackID,
 		)
@@ -244,6 +256,10 @@ func (m *SubscriptionManager) SubscribeToDataTrack(trackID livekit.TrackID) {
 	m.lock.Lock()
 	sub, ok := m.dataTrackSubscriptions[trackID]
 	if !ok {
+		if !m.canCreateSubscriptionLocked(trackID) {
+			m.lock.Unlock()
+			return
+		}
 		sLogger := m.params.Logger.WithValues(
 			"trackID", trackID,
 		)
@@ -426,6 +442,10 @@ func (m *SubscriptionManager) UpdateSubscribedTrackSettings(trackID livekit.Trac
 	m.lock.Lock()
 	sub, ok := m.subscriptions[trackID]
 	if !ok {
+		if !m.canCreateSubscriptionLocked(trackID) {
+			m.lock.Unlock()
+			return
+		}
 		sLogger := m.params.Logger.WithValues(
 			"trackID", trackID,
 		)
@@ -435,6 +455,23 @@ func (m *SubscriptionManager) UpdateSubscribedTrackSettings(trackID livekit.Trac
 	sub.keepForSubscribe()
 	m.lock.Unlock()
 
+	if settings != nil {
+		// copy field by field, so the client's track list and unknown fields do not stay pinned;
+		// a field added to UpdateTrackSettings or FECProtection must be added here
+		var fec *livekit.FECProtection
+		if settings.Fec != nil {
+			fec = &livekit.FECProtection{Mode: settings.Fec.Mode, Level: settings.Fec.Level}
+		}
+		settings = &livekit.UpdateTrackSettings{
+			Disabled: settings.Disabled,
+			Quality:  settings.Quality,
+			Width:    settings.Width,
+			Height:   settings.Height,
+			Fps:      settings.Fps,
+			Priority: settings.Priority,
+			Fec:      fec,
+		}
+	}
 	sub.setSettings(settings)
 }
 
@@ -442,6 +479,10 @@ func (m *SubscriptionManager) UpdateDataTrackSubscriptionOptions(trackID livekit
 	m.lock.Lock()
 	sub, ok := m.dataTrackSubscriptions[trackID]
 	if !ok {
+		if !m.canCreateSubscriptionLocked(trackID) {
+			m.lock.Unlock()
+			return
+		}
 		sLogger := m.params.Logger.WithValues(
 			"trackID", trackID,
 		)
@@ -451,6 +492,14 @@ func (m *SubscriptionManager) UpdateDataTrackSubscriptionOptions(trackID livekit
 	sub.keepForSubscribe()
 	m.lock.Unlock()
 
+	if subscriptionOptions != nil {
+		if subscriptionOptions.TargetFps != nil {
+			target := *subscriptionOptions.TargetFps
+			subscriptionOptions = &livekit.DataTrackSubscriptionOptions{TargetFps: &target}
+		} else {
+			subscriptionOptions = &livekit.DataTrackSubscriptionOptions{}
+		}
+	}
 	sub.setSubscriptionOptions(subscriptionOptions)
 }
 
@@ -870,6 +919,9 @@ func (m *SubscriptionManager) subscribe(sub *mediaTrackSubscription) error {
 }
 
 func (m *SubscriptionManager) subscribeSynchronous(trackID livekit.TrackID) error {
+	if m.isClosed() || len(trackID) == 0 || len(trackID) > limits.MaxIdentifierLength {
+		return ErrTrackNotFound
+	}
 	m.params.Logger.Debugw("executing subscribe synchronous", "trackID", trackID)
 
 	if !m.params.Participant.CanSubscribe() {
@@ -883,10 +935,20 @@ func (m *SubscriptionManager) subscribeSynchronous(trackID livekit.TrackID) erro
 	if track == nil {
 		return ErrTrackNotFound
 	}
+	if !res.HasPermission {
+		return ErrNoTrackPermission
+	}
+	if !m.hasCapacityForSubscription(track.Kind()) {
+		return ErrSubscriptionLimitExceeded
+	}
 
 	m.lock.Lock()
 	sub, ok := m.subscriptions[trackID]
 	if !ok {
+		if !m.canCreateSubscriptionLocked(trackID) {
+			m.lock.Unlock()
+			return ErrSubscriptionLimitExceeded
+		}
 		sLogger := m.params.Logger.WithValues(
 			"trackID", trackID,
 		)
@@ -894,6 +956,9 @@ func (m *SubscriptionManager) subscribeSynchronous(trackID livekit.TrackID) erro
 		m.subscriptions[trackID] = sub
 	}
 	m.lock.Unlock()
+	sub.setPublisher(res.PublisherIdentity, res.PublisherID)
+	sub.setHasPermission(true)
+	sub.trySetKind(track.Kind())
 	sub.setDesired(true)
 
 	return m.addSubscriber(sub, track, true)
@@ -962,18 +1027,16 @@ func (m *SubscriptionManager) addSubscriber(sub *mediaTrackSubscription, track t
 
 		// a canSubscribe revoke only removes recorded subscriptions, so one that landed while
 		// this subscribe was in flight missed it; now that it is recorded, check again
-		if !m.params.Participant.CanSubscribe() {
+		if m.isClosed() || !m.params.Participant.CanSubscribe() {
 			track.RemoveSubscriber(m.params.Participant.ID(), false)
 			return ErrNoSubscribePermission
 		}
 
 		// same for the publisher revoking this track's permission, which only removes
 		// subscribers already recorded on the track
-		if !isSync {
-			if res := m.params.TrackResolver(m.params.Participant, trackID); res.Track == track && !res.HasPermission {
-				track.RemoveSubscriber(m.params.Participant.ID(), false)
-				return ErrNoTrackPermission
-			}
+		if resolved := m.params.TrackResolver(m.params.Participant, trackID); !resolved.HasPermission || resolved.Track == nil {
+			track.RemoveSubscriber(m.params.Participant.ID(), false)
+			return ErrNoTrackPermission
 		}
 
 		if !isSync && subTrack.NeedsNegotiation() {
@@ -1211,13 +1274,13 @@ func (m *SubscriptionManager) subscribeDataTrack(sub *dataTrackSubscription) err
 
 		// a canSubscribe revoke only removes recorded subscriptions, so one that landed while
 		// this subscribe was in flight missed it; now that it is recorded, check again
-		if !m.params.Participant.CanSubscribe() {
+		if m.isClosed() || !m.params.Participant.CanSubscribe() {
 			dataTrack.RemoveSubscriber(m.params.Participant.ID())
 			return ErrNoSubscribePermission
 		}
 		// same for the publisher revoking this track's permission, which only removes
 		// subscribers already recorded on the track
-		if res := m.params.DataTrackResolver(m.params.Participant, trackID); res.DataTrack == dataTrack && !res.HasPermission {
+		if resolved := m.params.DataTrackResolver(m.params.Participant, trackID); !resolved.HasPermission || resolved.DataTrack == nil {
 			dataTrack.RemoveSubscriber(m.params.Participant.ID())
 			return ErrNoTrackPermission
 		}

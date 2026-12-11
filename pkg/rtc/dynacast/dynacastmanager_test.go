@@ -26,6 +26,7 @@ import (
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/protocol/codecs/mime"
 	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/logger"
 )
 
 type testDynacastManagerListener struct {
@@ -585,4 +586,29 @@ func subscribedAudioCodecsAsString(c1 []*livekit.SubscribedAudioCodec) string {
 		s1.WriteString(c.String())
 	}
 	return s1.String()
+}
+
+type regressionTestQuality struct {
+	dynacastQualityNull
+	regressions int
+}
+
+func (q *regressionTestQuality) RegressTo(other dynacastQuality) {
+	if other == nil {
+		panic("nil destination")
+	}
+	q.regressions++
+}
+
+func TestCodecRegressionClosedDuringUpdate(t *testing.T) {
+	var manager *dynacastManagerBase
+	quality := &regressionTestQuality{}
+	manager = newDynacastManagerBase(dynacastManagerBaseParams{
+		Logger:                  logger.GetLogger(),
+		OnDynacastQualityCreate: func(mime.MimeType) dynacastQuality { return quality },
+		OnRegressCodec:          func(mime.MimeType, mime.MimeType) {},
+		OnUpdateNeeded:          func(bool) { manager.Close() },
+	})
+	require.NotPanics(t, func() { manager.HandleCodecRegression(mime.MimeTypeVP9, mime.MimeTypeVP8) })
+	require.Zero(t, quality.regressions)
 }

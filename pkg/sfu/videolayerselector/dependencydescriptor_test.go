@@ -479,3 +479,39 @@ func TestDependencyDescriptorSelectAllocations(t *testing.T) {
 		}
 	}
 }
+
+func TestDDSelectorAppliesStructureFromPreviouslyDroppedFrame(t *testing.T) {
+	fixture := newDDForwarderTest(t)
+	selector := NewDependencyDescriptor(logger.GetLogger())
+	selector.SetTarget(buffer.VideoLayer{Spatial: 0, Temporal: 0})
+	selector.SetRequestSpatial(0)
+	selector.decisions.AddDropped(10)
+	key := fixture.packet(1, 10, true, 0)
+	key.DependencyDescriptor.ExtKeyFrameNum = 10
+	key.DependencyDescriptor.StructureUpdated = true
+	key.DependencyDescriptor.ActiveDecodeTargetsUpdated = true
+	mask := uint32(7)
+	key.DependencyDescriptor.Descriptor.ActiveDecodeTargetsBitmask = &mask
+	require.False(t, selector.Select(key, 0).IsSelected)
+	next := fixture.packet(1, 11, false, 0)
+	next.DependencyDescriptor.ExtKeyFrameNum = 10
+	next.DependencyDescriptor.Integrity = true
+	require.True(t, selector.Select(next, 0).IsSelected)
+}
+
+func TestFrameChainRepeatedPacketsShareExpectation(t *testing.T) {
+	decisions := NewSelectorDecisionCache(256, 80)
+	decisions.AddForwarded(1)
+	chain := NewFrameChain(decisions, 0, logger.GetLogger())
+	chain.active = true
+	require.True(t, chain.OnFrame(1, &dd.FrameDependencyTemplate{ChainDiffs: []int{0}}))
+	for range 10000 {
+		require.True(t, chain.OnFrame(3, &dd.FrameDependencyTemplate{ChainDiffs: []int{1}}))
+	}
+	require.Len(t, chain.expectFrames, 1)
+	require.Len(t, decisions.onExpectEntityChanged[2], 1)
+	decisions.AddDropped(2)
+	require.True(t, chain.Broken())
+	require.Empty(t, chain.expectFrames)
+	require.Empty(t, decisions.onExpectEntityChanged)
+}

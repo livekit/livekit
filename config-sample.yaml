@@ -372,10 +372,13 @@ keys:
 #   # set UDP port range for TURN relay to connect to LiveKit SFU, by default it uses a any available port
 #   relay_range_start: 1024
 #   relay_range_end: 30000
-#   # caps the number of concurrent relay allocations a single participant credential may hold.
-#   # prevents one authenticated participant from exhausting the shared relay-port range for everyone else.
-#   # defaults to 12; a value <= 0 disables the quota.
-#   per_user_relay_allocation_limit: 12
+#   # caps the number of concurrent relay allocations a single participant identity in a room may hold,
+#   # also across rejoins. prevents one authenticated participant from exhausting the shared relay-port
+#   # range for everyone else. defaults to 24; a value <= 0 disables the quota.
+#   per_user_relay_allocation_limit: 24
+#   # caps the distinct peer IPs an allocation may grant permissions to over its lifetime.
+#   # defaults to 32; a value <= 0 disables the limit.
+#   per_allocation_permission_limit: 32
 #   # set external_tls to true if using a L4 load balancer to terminate TLS. when enabled,
 #   # LiveKit expects unencrypted traffic on tls_port, and still advertise tls_port as a TURN/TLS candidate.
 #   external_tls: true

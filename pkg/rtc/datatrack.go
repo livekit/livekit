@@ -120,9 +120,14 @@ func (d *DataTrack) AddSubscriber(sub types.LocalParticipant) (types.DataDownTra
 		return nil, errAlreadySubscribed
 	}
 
+	handle := sub.GetNextSubscribedDataTrackHandle()
+	if handle == 0 {
+		return nil, errors.New("data track subscriber handles exhausted")
+	}
 	bytesStats := NewBytesTrackStats(
 		sub.GetCountry(),
 		d.ID(),
+		d.Name(),
 		sub.ID(),
 		sub.Kind(),
 		sub.KindDetails(),
@@ -133,7 +138,7 @@ func (d *DataTrack) AddSubscriber(sub types.LocalParticipant) (types.DataDownTra
 		Logger:           sub.GetLogger().WithValues("trackID", d.ID()),
 		SubscriberID:     sub.ID(),
 		PublishDataTrack: d,
-		Handle:           sub.GetNextSubscribedDataTrackHandle(),
+		Handle:           handle,
 		Transport:        sub.GetDataTrackTransport(),
 		BytesTrackStats:  bytesStats,
 	})
@@ -229,6 +234,9 @@ func (d *DataTrack) HandlePacket(data []byte, packet *datatrack.Packet, arrivalT
 	d.stats.Update(packet, arrivalTime, len(data))
 	if d.params.BytesTrackStats != nil {
 		d.params.BytesTrackStats.AddBytes(uint64(len(data)), false)
+		if packet.IsFinalOfFrame {
+			d.params.BytesTrackStats.AddFrame(false)
+		}
 	}
 
 	d.downTrackSpreader.Broadcast(func(dts types.DataTrackSender) {

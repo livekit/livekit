@@ -21,8 +21,8 @@ import (
 	"go.uber.org/zap/zapcore"
 )
 
-// maxSteps bounds the backtracking a single Match may do. Only a non-single
-// edge spends a step, so a table of unambiguous templates never reaches it.
+// maxSteps bounds node visits, candidate edges, and bytes scanned by one Match.
+// Literal and unambiguous subtrees spend the same budget as backtracking ones.
 const maxSteps = 100_000
 
 // Mask is an opaque per-route tag. A route fully matches when its mask

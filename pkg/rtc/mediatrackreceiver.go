@@ -375,14 +375,15 @@ func (t *MediaTrackReceiver) ClearReceiver(mime mime.MimeType, isExpectedToResum
 func (t *MediaTrackReceiver) ClearAllReceivers(isExpectedToResume bool) {
 	t.params.Logger.Debugw("clearing all receivers", "isExpectedToResume", isExpectedToResume)
 	t.lock.Lock()
-	receivers := t.receivers
 	t.receivers = nil
 
 	t.isExpectedToResume = isExpectedToResume
 	t.lock.Unlock()
 
-	for _, r := range receivers {
-		t.removeAllSubscribersForMime(r.Mime(), isExpectedToResume)
+	// RED primary subscribers negotiate Opus, so their downtrack mime differs
+	// from the RED receiver. Clearing the publication must remove every subscriber.
+	for _, subscriberID := range t.MediaTrackSubscriptions.GetAllSubscribers() {
+		t.RemoveSubscriber(subscriberID, isExpectedToResume)
 	}
 }
 

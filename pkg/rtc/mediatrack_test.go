@@ -17,16 +17,21 @@ package rtc
 import (
 	"fmt"
 	"testing"
+	"time"
 
+	"github.com/pion/webrtc/v4"
 	"github.com/stretchr/testify/require"
 
+	"github.com/livekit/livekit-server/pkg/rtc/types"
+	"github.com/livekit/livekit-server/pkg/sfu"
 	"github.com/livekit/mediatransportutil/pkg/codec"
+	"github.com/livekit/protocol/codecs"
 	"github.com/livekit/protocol/codecs/mime"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 
-	"github.com/livekit/livekit-server/pkg/rtc/types"
-	"github.com/livekit/livekit-server/pkg/sfu"
+	"github.com/livekit/livekit-server/pkg/routing/routingfakes"
+	"github.com/livekit/livekit-server/pkg/rtc/types/typesfakes"
 	"github.com/livekit/livekit-server/pkg/sfu/sfufakes"
 )
 
@@ -435,4 +440,219 @@ func TestUpdateVideoSize(t *testing.T) {
 
 		require.Equal(t, uint32(960), mt.ToProto().Codecs[0].Layers[0].Width)
 	})
+}
+
+func TestClearAllReceiversClosesPrimaryREDSubscribers(t *testing.T) {
+	receiver := &sfufakes.FakeTrackReceiver{}
+	receiver.TrackIDReturns("track")
+	down, err := sfu.NewDownTrack(sfu.DownTrackParams{Codecs: []webrtc.RTPCodecParameters{codecs.OpusCodecParameters}, Receiver: receiver, Logger: logger.GetLogger(), Listener: &sfufakes.FakeDownTrackListener{}})
+	require.NoError(t, err)
+	defer down.CloseWithFlush(false, true)
+	require.Equal(t, mime.MimeTypeOpus, down.Mime())
+	red := &sfufakes.FakeTrackReceiver{}
+	red.MimeReturns(mime.MimeTypeRED)
+	st := &typesfakes.FakeSubscribedTrack{}
+	st.DownTrackReturns(down)
+	subscriptions := NewMediaTrackSubscriptions(MediaTrackSubscriptionsParams{Logger: logger.GetLogger()})
+	subscriptions.subscribedTracks["subscriber"] = st
+	media := &MediaTrackReceiver{params: MediaTrackReceiverParams{Logger: logger.GetLogger()}, receivers: []*simulcastReceiver{{TrackReceiver: red}}, MediaTrackSubscriptions: subscriptions}
+	media.ClearAllReceivers(true)
+	require.True(t, down.IsClosed(), "Opus primary downtrack was skipped when clearing RED receiver")
+	require.Equal(t, 1, receiver.DeleteDownTrackCallCount())
+}
+
+// unboundAudioTrack carries a codec that its receiver negotiated, so it passes the codec
+// check, but it cannot bind: the buffer factory has no buffer for its SSRC.
+type unboundAudioTrack struct {
+	codec webrtc.RTPCodecParameters
+}
+
+func newUnboundAudioTrack(t *testing.T, receiver *webrtc.RTPReceiver) unboundAudioTrack {
+	for _, c := range receiver.GetParameters().Codecs {
+		if mime.IsMimeTypeStringOpus(c.MimeType) {
+			return unboundAudioTrack{codec: c}
+		}
+	}
+	t.Fatal("opus is not negotiated on the receiver")
+	return unboundAudioTrack{}
+}
+
+func (unboundAudioTrack) ID() string { return "cid" }
+
+func (unboundAudioTrack) RID() string { return "" }
+
+func (unboundAudioTrack) Msid() string { return "stream cid" }
+
+func (unboundAudioTrack) SSRC() webrtc.SSRC { return 1 }
+
+func (unboundAudioTrack) RtxSSRC() webrtc.SSRC { return 0 }
+
+func (unboundAudioTrack) StreamID() string { return "stream" }
+
+func (unboundAudioTrack) Kind() webrtc.RTPCodecType { return webrtc.RTPCodecTypeAudio }
+
+func (u unboundAudioTrack) Codec() webrtc.RTPCodecParameters { return u.codec }
+
+func (unboundAudioTrack) RTCTrack() *webrtc.TrackRemote { return nil }
+
+func TestFailedMediaBindDoesNotAnnounceTrack(t *testing.T) {
+	p := newParticipantForTestWithOpts("publisher", &participantOpts{protocolVersion: types.CurrentProtocol})
+	defer p.Close(false, types.ParticipantCloseReasonNone, false)
+	transceiver := addRecvonlyAudioTransceiver(t, p)
+	p.AddTrack(&livekit.AddTrackRequest{Cid: "cid", Type: livekit.TrackType_AUDIO})
+	sid := p.pendingTracks["cid"].trackInfos[0].Sid
+
+	track, isNew, added, _ := p.mediaTrackReceived(newUnboundAudioTrack(t, transceiver.Receiver()), transceiver.Receiver())
+	require.Nil(t, track)
+	require.False(t, isNew)
+	require.False(t, added)
+	require.Zero(t, p.params.ParticipantListener.(*typesfakes.FakeLocalParticipantListener).OnTrackPublishedCallCount())
+	require.Empty(t, p.GetPublishedTracks())
+	require.Empty(t, p.pendingPublishingTracks)
+
+	// the publisher was told the track was published, so it must be told that it is removed
+	sink := p.params.Sink.(*routingfakes.FakeMessageSink)
+	var unpublished bool
+	for i := range sink.WriteMessageCallCount() {
+		res := sink.WriteMessageArgsForCall(i).(*livekit.SignalResponse)
+		if u, ok := res.Message.(*livekit.SignalResponse_TrackUnpublished); ok && u.TrackUnpublished.TrackSid == sid {
+			unpublished = true
+		}
+	}
+	require.True(t, unpublished, "publisher not told that the track was removed")
+}
+
+func TestFailedMediaBindUnpublishesBeforeQueuedReplacement(t *testing.T) {
+	p := newParticipantForTestWithOpts("publisher", &participantOpts{protocolVersion: types.CurrentProtocol})
+	defer p.Close(false, types.ParticipantCloseReasonNone, false)
+	transceiver := addRecvonlyAudioTransceiver(t, p)
+	p.AddTrack(&livekit.AddTrackRequest{Cid: "cid", Type: livekit.TrackType_AUDIO, Name: "first"})
+	p.AddTrack(&livekit.AddTrackRequest{Cid: "cid", Type: livekit.TrackType_AUDIO, Name: "replacement"})
+	sid := p.pendingTracks["cid"].trackInfos[0].Sid
+	require.Equal(t, sid, p.pendingTracks["cid"].trackInfos[1].Sid)
+
+	track, _, _, _ := p.mediaTrackReceived(newUnboundAudioTrack(t, transceiver.Receiver()), transceiver.Receiver())
+	require.Nil(t, track)
+
+	sink := p.params.Sink.(*routingfakes.FakeMessageSink)
+	unpublishedAt, replacementAt := -1, -1
+	for i := range sink.WriteMessageCallCount() {
+		res := sink.WriteMessageArgsForCall(i).(*livekit.SignalResponse)
+		if u := res.GetTrackUnpublished(); u != nil && u.TrackSid == sid {
+			unpublishedAt = i
+		}
+		if published := res.GetTrackPublished(); published != nil && published.GetTrack().GetName() == "replacement" {
+			replacementAt = i
+		}
+	}
+	require.GreaterOrEqual(t, unpublishedAt, 0)
+	require.GreaterOrEqual(t, replacementAt, 0)
+	require.Less(t, unpublishedAt, replacementAt, "do not unpublish the SID after acknowledging its replacement")
+}
+
+func addRecvonlyAudioTransceiver(t *testing.T, p *ParticipantImpl) *webrtc.RTPTransceiver {
+	transceiver, err := p.TransportManager.publisher.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly})
+	require.NoError(t, err)
+	require.NoError(t, transceiver.SetMid("0"))
+	return transceiver
+}
+
+func previousSubscriberSdp(t *testing.T) (*webrtc.SessionDescription, *webrtc.SessionDescription) {
+	offerer, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	defer offerer.Close()
+	answerer, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	defer answerer.Close()
+
+	_, err = offerer.CreateDataChannel("_reliable", nil)
+	require.NoError(t, err)
+	offer, err := offerer.CreateOffer(nil)
+	require.NoError(t, err)
+	require.NoError(t, offerer.SetLocalDescription(offer))
+	require.NoError(t, answerer.SetRemoteDescription(offer))
+	answer, err := answerer.CreateAnswer(nil)
+	require.NoError(t, err)
+	return &offer, &answer
+}
+
+func TestFailedMediaBindSendsNoUnmatchedUnpublish(t *testing.T) {
+	p := newParticipantForTest("publisher")
+	defer p.Close(false, types.ParticipantCloseReasonNone, false)
+	transceiver := addRecvonlyAudioTransceiver(t, p)
+	p.AddTrack(&livekit.AddTrackRequest{Cid: "cid", Type: livekit.TrackType_AUDIO})
+
+	track, _, _, _ := p.mediaTrackReceived(newUnboundAudioTrack(t, transceiver.Receiver()), transceiver.Receiver())
+	require.Nil(t, track)
+
+	tl := p.GetTelemetryListener().(*typesfakes.FakeParticipantTelemetryListener)
+	require.Eventually(t, func() bool { return tl.OnTrackUnpublishedCallCount() > 0 }, 2*time.Second, 10*time.Millisecond)
+	require.Zero(t, tl.OnTrackPublishedCallCount())
+	for i := range tl.OnTrackUnpublishedCallCount() {
+		_, _, ti, wasPublished, shouldSendEvent := tl.OnTrackUnpublishedArgsForCall(i)
+		require.False(t, wasPublished, "track_unpublished reported for %s, which was never announced as published", ti.Sid)
+		require.False(t, shouldSendEvent, "track_unpublished event sent for %s, which was never announced as published", ti.Sid)
+	}
+}
+
+func TestFailedMigratedMediaBindClearsPendingTrack(t *testing.T) {
+	p := newParticipantForTest("publisher")
+	defer p.Close(false, types.ParticipantCloseReasonNone, false)
+	transceiver := addRecvonlyAudioTransceiver(t, p)
+
+	const sid = "TR_migrated"
+	prevOffer, prevAnswer := previousSubscriberSdp(t)
+	p.SetMigrateInfo(prevOffer, prevAnswer, []*livekit.TrackPublishedResponse{
+		{Cid: "cid", Track: &livekit.TrackInfo{Sid: sid, Type: livekit.TrackType_AUDIO}},
+	}, nil, nil, nil)
+	require.True(t, p.hasPendingMigratedTrack())
+
+	track, _, _, _ := p.mediaTrackReceived(newUnboundAudioTrack(t, transceiver.Receiver()), transceiver.Receiver())
+	require.Nil(t, track)
+
+	tl := p.GetTelemetryListener().(*typesfakes.FakeParticipantTelemetryListener)
+	require.Eventually(t, func() bool { return tl.OnTrackUnpublishedCallCount() > 0 }, 2*time.Second, 10*time.Millisecond)
+	// the previous node announced the migrated track, so its end is reported, but it was
+	// not counted as published on this node
+	_, _, ti, wasPublished, shouldSendEvent := tl.OnTrackUnpublishedArgsForCall(0)
+	require.Equal(t, sid, ti.Sid)
+	require.False(t, wasPublished)
+	require.True(t, shouldSendEvent)
+
+	for _, ti := range p.ToProto().Tracks {
+		require.NotEqual(t, sid, ti.Sid, "closed migrated track still advertised in participant info")
+	}
+	require.False(t, p.hasPendingMigratedTrack())
+}
+
+func TestConcurrentMediaSubscriberDoesNotCreateDuplicateDownTrack(t *testing.T) {
+	publisherTrack := NewMockTrack(livekit.TrackType_AUDIO, "mic")
+	subscriptions := NewMediaTrackSubscriptions(MediaTrackSubscriptionsParams{MediaTrack: publisherTrack, Logger: logger.GetLogger()})
+	subscriber := NewMockParticipant("sub", types.CurrentProtocol, false, false, &types.NullLocalParticipantListener{})
+	subscriber.GetTelemetryListenerReturns(&typesfakes.FakeParticipantTelemetryListener{})
+	wrapper := NewWrappedReceiver(WrappedReceiverParams{TrackID: publisherTrack.ID(), StreamId: "stream", UpstreamCodecs: []webrtc.RTPCodecParameters{codecs.OpusCodecParameters}, Logger: logger.GetLogger(), DisableRed: true})
+	entered, release := make(chan struct{}), make(chan struct{})
+	subscriber.AddTransceiverFromTrackLocalCalls(func(webrtc.TrackLocal, types.AddTrackParams) (*webrtc.RTPSender, *webrtc.RTPTransceiver, error) {
+		close(entered)
+		<-release
+		return nil, nil, nil
+	})
+	done := make(chan types.SubscribedTrack, 1)
+	go func() {
+		st, err := subscriptions.AddSubscriber(subscriber, wrapper)
+		if err != nil {
+			done <- nil
+		} else {
+			done <- st
+		}
+	}()
+	<-entered
+	_, err := subscriptions.AddSubscriber(subscriber, wrapper)
+	require.ErrorIs(t, err, errAlreadySubscribed)
+	close(release)
+	st := <-done
+	require.NotNil(t, st)
+	require.Equal(t, 1, subscriber.AddTransceiverFromTrackLocalCallCount())
+	st.DownTrack().CloseWithFlush(false, true)
+	require.Empty(t, subscriptions.GetAllSubscribers())
 }

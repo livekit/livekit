@@ -582,7 +582,9 @@ func (w *agentHandlerWorker) HandleUpdateJob(update *livekit.UpdateJobStatus) er
 
 	if agent.JobStatusIsEnded(update.Status) {
 		w.h.mu.Lock()
-		w.h.deregisterJob(livekit.JobID(update.JobId))
+		if w.h.jobToWorker[livekit.JobID(update.JobId)] == w.Worker {
+			w.h.deregisterJob(livekit.JobID(update.JobId))
+		}
 		w.h.mu.Unlock()
 	}
 	return nil

@@ -21,6 +21,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/atomic"
 
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/protocol/livekit"
 )
 
@@ -345,7 +346,7 @@ func recordPubSubStreamStartTime(
 		country,
 		sdk.String(),
 		kind.String(),
-		strconv.Itoa(count),
+		subscribeCountLabel(count),
 	).Observe(float64(d.Milliseconds()))
 }
 
@@ -391,18 +392,25 @@ func RecordTrackSubscribeCancels(numCancels int32) {
 	promTrackSubscribeCounter.WithLabelValues("cancel", "", "").Add(float64(numCancels))
 }
 
-func RecordSessionJoinLatency(protocolVersion int, d time.Duration) {
-	promSessionJoinLatency.WithLabelValues(strconv.Itoa(protocolVersion)).Observe(float64(d.Milliseconds()))
+func RecordSessionJoinLatency(protocolVersion string, d time.Duration) {
+	promSessionJoinLatency.WithLabelValues(protocolVersion).Observe(float64(d.Milliseconds()))
 }
 
-func RecordSessionStartTime(protocolVersion int, warp bool, sdk livekit.ClientInfo_SDK, d time.Duration) {
-	promSessionStartTime.WithLabelValues(strconv.Itoa(protocolVersion), strconv.FormatBool(warp), sdk.String()).Observe(float64(d.Milliseconds()))
+func RecordSessionStartTime(protocolVersion string, warp bool, sdk livekit.ClientInfo_SDK, d time.Duration) {
+	promSessionStartTime.WithLabelValues(protocolVersion, strconv.FormatBool(warp), sdk.String()).Observe(float64(d.Milliseconds()))
 }
 
-func RecordSessionDuration(protocolVersion int, d time.Duration) {
-	promSessionDuration.WithLabelValues(strconv.Itoa(protocolVersion)).Observe(float64(d.Milliseconds()))
+func RecordSessionDuration(protocolVersion string, d time.Duration) {
+	promSessionDuration.WithLabelValues(protocolVersion).Observe(float64(d.Milliseconds()))
 }
 
 func RecordPeerConnectionState(transport livekit.SignalTarget, state string) {
 	promPeerConnection.WithLabelValues(transport.String(), state).Inc()
+}
+
+func subscribeCountLabel(count int) string {
+	if count >= limits.MaxSubscribeCountLabel {
+		return strconv.Itoa(limits.MaxSubscribeCountLabel) + "+"
+	}
+	return strconv.Itoa(max(count, 0))
 }

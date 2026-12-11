@@ -40,6 +40,7 @@ import (
 	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/routing"
 	"github.com/livekit/livekit-server/pkg/rtc"
+	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/telemetry"
 	"github.com/livekit/livekit-server/pkg/telemetry/prometheus"
 	"github.com/livekit/livekit-server/pkg/utils"
@@ -149,19 +150,23 @@ func (s *RTCService) validateInternal(
 		return "", routing.ParticipantInit{}, http.StatusUnauthorized, rtc.ErrPermissionDenied
 	}
 
+	// Clients send connect parameters in the URL; WebSocket upgrades carry no
+	// body.
+	query := r.URL.Query()
+
 	var params ValidateConnectRequestParams
 	useSinglePeerConnection := false
 	joinRequest := &livekit.JoinRequest{}
 
-	wrappedJoinRequestBase64 := r.FormValue("join_request")
+	wrappedJoinRequestBase64 := query.Get("join_request")
 	if wrappedJoinRequestBase64 == "" {
 		if needsJoinRequest {
 			return "", routing.ParticipantInit{}, http.StatusBadRequest, errors.New("join_request is required")
 		}
 
-		params.publish = r.FormValue("publish")
+		params.publish = query.Get("publish")
 
-		attributesStrParam := r.FormValue("attributes")
+		attributesStrParam := query.Get("attributes")
 		if attributesStrParam != "" {
 			attrs, err := decodeAttributes(attributesStrParam)
 			if err != nil {
@@ -179,7 +184,7 @@ func (s *RTCService) validateInternal(
 			return "", routing.ParticipantInit{}, http.StatusBadRequest, errors.New("cannot base64 decode wrapped join request")
 		} else {
 			wrappedJoinRequest := &livekit.WrappedJoinRequest{}
-			if err := proto.Unmarshal(wrappedProtoBytes, wrappedJoinRequest); err != nil {
+			if err := utils.UnmarshalProtoBounded(wrappedProtoBytes, wrappedJoinRequest, http.DefaultMaxHeaderBytes); err != nil {
 				return "", routing.ParticipantInit{}, http.StatusBadRequest, errors.New("cannot unmarshal wrapped join request")
 			}
 
@@ -188,7 +193,7 @@ func (s *RTCService) validateInternal(
 				if len(wrappedJoinRequest.JoinRequest) > http.DefaultMaxHeaderBytes {
 					return "", routing.ParticipantInit{}, http.StatusBadRequest, errJoinRequestTooLarge
 				}
-				if err := proto.Unmarshal(wrappedJoinRequest.JoinRequest, joinRequest); err != nil {
+				if err := utils.UnmarshalProtoBounded(wrappedJoinRequest.JoinRequest, joinRequest, http.DefaultMaxHeaderBytes); err != nil {
 					return "", routing.ParticipantInit{}, http.StatusBadRequest, errors.New("cannot unmarshal join request")
 				}
 
@@ -204,7 +209,7 @@ func (s *RTCService) validateInternal(
 					return "", routing.ParticipantInit{}, http.StatusBadRequest, err
 				}
 
-				if err := proto.Unmarshal(protoBytes, joinRequest); err != nil {
+				if err := utils.UnmarshalProtoBounded(protoBytes, joinRequest, http.DefaultMaxHeaderBytes); err != nil {
 					return "", routing.ParticipantInit{}, http.StatusBadRequest, errors.New("cannot unmarshal join request")
 				}
 			}
@@ -238,34 +243,34 @@ func (s *RTCService) validateInternal(
 	}
 
 	if wrappedJoinRequestBase64 == "" {
-		pi.Reconnect = boolValue(r.FormValue("reconnect"))
+		pi.Reconnect = boolValue(query.Get("reconnect"))
 		pi.Client = ParseClientInfo(r)
 
 		pi.AutoSubscribe = true
-		if autoSubscribeParam := r.FormValue("auto_subscribe"); autoSubscribeParam != "" {
+		if autoSubscribeParam := query.Get("auto_subscribe"); autoSubscribeParam != "" {
 			pi.AutoSubscribe = boolValue(autoSubscribeParam)
 		}
 
-		if autoSubscribeDataTrackParam := r.FormValue("auto_subscribe_data_track"); autoSubscribeDataTrackParam != "" {
+		if autoSubscribeDataTrackParam := query.Get("auto_subscribe_data_track"); autoSubscribeDataTrackParam != "" {
 			autoSubscribeDataTrack := boolValue(autoSubscribeDataTrackParam)
 			pi.AutoSubscribeDataTrack = &autoSubscribeDataTrack
 		}
 
-		pi.AdaptiveStream = boolValue(r.FormValue("adaptive_stream"))
-		pi.DisableICELite = boolValue(r.FormValue("disable_ice_lite"))
-		if cp, ok := livekit.CandidateProtocol_value[strings.ToUpper(r.FormValue("candidate_protocol"))]; ok {
+		pi.AdaptiveStream = boolValue(query.Get("adaptive_stream"))
+		pi.DisableICELite = boolValue(query.Get("disable_ice_lite"))
+		if cp, ok := livekit.CandidateProtocol_value[strings.ToUpper(query.Get("candidate_protocol"))]; ok {
 			pi.CandidateProtocol = livekit.CandidateProtocol(cp)
 		}
 
-		reconnectReason, _ := strconv.Atoi(r.FormValue("reconnect_reason")) // 0 means unknown reason
+		reconnectReason, _ := strconv.Atoi(query.Get("reconnect_reason")) // 0 means unknown reason
 		pi.ReconnectReason = livekit.ReconnectReason(reconnectReason)
-		pi.LastPongTimestamp, _ = strconv.ParseInt(r.FormValue("last_pong_timestamp"), 10, 64) // 0 means not known
+		pi.LastPongTimestamp, _ = strconv.ParseInt(query.Get("last_pong_timestamp"), 10, 64) // 0 means not known
 
 		if pi.Reconnect {
-			pi.ID = livekit.ParticipantID(r.FormValue("sid"))
+			pi.ID = livekit.ParticipantID(query.Get("sid"))
 		}
 
-		if subscriberAllowPauseParam := r.FormValue("subscriber_allow_pause"); subscriberAllowPauseParam != "" {
+		if subscriberAllowPauseParam := query.Get("subscriber_allow_pause"); subscriberAllowPauseParam != "" {
 			subscriberAllowPause := boolValue(subscriberAllowPauseParam)
 			pi.SubscriberAllowPause = &subscriberAllowPause
 		}
@@ -526,7 +531,7 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 
 	prometheus.IncrementParticipantJoin(1)
 	joinDuration = time.Since(startedAt)
-	prometheus.RecordSessionJoinLatency(int(pi.Client.GetProtocol()), joinDuration)
+	prometheus.RecordSessionJoinLatency(types.ProtocolVersion(pi.Client.GetProtocol()).MetricLabel(), joinDuration)
 
 	pLogger.Debugw(
 		"new client WS connected",

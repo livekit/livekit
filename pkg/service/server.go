@@ -196,6 +196,7 @@ func NewLivekitServer(conf *config.Config,
 		wtMux.Handle("/agent", agentWTService)
 
 		s.webtransportServer = NewWebTransportServer(tlsConf)
+		s.webtransportServer.ConfigureReceiveWindows(conf.Agents.Endpoints.MaxStreams)
 		s.webtransportServer.H3.Handler = NewWebTransportHandler(keyProvider, tokenRevocationStore, s.webtransportServer, wtMux)
 	}
 
@@ -508,6 +509,8 @@ func NewHTTPHandler(conf *config.Config, keyProvider auth.KeyProvider, tokenRevo
 		agentMiddlewares = append(agentMiddlewares, authMiddleware)
 	}
 
+	// after the body limiter, which bounds what the guard reads
+	apiMiddlewares = append(apiMiddlewares, newAPIDecodeGuard(conf.Limit.MaxAPIRequestBodySize))
 	api := configureMiddlewares(apiHandler, apiMiddlewares...)
 	var dispatch http.Handler = api
 	if agentFront != nil {
