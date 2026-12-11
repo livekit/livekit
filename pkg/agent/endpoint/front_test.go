@@ -3,7 +3,10 @@
 package endpoint
 
 import (
+	"bufio"
 	"context"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -12,7 +15,9 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/urfave/negroni/v3"
 
+	"github.com/livekit/livekit-server/pkg/agent/endpoint/wire"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 )
@@ -410,4 +415,178 @@ func TestMergeWorkerHeaders(t *testing.T) {
 	require.Equal(t, []string{"a=1", "b=2"}, dst.Values("Set-Cookie"))
 	require.Equal(t, []string{"</a>; rel=preload", "</b>; rel=preload"}, dst.Values("Link"))
 	require.Equal(t, []string{"Origin"}, sharedVary, "a slice the middleware shares must not be written through")
+}
+
+func TestContinuePrecedesWorkerInformationalResponse(t *testing.T) {
+	for _, expect := range []string{"100-continue", "100-continue x"} {
+		t.Run(expect, func(t *testing.T) {
+			script := func(r io.Reader, w *workerSide) {
+				defer w.Close()
+				if _, err := wire.ReadPreamble(r); err != nil {
+					return
+				}
+				req, err := http.ReadRequest(bufio.NewReader(r))
+				if err != nil {
+					return
+				}
+				w.WriteString("HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n")
+				_, _ = io.Copy(io.Discard, req.Body)
+				w.WriteString("HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\nok")
+			}
+			scope := NewScope(logger.GetLogger())
+			registry := NewRegistry()
+			manifest, err := ParseManifest([]*livekit.AgentHttp_AgentEndpoint{{Path: "/stream", Methods: []string{"POST"}, Public: true}})
+			require.NoError(t, err)
+			registry.Register(scope, NewRegistration(RegistrationParams{WorkerID: "w", Manifest: manifest, Session: &scriptedSession{script: script}}))
+			front := NewFront(FrontParams{ResolveAccess: grantedTo(scope), Logger: logger.GetLogger()})
+			middleware := negroni.New()
+			middleware.UseHandler(front)
+			ts := httptest.NewServer(middleware)
+			t.Cleanup(ts.Close)
+			u, err := url.Parse(ts.URL)
+			require.NoError(t, err)
+			c, err := net.Dial("tcp", u.Host)
+			require.NoError(t, err)
+			defer c.Close()
+			require.NoError(t, c.SetDeadline(time.Now().Add(3*time.Second)))
+			_, err = io.WriteString(c, "POST "+PathPrefix+"a/d/stream HTTP/1.1\r\nHost: test\r\nExpect: "+expect+"\r\nContent-Length: 4\r\n\r\n")
+			require.NoError(t, err)
+			br := bufio.NewReader(c)
+			first, err := http.ReadResponse(br, nil)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusContinue, first.StatusCode)
+			_, err = io.WriteString(c, "body")
+			require.NoError(t, err)
+			hints, err := http.ReadResponse(br, nil)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusEarlyHints, hints.StatusCode)
+			final, err := http.ReadResponse(br, nil)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusNotFound, final.StatusCode)
+			body, err := io.ReadAll(final.Body)
+			require.NoError(t, err)
+			require.Equal(t, "ok", string(body))
+		})
+	}
+}
+
+func TestForwardedForPreservesAllHeaderLines(t *testing.T) {
+	a := &attempt{req: httptest.NewRequest(http.MethodGet, "/", nil)}
+	a.req.RemoteAddr = "192.0.2.3:1234"
+	a.req.Header["X-Forwarded-For"] = []string{"192.0.2.1", "192.0.2.2"}
+	require.Equal(t, "192.0.2.1, 192.0.2.2, 192.0.2.3", a.requestHeader().Get("X-Forwarded-For"))
+}
+
+func TestEndpointPathRejectsInvalidUTF8(t *testing.T) {
+	for _, s := range []string{"/agents/a/d/%ff", "/agents/%ff/d/x", "/agents/a/%ff/x"} {
+		u, err := url.Parse(s)
+		require.NoError(t, err)
+		_, err = splitEndpointPath(u)
+		require.ErrorIs(t, err, errMalformedPath)
+	}
+}
+
+func TestAnonymousUnicodePathCannotMatchAdjacentPublicParams(t *testing.T) {
+	scope := NewScope(logger.GetLogger())
+	reg := NewRegistry()
+	manifest, err := ParseManifest([]*livekit.AgentHttp_AgentEndpoint{
+		{Path: "/files/{a}{b}", Methods: []string{"GET"}, Public: true},
+		{Path: "/files/{id}", Methods: []string{"GET"}},
+	})
+	require.NoError(t, err)
+	reg.Register(scope, NewRegistration(RegistrationParams{WorkerID: "w", Manifest: manifest, Session: &fakeSession{}}))
+	f := NewFront(FrontParams{ResolveAccess: resolveTo(Access{Scope: scope, Level: AccessNone}), Logger: logger.GetLogger()})
+	require.Equal(t, http.StatusUnauthorized, serveFront(f, "/files/%C3%A9").Code)
+	require.Equal(t, http.StatusServiceUnavailable, serveFront(f, "/files/ab").Code, "a legitimate public match reaches worker selection")
+}
+
+type deadlineSession struct {
+	fakeSession
+	remaining time.Duration
+}
+
+func (s *deadlineSession) OpenStream(ctx context.Context) (Stream, error) {
+	d, ok := ctx.Deadline()
+	if ok {
+		s.remaining = time.Until(d)
+	}
+	return nil, ErrNoSession
+}
+
+func TestWorkerStreamAdmissionHasADeadline(t *testing.T) {
+	s := &deadlineSession{}
+	reg := NewRegistration(RegistrationParams{WorkerID: "w", Session: s})
+	f := NewFront(FrontParams{Logger: logger.GetLogger()})
+	a := &attempt{req: httptest.NewRequest(http.MethodPost, "/", strings.NewReader("body"))}
+	require.Equal(t, bridgeRetry, f.bridge(httptest.NewRecorder(), a, reg))
+	require.Greater(t, s.remaining, time.Duration(0))
+	require.LessOrEqual(t, s.remaining, workerStreamTimeout)
+}
+
+type deadlineResponseWriter struct {
+	*httptest.ResponseRecorder
+	deadline      time.Time
+	unbounded     bool
+	informational []int
+}
+
+func (w *deadlineResponseWriter) SetWriteDeadline(d time.Time) error { w.deadline = d; return nil }
+
+func (w *deadlineResponseWriter) WriteHeader(status int) {
+	if status >= 100 && status < 200 && status != http.StatusSwitchingProtocols {
+		w.informational = append(w.informational, status)
+		if w.deadline.IsZero() {
+			w.unbounded = true
+		}
+		return
+	}
+	w.ResponseRecorder.WriteHeader(status)
+}
+
+func (w *deadlineResponseWriter) Write(p []byte) (int, error) {
+	if w.deadline.IsZero() {
+		w.unbounded = true
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestClientResponseWritesHaveIdleDeadlines(t *testing.T) {
+	scope := NewScope(logger.GetLogger())
+	reg := NewRegistry()
+	m, err := ParseManifest([]*livekit.AgentHttp_AgentEndpoint{{Path: "/stream", Methods: []string{"GET"}, Public: true}})
+	require.NoError(t, err)
+	session := &scriptedSession{script: func(r io.Reader, w *workerSide) {
+		defer w.Close()
+		drainRequest(r)
+		w.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+	}}
+	reg.Register(scope, NewRegistration(RegistrationParams{WorkerID: "w", Manifest: m, Session: session}))
+	f := NewFront(FrontParams{ResolveAccess: grantedTo(scope), Logger: logger.GetLogger()})
+	w := &deadlineResponseWriter{ResponseRecorder: httptest.NewRecorder()}
+	f.ServeHTTP(w, httptest.NewRequest(http.MethodGet, PathPrefix+"a/d/stream", nil))
+	require.Equal(t, "ok", w.Body.String())
+	require.False(t, w.unbounded, "every potentially blocking client write must be deadlined")
+	require.True(t, w.deadline.IsZero(), "clear deadlines so idle SSE does not expire")
+}
+
+func TestInformationalClientWritesHaveIdleDeadlines(t *testing.T) {
+	scope := NewScope(logger.GetLogger())
+	registry := NewRegistry()
+	manifest, err := ParseManifest([]*livekit.AgentHttp_AgentEndpoint{{Path: "/stream", Methods: []string{"POST"}, Public: true}})
+	require.NoError(t, err)
+	session := &scriptedSession{script: func(r io.Reader, w *workerSide) {
+		defer w.Close()
+		drainRequest(r)
+		w.WriteString("HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+	}}
+	registry.Register(scope, NewRegistration(RegistrationParams{WorkerID: "w", Manifest: manifest, Session: session}))
+	front := NewFront(FrontParams{ResolveAccess: grantedTo(scope), Logger: logger.GetLogger()})
+	req := httptest.NewRequest(http.MethodPost, PathPrefix+"a/d/stream", strings.NewReader("body"))
+	req.Header.Set("Expect", "100-continue")
+	w := &deadlineResponseWriter{ResponseRecorder: httptest.NewRecorder()}
+	front.ServeHTTP(w, req)
+	require.Equal(t, []int{http.StatusContinue, http.StatusEarlyHints}, w.informational)
+	require.Equal(t, "ok", w.Body.String())
+	require.False(t, w.unbounded, "initial and relayed informational responses must have write deadlines")
+	require.True(t, w.deadline.IsZero(), "clear deadlines so idle SSE does not expire")
 }

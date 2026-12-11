@@ -29,7 +29,7 @@ import (
 
 	"github.com/jxskiss/base62"
 	"github.com/pion/sdp/v3"
-	"github.com/pion/stun/v3"
+	"github.com/pion/stun/v4"
 	"github.com/pion/turn/v5"
 	"github.com/pion/webrtc/v4"
 	"github.com/stretchr/testify/require"
@@ -115,7 +115,7 @@ func TestClientConnectDuplicate(t *testing.T) {
 			waitUntilConnected(t, c1, c2)
 
 			opts := &testclient.Options{
-				Publish: "duplicate_connection",
+				AutoSubscribe: false,
 			}
 			testutils.WithTimeout(t, func() string {
 				if len(c2.SubscribedTracks()) == 0 {
@@ -126,7 +126,7 @@ func TestClientConnectDuplicate(t *testing.T) {
 					return "c2 didn't subscribe to both tracks from c1"
 				}
 
-				// participant ID can be appended with '#..' . but should contain orig id as prefix
+				// Stream IDs retain the publishing participant's ID.
 				tr1 := c2.SubscribedTracks()[c1.ID()][0]
 				participantId1, _ := rtc.UnpackStreamID(tr1.StreamID())
 				require.Equal(t, c1.ID(), participantId1)
@@ -136,7 +136,8 @@ func TestClientConnectDuplicate(t *testing.T) {
 				return ""
 			})
 
-			c1Dup := createRTCClientWithToken(token, defaultServerPort, testRTCServicePath, opts)
+			duplicateToken := joinTokenWithGrant("c1#duplicate_connection", grant)
+			c1Dup := createRTCClientWithToken(duplicateToken, defaultServerPort, testRTCServicePath, opts)
 
 			waitUntilConnected(t, c1Dup)
 
@@ -599,6 +600,45 @@ func TestSingleNodeUpdateParticipant(t *testing.T) {
 	})
 }
 
+// each patch fits the attribute limits, but the merged attributes do not
+func TestSingleNodeUpdateParticipantMergedAttributesLimit(t *testing.T) {
+	if testing.Short() {
+		t.SkipNow()
+		return
+	}
+	_, finish := setupSingleNodeTestWithConfig("TestSingleNodeUpdateParticipantMergedAttributesLimit", func(conf *config.Config) {
+		conf.Limit.MaxAttributesSize = 5
+		// the join sets lk.rtc.joinRequestTime to a 13 digit time, leave room for one more 7 byte attribute
+		conf.Limit.MaxLKAttributesSize = uint32(len(livekit.AttrRTCJoinRequestTime) + 13 + 10)
+	})
+	defer finish()
+
+	c := createRTCClient("c", defaultServerPort, testRTCServicePathv1, nil)
+	waitUntilConnected(t, c)
+	defer stopClients(c)
+
+	adminCtx := contextWithToken(adminRoomToken(testRoom))
+	update := func(attributes map[string]string) error {
+		_, err := roomClient.UpdateParticipant(adminCtx, &livekit.UpdateParticipantRequest{
+			Room:       testRoom,
+			Identity:   "c",
+			Attributes: attributes,
+		})
+		return err
+	}
+	requireInvalidArgument := func(err error) {
+		var twErr twirp.Error
+		require.True(t, errors.As(err, &twErr), "error: %v", err)
+		require.Equal(t, twirp.InvalidArgument, twErr.Code())
+	}
+
+	require.NoError(t, update(map[string]string{"a": "vv"}))
+	requireInvalidArgument(update(map[string]string{"b": "vv"}))
+
+	require.NoError(t, update(map[string]string{"lk.a": "vvv"}))
+	requireInvalidArgument(update(map[string]string{"lk.b": "vvv"}))
+}
+
 // Ensure that CORS headers are returned
 func TestSingleNodeCORS(t *testing.T) {
 	if testing.Short() {
@@ -822,6 +862,53 @@ func TestSingleNodeUpdateSubscriptionPermissions(t *testing.T) {
 	}
 }
 
+func TestSingleNodeAttributesMergedLimit(t *testing.T) {
+	if testing.Short() {
+		t.SkipNow()
+		return
+	}
+	_, finish := setupSingleNodeTestWithConfig("TestSingleNodeAttributesMergedLimit", func(conf *config.Config) {
+		conf.Limit.MaxAttributesSize = 128
+	})
+	defer finish()
+
+	c := createRTCClient("attributes-limit", defaultServerPort, testRTCServicePaths[0], nil)
+	defer c.Stop()
+	waitUntilConnected(t, c)
+	ctx := contextWithToken(adminRoomToken(testRoom))
+	value := strings.Repeat("x", 64)
+	_, err := roomClient.UpdateParticipant(ctx, &livekit.UpdateParticipantRequest{
+		Room: testRoom, Identity: "attributes-limit", Name: "original", Metadata: "original",
+		Attributes: map[string]string{"first": value},
+	})
+	require.NoError(t, err)
+
+	_, err = roomClient.UpdateParticipant(ctx, &livekit.UpdateParticipantRequest{
+		Room: testRoom, Identity: "attributes-limit", Name: "changed", Metadata: "changed",
+		Attributes: map[string]string{"second": value},
+	})
+	var twErr twirp.Error
+	require.ErrorAs(t, err, &twErr)
+	require.Equal(t, twirp.InvalidArgument, twErr.Code())
+
+	info, err := roomClient.GetParticipant(ctx, &livekit.RoomParticipantIdentity{
+		Room: testRoom, Identity: "attributes-limit",
+	})
+	require.NoError(t, err)
+	require.Equal(t, "original", info.Name)
+	require.Equal(t, "original", info.Metadata)
+	require.Equal(t, value, info.Attributes["first"])
+	require.NotContains(t, info.Attributes, "second")
+
+	info, err = roomClient.UpdateParticipant(ctx, &livekit.UpdateParticipantRequest{
+		Room: testRoom, Identity: "attributes-limit",
+		Attributes: map[string]string{"first": "", "second": value},
+	})
+	require.NoError(t, err)
+	require.NotContains(t, info.Attributes, "first")
+	require.Equal(t, value, info.Attributes["second"])
+}
+
 func TestSingleNodeAttributes(t *testing.T) {
 	if testing.Short() {
 		t.SkipNow()
@@ -864,6 +951,7 @@ func TestSingleNodeAttributes(t *testing.T) {
 				if pubRemote == nil {
 					return "could not find remote publisher"
 				}
+				// the server-set join request time is not sent to clients
 				attrs := pubRemote.Attributes
 				if !reflect.DeepEqual(attrs, map[string]string{
 					"a": "0",
@@ -1088,8 +1176,8 @@ func TestDataPublishSlowSubscriber(t *testing.T) {
 		t.Run(fmt.Sprintf("testRTCServicePath=%s", testRTCServicePath.String()), func(t *testing.T) {
 			pub := createRTCClient("pub", defaultServerPort, testRTCServicePath, nil)
 			fastSub := createRTCClient("fastSub", defaultServerPort, testRTCServicePath, nil)
-			slowSubNotDrop := createRTCClient("slowSubNotDrop", defaultServerPort, testRTCServicePath, nil)
-			slowSubDrop := createRTCClient("slowSubDrop", defaultServerPort, testRTCServicePath, nil)
+			slowSubNotDrop := createRTCClient("slowSubNotDrop", defaultServerPort, testRTCServicePath, &testclient.Options{DatachannelMaxReceiverBufferSize: 1500})
+			slowSubDrop := createRTCClient("slowSubDrop", defaultServerPort, testRTCServicePath, &testclient.Options{DatachannelMaxReceiverBufferSize: 1500})
 			waitUntilConnected(t, pub, fastSub, slowSubDrop, slowSubNotDrop)
 			defer func() {
 				pub.Stop()
@@ -1541,12 +1629,10 @@ func TestTurnAuthFailure(t *testing.T) {
 			_, allocErr := client.Allocate()
 			require.Error(t, allocErr)
 
-			// pion's TURN server replies with 400 Bad Request for any
-			// authenticated-allocate failure (unknown user or integrity check
-			// mismatch); the initial unauthenticated probe is what returns 401.
+			// pion's TURN server replies with 401 Unauthorized for any authenticated-allocate failure (unknown user or integrity mismatch)
 			var turnErr *stun.TurnError
 			require.ErrorAs(t, allocErr, &turnErr)
-			require.Equal(t, stun.CodeBadRequest, turnErr.ErrorCodeAttr.Code)
+			require.Equal(t, stun.CodeUnauthorized, turnErr.ErrorCodeAttr.Code)
 		})
 	}
 }
@@ -1655,6 +1741,9 @@ func TestSingleNodeDataBlob(t *testing.T) {
 			pub := createRTCClient("pub", defaultServerPort, testRTCServicePath, &testclient.Options{
 				AutoSubscribe:             true,
 				SignalResponseInterceptor: pubCapture.interceptor(),
+				TokenCustomizer: func(_ *auth.AccessToken, grants *auth.VideoGrant) {
+					grants.SetCanUpdateOwnMetadata(true)
+				},
 			})
 			sub := createRTCClient("sub", defaultServerPort, testRTCServicePath, &testclient.Options{
 				AutoSubscribe:             true,

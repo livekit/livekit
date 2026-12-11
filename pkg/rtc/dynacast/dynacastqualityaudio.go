@@ -34,6 +34,11 @@ type dynacastQualityAudioParams struct {
 type dynacastQualityAudio struct {
 	params dynacastQualityAudioParams
 
+	// serializes computing enabled with delivering it, so concurrent subscriber updates
+	// reach the listener in the order they were computed. Never taken while holding the
+	// manager lock, which the listener takes.
+	notifyLock sync.Mutex
+
 	// quality level enable/disable
 	lock                  sync.RWMutex
 	initialized           bool
@@ -145,6 +150,12 @@ func (d *dynacastQualityAudio) reset() {
 }
 
 func (d *dynacastQualityAudio) updateQualityChange(force bool) {
+	// held across computing the value and delivering it, so the listener receives values in
+	// the order they were computed and ends on the latest one, which the unchanged-enabled
+	// check below relies on
+	d.notifyLock.Lock()
+	defer d.notifyLock.Unlock()
+
 	d.lock.Lock()
 	enabled := len(d.subscriberEnables) != 0 || len(d.subscriberNodeEnables) != 0
 	if enabled == d.enabled && d.initialized && !force {

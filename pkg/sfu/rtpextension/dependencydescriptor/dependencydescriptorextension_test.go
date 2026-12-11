@@ -110,6 +110,23 @@ func TestDependencyDescriptorUnmarshalIntoStorage(t *testing.T) {
 	}
 }
 
+func TestDependencyDescriptorMarshalMissingChainDiffs(t *testing.T) {
+	structure := newDependencyDescriptorMarshalFixture(t).Structure
+	require.Positive(t, structure.NumChains)
+
+	// chain diffs parsed against a structure with fewer chains
+	custom := structure.Templates[0].Clone()
+	custom.ChainDiffs = custom.ChainDiffs[:structure.NumChains-1]
+
+	require.NotPanics(t, func() {
+		_, err := (&DependencyDescriptorExtension{
+			Descriptor: &DependencyDescriptor{FrameNumber: 7, FrameDependencies: custom},
+			Structure:  structure,
+		}).Marshal()
+		require.Error(t, err)
+	})
+}
+
 // a caller may hand Unmarshal a descriptor that still points at one of the structure's templates,
 // custom fields of the packet must not change that template
 func TestDependencyDescriptorUnmarshalDoesNotWriteIntoTemplate(t *testing.T) {
@@ -141,4 +158,61 @@ func TestDependencyDescriptorUnmarshalDoesNotWriteIntoTemplate(t *testing.T) {
 	require.Equal(t, custom.FrameDiffs, parsed.FrameDependencies.FrameDiffs)
 	require.NotSame(t, template, parsed.FrameDependencies)
 	require.Equal(t, want, template.FrameDiffs)
+}
+
+// the best template is chosen from those with the frame's spatial and temporal id.
+func TestDependencyDescriptorMarshalTemplateOfFrameLayer(t *testing.T) {
+	all := []DecodeTargetIndication{DecodeTargetSwitch, DecodeTargetSwitch}
+	upper := []DecodeTargetIndication{DecodeTargetNotPresent, DecodeTargetSwitch}
+	structure := &FrameDependencyStructure{
+		NumDecodeTargets: 2,
+		Templates: []*FrameDependencyTemplate{
+			{SpatialId: 0, TemporalId: 0, DecodeTargetIndications: all},
+			{SpatialId: 0, TemporalId: 1, DecodeTargetIndications: all, FrameDiffs: []int{1}},
+			{SpatialId: 1, TemporalId: 0, DecodeTargetIndications: upper, FrameDiffs: []int{1}},
+			{SpatialId: 1, TemporalId: 0, DecodeTargetIndications: upper, FrameDiffs: []int{2}},
+		},
+	}
+
+	for _, frame := range []*FrameDependencyTemplate{
+		// only the S0T1 template matches
+		{SpatialId: 0, TemporalId: 0, DecodeTargetIndications: all, FrameDiffs: []int{1}},
+		// only the S1T0 template matches
+		{SpatialId: 0, TemporalId: 1, DecodeTargetIndications: upper, FrameDiffs: []int{1}},
+	} {
+		buf, err := (&DependencyDescriptorExtension{
+			Descriptor: &DependencyDescriptor{FrameDependencies: frame},
+			Structure:  structure,
+		}).Marshal()
+		require.NoError(t, err)
+
+		var parsed DependencyDescriptor
+		_, err = (&DependencyDescriptorExtension{Structure: structure, Descriptor: &parsed}).Unmarshal(buf)
+		require.NoError(t, err)
+		require.Equal(t, frame.SpatialId, parsed.FrameDependencies.SpatialId)
+		require.Equal(t, frame.TemporalId, parsed.FrameDependencies.TemporalId)
+	}
+
+	// the last layer's second template matches, so only the mandatory fields are written
+	buf, err := (&DependencyDescriptorExtension{
+		Descriptor: &DependencyDescriptor{FrameDependencies: &FrameDependencyTemplate{SpatialId: 1, TemporalId: 0, DecodeTargetIndications: upper, FrameDiffs: []int{2}}},
+		Structure:  structure,
+	}).Marshal()
+	require.NoError(t, err)
+	require.Len(t, buf, 3)
+}
+
+func TestWriterRejectsMissingActiveChainDiffs(t *testing.T) {
+	template := &FrameDependencyTemplate{DecodeTargetIndications: []DecodeTargetIndication{DecodeTargetRequired}, ChainDiffs: []int{0}}
+	structure := &FrameDependencyStructure{NumChains: 1, NumDecodeTargets: 1, Templates: []*FrameDependencyTemplate{template}}
+	descriptor := &DependencyDescriptor{FrameDependencies: &FrameDependencyTemplate{DecodeTargetIndications: []DecodeTargetIndication{DecodeTargetRequired}}}
+	ext := DependencyDescriptorExtension{Structure: structure, Descriptor: descriptor}
+	_, err := ext.Marshal()
+	require.ErrorContains(t, err, "no chain diff for chain")
+	// An inactive chain is serialized as zero and requires no diff from the frame.
+	_, err = ext.MarshalWithActiveChains(0)
+	require.NoError(t, err)
+	descriptor.FrameDependencies.ChainDiffs = []int{1}
+	_, err = ext.Marshal()
+	require.NoError(t, err)
 }

@@ -216,7 +216,17 @@ func (s *RedisStore) ListRooms(_ context.Context, roomNames []livekit.RoomName) 
 			return nil, errors.Wrap(err, "could not get rooms")
 		}
 	} else {
-		names := livekit.IDsAsStrings(roomNames)
+		names := make([]string, 0, len(roomNames))
+		seen := make(map[livekit.RoomName]struct{}, len(roomNames))
+		for _, name := range roomNames {
+			if _, ok := seen[name]; !ok {
+				seen[name] = struct{}{}
+				names = append(names, string(name))
+			}
+		}
+		if len(names) == 0 {
+			return []*livekit.Room{}, nil
+		}
 		var results []any
 		results, err = s.rc.HMGet(s.ctx, RoomsKey, names...).Result()
 		if err != nil && err != redis.Nil {
@@ -519,14 +529,15 @@ func egressEndedValue(roomName string, endedAt int64) string {
 }
 
 func parseEgressEnded(value string) (roomName string, endedAt int64, err error) {
-	s := strings.Split(value, "|")
-	if len(s) != 2 {
+	// a room name can contain the separator, the timestamp after it cannot
+	i := strings.LastIndexByte(value, '|')
+	if i < 0 {
 		err = errors.New("invalid egressEnded value")
 		return
 	}
 
-	roomName = s[0]
-	endedAt, err = strconv.ParseInt(s[1], 10, 64)
+	roomName = value[:i]
+	endedAt, err = strconv.ParseInt(value[i+1:], 10, 64)
 	return
 }
 
@@ -948,6 +959,40 @@ func (s *RedisStore) DeleteAgentJob(_ context.Context, job *livekit.Job) error {
 
 	key := AgentJobPrefix + string(job.Room.Name)
 	return s.rc.HDel(s.ctx, key, job.Id).Err()
+}
+
+// keeps the later notBefore and expiry of an existing revocation
+var revokeRoomParticipantScript = redis.NewScript(`
+local notBefore = tonumber(ARGV[1])
+local ttl = tonumber(ARGV[2])
+local current = tonumber(redis.call("GET", KEYS[1]))
+if current ~= nil and current > notBefore then
+	notBefore = current
+end
+local currentTTL = redis.call("PTTL", KEYS[1])
+if currentTTL > ttl then
+	ttl = currentTTL
+end
+redis.call("SET", KEYS[1], notBefore, "PX", ttl)
+return 1
+`)
+
+func (s *RedisStore) RevokeRoomParticipant(ctx context.Context, room livekit.RoomName, identity livekit.ParticipantIdentity, notBefore time.Time, ttl time.Duration) error {
+	key := GenRoomParticipantRevocationIdentifier(identity, room)
+	return revokeRoomParticipantScript.Run(ctx, s.rc, []string{key}, notBefore.Unix(), ttl.Milliseconds()).Err()
+}
+
+func (s *RedisStore) IsRoomParticipantRevoked(ctx context.Context, identity livekit.ParticipantIdentity, room livekit.RoomName) (bool, *time.Time, error) {
+	revocationTimeInt, err := s.rc.Get(ctx, GenRoomParticipantRevocationIdentifier(identity, room)).Int64()
+	if err == redis.Nil {
+		return false, nil, nil
+	}
+	if err != nil {
+		return false, nil, err
+	}
+
+	revocationTime := time.Unix(revocationTimeInt, 0)
+	return true, &revocationTime, nil
 }
 
 func redisStoreOne(ctx context.Context, s *RedisStore, key, id string, p proto.Message) error {

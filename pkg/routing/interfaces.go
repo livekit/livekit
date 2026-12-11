@@ -189,6 +189,7 @@ type ParticipantInit struct {
 	Name                    livekit.ParticipantName
 	Reconnect               bool
 	ReconnectReason         livekit.ReconnectReason
+	LastPongTimestamp       int64
 	AutoSubscribe           bool
 	AutoSubscribeDataTrack  *bool
 	Client                  *livekit.ClientInfo
@@ -205,6 +206,7 @@ type ParticipantInit struct {
 	PublisherOffer          *livekit.SessionDescription
 	SyncState               *livekit.SyncState
 	UseSinglePeerConnection bool
+	CandidateProtocol       livekit.CandidateProtocol
 }
 
 func (pi *ParticipantInit) MarshalLogObject(e zapcore.ObjectEncoder) error {
@@ -223,6 +225,7 @@ func (pi *ParticipantInit) MarshalLogObject(e zapcore.ObjectEncoder) error {
 	e.AddString("Identity", string(pi.Identity))
 	logBoolPtr("Reconnect", &pi.Reconnect)
 	e.AddString("ReconnectReason", pi.ReconnectReason.String())
+	e.AddInt64("LastPongTimestamp", pi.LastPongTimestamp)
 	logBoolPtr("AutoSubscribe", &pi.AutoSubscribe)
 	logBoolPtr("AutoSubscribeDataTrack", pi.AutoSubscribeDataTrack)
 	e.AddObject("Client", logger.Proto(utils.ClientInfoWithoutAddress(pi.Client)))
@@ -240,6 +243,7 @@ func (pi *ParticipantInit) MarshalLogObject(e zapcore.ObjectEncoder) error {
 	e.AddObject("PublisherOffer", logger.Proto(pi.PublisherOffer))
 	e.AddObject("SyncState", logger.Proto(pi.SyncState))
 	logBoolPtr("UseSinglePeerConnection", &pi.UseSinglePeerConnection)
+	e.AddString("CandidateProtocol", pi.CandidateProtocol.String())
 	return nil
 }
 
@@ -261,6 +265,7 @@ func (pi *ParticipantInit) ToStartSession(roomName livekit.RoomName, connectionI
 		ConnectionId:            string(connectionID),
 		Reconnect:               pi.Reconnect,
 		ReconnectReason:         pi.ReconnectReason,
+		LastPongTimestamp:       pi.LastPongTimestamp,
 		AutoSubscribe:           pi.AutoSubscribe,
 		Client:                  pi.Client,
 		GrantsJson:              string(claims),
@@ -274,6 +279,7 @@ func (pi *ParticipantInit) ToStartSession(roomName livekit.RoomName, connectionI
 		PublisherOffer:          pi.PublisherOffer,
 		SyncState:               pi.SyncState,
 		UseSinglePeerConnection: pi.UseSinglePeerConnection,
+		CandidateProtocol:       pi.CandidateProtocol,
 	}
 	if pi.AutoSubscribeDataTrack != nil {
 		autoSubscribeDataTrack := *pi.AutoSubscribeDataTrack
@@ -302,6 +308,7 @@ func ParticipantInitFromStartSession(ss *livekit.StartSession, region string) (*
 		Name:                    livekit.ParticipantName(ss.Name),
 		Reconnect:               ss.Reconnect,
 		ReconnectReason:         ss.ReconnectReason,
+		LastPongTimestamp:       ss.LastPongTimestamp,
 		Client:                  ss.Client,
 		AutoSubscribe:           ss.AutoSubscribe,
 		Grants:                  claims,
@@ -316,6 +323,7 @@ func ParticipantInitFromStartSession(ss *livekit.StartSession, region string) (*
 		PublisherOffer:          ss.PublisherOffer,
 		SyncState:               ss.SyncState,
 		UseSinglePeerConnection: ss.UseSinglePeerConnection,
+		CandidateProtocol:       ss.CandidateProtocol,
 	}
 	if ss.AutoSubscribeDataTrack != nil {
 		autoSubscribeDataTrack := *ss.AutoSubscribeDataTrack

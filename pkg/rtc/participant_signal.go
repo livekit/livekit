@@ -15,9 +15,11 @@
 package rtc
 
 import (
+	"strings"
 	"time"
 
 	"github.com/pion/webrtc/v4"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
@@ -40,9 +42,12 @@ func (p *ParticipantImpl) CloseSignalConnection(reason types.SignallingCloseReas
 }
 
 func (p *ParticipantImpl) SendJoinResponse(joinResponse *livekit.JoinResponse) error {
+	joinResponse.Participant = withoutServerAttributes(joinResponse.Participant)
+
 	// keep track of participant updates and versions
 	p.updateLock.Lock()
-	for _, op := range joinResponse.OtherParticipants {
+	for i, op := range joinResponse.OtherParticipants {
+		joinResponse.OtherParticipants[i] = withoutServerAttributes(op)
 		p.updateCache.Add(livekit.ParticipantID(op.Sid), participantUpdateInfo{
 			identity:  livekit.ParticipantIdentity(op.Identity),
 			version:   op.Version,
@@ -118,12 +123,33 @@ func (p *ParticipantImpl) SendParticipantUpdate(participantsToUpdate []*livekit.
 				state:     pi.State,
 				updatedAt: time.Now(),
 			})
-			validUpdates = append(validUpdates, pi)
+			validUpdates = append(validUpdates, withoutServerAttributes(pi))
 		}
 	}
 	p.updateLock.Unlock()
 
 	return p.signaller.WriteMessage(p.signalling.SignalParticipantUpdate(validUpdates))
+}
+
+// serverAttributePrefix marks attributes the server sets for its own use; older clients
+// treat them as attribute changes, so they are never sent to clients.
+const serverAttributePrefix = "lk.rtc."
+
+// withoutServerAttributes returns pi, or a copy without server attributes when it has any.
+// The input is shared across participants, so it is never changed.
+func withoutServerAttributes(pi *livekit.ParticipantInfo) *livekit.ParticipantInfo {
+	for k := range pi.GetAttributes() {
+		if strings.HasPrefix(k, serverAttributePrefix) {
+			cloned := proto.CloneOf(pi)
+			for ck := range cloned.Attributes {
+				if strings.HasPrefix(ck, serverAttributePrefix) {
+					delete(cloned.Attributes, ck)
+				}
+			}
+			return cloned
+		}
+	}
+	return pi
 }
 
 // SendSpeakerUpdate notifies participant changes to speakers. only send members that have changed since last update
@@ -172,16 +198,18 @@ func (p *ParticipantImpl) sendRequestResponse(requestResponse *livekit.RequestRe
 }
 
 func (p *ParticipantImpl) SendRoomMovedResponse(roomMovedResponse *livekit.RoomMovedResponse) error {
+	roomMovedResponse.Participant = withoutServerAttributes(roomMovedResponse.Participant)
+	for i, op := range roomMovedResponse.OtherParticipants {
+		roomMovedResponse.OtherParticipants[i] = withoutServerAttributes(op)
+	}
 	return p.signaller.WriteMessage(p.signalling.SignalRoomMovedResponse(roomMovedResponse))
 }
 
 func (p *ParticipantImpl) HandleReconnectAndSendResponse(
-	reconnectReason livekit.ReconnectReason,
 	reconnectResponse *livekit.ReconnectResponse,
 	recentlyDisconnectedParticipants []*livekit.ParticipantInfo, // when migrating in, these are the participants disconnected received from migrate out node
+	lastPongTimestamp int64, // `timestamp` of the last Pong the client processed, 0 if not known
 ) error {
-	p.TransportManager.HandleClientReconnect(reconnectReason)
-
 	if !p.params.ClientInfo.CanHandleReconnectResponse() {
 		// no ReconnectResponse opens this connection, so nothing to hold back
 		return p.reconnectResponseSentAndFlush()
@@ -207,7 +235,7 @@ func (p *ParticipantImpl) HandleReconnectAndSendResponse(
 				return err
 			}
 		}
-		return p.sendDisconnectUpdatesForReconnect()
+		return p.sendDisconnectUpdatesForReconnect(lastPongTimestamp)
 	}
 
 	return nil
@@ -251,19 +279,26 @@ func (p *ParticipantImpl) flushQueuedUpdates() {
 	}
 }
 
-func (p *ParticipantImpl) sendDisconnectUpdatesForReconnect() error {
-	recentlyDisconnectedParticipants := p.GetRecentlyDisconnectedParticipants()
+func (p *ParticipantImpl) sendDisconnectUpdatesForReconnect(lastPongTimestamp int64) error {
+	recentlyDisconnectedParticipants := p.GetRecentlyDisconnectedParticipants(lastPongTimestamp)
 	if len(recentlyDisconnectedParticipants) != 0 {
 		return p.signaller.WriteMessage(p.signalling.SignalParticipantUpdate(recentlyDisconnectedParticipants))
 	}
 	return nil
 }
 
-func (p *ParticipantImpl) GetRecentlyDisconnectedParticipants() []*livekit.ParticipantInfo {
+func (p *ParticipantImpl) GetRecentlyDisconnectedParticipants(lastPongTimestamp int64) []*livekit.ParticipantInfo {
 	// look back a little more than last signal receive time as WebSocket close
 	// on client side might have flushed messages and client application may have
 	// lost connectivity earlier.
 	lastSignalAt := p.TransportManager.LastSeenSignalAt().Add(-3 * time.Second)
+	// requests buffered by an offline client move last signal receive time to just before the resume, the last Pong
+	// it processed does not move. The look back covers clock difference with the node that stamped the Pong.
+	if lastPongTimestamp > 0 {
+		if lastPongAt := time.UnixMilli(lastPongTimestamp).Add(-time.Second); lastPongAt.Before(lastSignalAt) {
+			lastSignalAt = lastPongAt
+		}
+	}
 	var recentlyDisconnectedParticipants []*livekit.ParticipantInfo
 	p.updateLock.Lock()
 	keys := p.updateCache.Keys()

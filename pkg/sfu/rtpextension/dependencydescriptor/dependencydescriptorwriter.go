@@ -112,11 +112,14 @@ func (w *DependencyDescriptorWriter) findBestTemplate() error {
 		return fmt.Errorf("no template found for spatial layer %d and temporal layer %d", w.descriptor.FrameDependencies.SpatialId, w.descriptor.FrameDependencies.TemporalId)
 	}
 
-	for i, t := range w.structure.Templates[firstSameLayerIdx:] {
+	lastSameLayerIdx = firstSameLayerIdx
+	for i := firstSameLayerIdx + 1; i < len(w.structure.Templates); i++ {
+		t := w.structure.Templates[i]
 		if w.descriptor.FrameDependencies.SpatialId != t.SpatialId ||
 			w.descriptor.FrameDependencies.TemporalId != t.TemporalId {
-			lastSameLayerIdx = i + firstSameLayerIdx
+			break
 		}
+		lastSameLayerIdx = i
 	}
 
 	// Search if there any better template that have small extra size.
@@ -439,6 +442,9 @@ func (w *DependencyDescriptorWriter) writeFrameChains() error {
 	for i := 0; i < w.structure.NumChains; i++ {
 		chainDiff := 0
 		if w.activeChains&(1<<i) != 0 {
+			if i >= len(w.descriptor.FrameDependencies.ChainDiffs) {
+				return fmt.Errorf("no chain diff for chain %d, chain diffs: %d", i, len(w.descriptor.FrameDependencies.ChainDiffs))
+			}
 			chainDiff = w.descriptor.FrameDependencies.ChainDiffs[i]
 		}
 		if err := w.writeBits(uint64(chainDiff), 8); err != nil {

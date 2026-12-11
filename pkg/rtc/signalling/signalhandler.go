@@ -21,6 +21,7 @@ import (
 	"github.com/livekit/protocol/logger"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 )
 
@@ -105,7 +106,7 @@ func (s *signalhandler) HandleMessage(msg proto.Message) error {
 		if err != nil {
 			s.params.Logger.Warnw(
 				"could not update subscription permission", err,
-				"permissions", msg.SubscriptionPermission,
+				"permissions", logger.ProtoWithLimit(msg.SubscriptionPermission, limits.MaxLoggedProtoBytes),
 			)
 		}
 
@@ -114,7 +115,7 @@ func (s *signalhandler) HandleMessage(msg proto.Message) error {
 		if err != nil {
 			s.params.Logger.Warnw(
 				"could not sync state", err,
-				"state", msg.SyncState,
+				"state", logger.ProtoWithLimit(msg.SyncState, limits.MaxLoggedProtoBytes),
 			)
 		}
 
@@ -123,7 +124,7 @@ func (s *signalhandler) HandleMessage(msg proto.Message) error {
 		if err != nil {
 			s.params.Logger.Warnw(
 				"could not simulate scenario", err,
-				"simulate", msg.Simulate,
+				"simulate", logger.ProtoWithLimit(msg.Simulate, limits.MaxLoggedProtoBytes),
 			)
 		}
 
@@ -137,12 +138,12 @@ func (s *signalhandler) HandleMessage(msg proto.Message) error {
 
 	case *livekit.SignalRequest_UpdateAudioTrack:
 		if err := s.params.Participant.UpdateAudioTrack(msg.UpdateAudioTrack); err != nil {
-			s.params.Logger.Warnw("could not update audio track", err, "update", msg.UpdateAudioTrack)
+			s.params.Logger.Warnw("could not update audio track", err, "update", logger.ProtoWithLimit(msg.UpdateAudioTrack, limits.MaxLoggedProtoBytes))
 		}
 
 	case *livekit.SignalRequest_UpdateVideoTrack:
 		if err := s.params.Participant.UpdateVideoTrack(msg.UpdateVideoTrack); err != nil {
-			s.params.Logger.Warnw("could not update video track", err, "update", msg.UpdateVideoTrack)
+			s.params.Logger.Warnw("could not update video track", err, "update", logger.ProtoWithLimit(msg.UpdateVideoTrack, limits.MaxLoggedProtoBytes))
 		}
 
 	case *livekit.SignalRequest_PublishDataTrackRequest:

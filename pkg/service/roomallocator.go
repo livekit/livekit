@@ -21,6 +21,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/livekit/protocol/egress"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/utils"
@@ -85,10 +86,17 @@ func (r *StandardRoomAllocator) CreateRoom(ctx context.Context, req *livekit.Cre
 		applyDefaultRoomConfig(rm, internal, &r.config.Room)
 	} else if err != nil {
 		return nil, nil, nil, false, err
+	} else if internal == nil {
+		// a stored room can lack its internal record, for example after a delete races a store
+		internal = &livekit.RoomInternal{}
+		applyDefaultRoomInternalConfig(internal, &r.config.Room)
 	}
 
 	req, err = r.applyNamedRoomConfiguration(req)
 	if err != nil {
+		return nil, nil, nil, false, err
+	}
+	if err = egress.ValidateRoomEgress(req.Egress); err != nil {
 		return nil, nil, nil, false, err
 	}
 
@@ -105,11 +113,16 @@ func (r *StandardRoomAllocator) CreateRoom(ctx context.Context, req *livekit.Cre
 		rm.Metadata = req.Metadata
 	}
 	if req.Egress != nil {
+		// the egress builders prefer v2 config, so a stored config of the other shape must not outlive a new one
 		if req.Egress.Participant != nil {
-			internal.ParticipantEgress = req.Egress.Participant
+			internal.ParticipantEgress, internal.ParticipantEgressConfig = req.Egress.Participant, nil
+		} else if req.Egress.ParticipantEgress != nil {
+			internal.ParticipantEgress, internal.ParticipantEgressConfig = nil, req.Egress.ParticipantEgress
 		}
 		if req.Egress.Tracks != nil {
-			internal.TrackEgress = req.Egress.Tracks
+			internal.TrackEgress, internal.TrackEgressConfig = req.Egress.Tracks, nil
+		} else if req.Egress.TrackEgress != nil {
+			internal.TrackEgress, internal.TrackEgressConfig = nil, req.Egress.TrackEgress
 		}
 	}
 	if req.Agents != nil {
@@ -195,6 +208,10 @@ func applyDefaultRoomConfig(room *livekit.Room, internal *livekit.RoomInternal, 
 			FmtpLine: codec.FmtpLine,
 		})
 	}
+	applyDefaultRoomInternalConfig(internal, conf)
+}
+
+func applyDefaultRoomInternalConfig(internal *livekit.RoomInternal, conf *config.RoomConfig) {
 	internal.PlayoutDelay = &livekit.PlayoutDelay{
 		Enabled: conf.PlayoutDelay.Enabled,
 		Min:     uint32(conf.PlayoutDelay.Min),

@@ -23,8 +23,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
+	"github.com/livekit/livekit-server/pkg/sfu/utils"
 	"github.com/livekit/mediatransportutil/pkg/bucket"
 	"github.com/livekit/mediatransportutil/pkg/red"
+	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 )
 
@@ -372,7 +374,9 @@ func testRedRedPrimaryReceiver(t *testing.T, maxPktCount, redCount int, sendPktI
 
 	for _, i := range sendPktIdx {
 		red.ForwardRTP(&buffer.ExtPacket{
-			Packet: redPkts[i],
+			Packet:            redPkts[i],
+			ExtSequenceNumber: 65530 + uint64(i),
+			ExtTimestamp:      uint64(header.Timestamp) + uint64(i)*uint64(tsStep),
 		}, 0)
 	}
 
@@ -505,4 +509,92 @@ func TestExtractPrimaryEncodingForRED(t *testing.T) {
 	}
 
 	verifyPktsEqual(t, pkts, primaryPkts)
+}
+
+func TestRedReceiverReadRTPGeneration(t *testing.T) {
+	codec := webrtc.RTPCodecParameters{
+		RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: "audio/red", ClockRate: 48000, Channels: 2},
+		PayloadType:        63,
+	}
+	r := NewReceiverBase(ReceiverBaseParams{Kind: webrtc.RTPCodecTypeAudio, Codec: codec, Logger: logger.GetLogger()},
+		&livekit.TrackInfo{Type: livekit.TrackType_AUDIO}, ReceiverCodecStateNormal)
+	t.Cleanup(func() { r.Close("test", true) })
+	b := buffer.NewBuffer(123, 100, 100)
+	require.NoError(t, b.Bind(webrtc.RTPParameters{Codecs: []webrtc.RTPCodecParameters{codec}}, codec.RTPCodecCapability, 0))
+	r.AddBuffer(b, 0)
+	primary := r.GetPrimaryReceiverForRed()
+	write := func(tail byte) uint64 {
+		raw, err := (&rtp.Packet{
+			Header:  rtp.Header{Version: 2, PayloadType: 63, SSRC: 123, SequenceNumber: 6000, Timestamp: 90000},
+			Payload: []byte{111, tail}, // a RED packet containing only its primary Opus block
+		}).Marshal()
+		require.NoError(t, err)
+		_, err = b.Write(raw)
+		require.NoError(t, err)
+		ep, err := b.ReadExtended(make([]byte, 1500))
+		require.NoError(t, err)
+		defer buffer.ReleaseExtPacket(ep)
+		return ep.StreamGeneration
+	}
+	buf := make([]byte, 1500)
+	old := write(0x11)
+	n, err := primary.ReadRTP(buf, 0, 6000, old)
+	require.NoError(t, err)
+	var pkt rtp.Packet
+	require.NoError(t, pkt.Unmarshal(buf[:n]))
+	require.Equal(t, []byte{0x11}, pkt.Payload)
+
+	b.RestartStream("test")
+	fresh := write(0x22)
+	_, err = primary.ReadRTP(buf, 0, 6000, old)
+	require.ErrorIs(t, err, bucket.ErrPacketMismatch)
+	n, err = primary.ReadRTP(buf, 0, 6000, fresh)
+	require.NoError(t, err)
+	require.NoError(t, pkt.Unmarshal(buf[:n]))
+	require.Equal(t, []byte{0x22}, pkt.Payload)
+
+	// Encoding RED still does not support cache-backed retransmission.
+	encoded := NewRedReceiver(r, utils.DownTrackSpreaderParams{Logger: logger.GetLogger()})
+	_, err = encoded.ReadRTP(buf, 0, 6000, fresh)
+	require.ErrorIs(t, err, bucket.ErrPacketMismatch)
+}
+
+type redExtendedSender struct {
+	receiverCloseTestSender
+	sequenceNumbers []uint64
+	timestamps      []uint64
+}
+
+func (s *redExtendedSender) WriteRTP(p *buffer.ExtPacket, _ int32) int32 {
+	s.sequenceNumbers = append(s.sequenceNumbers, p.ExtSequenceNumber)
+	s.timestamps = append(s.timestamps, p.ExtTimestamp)
+	return 1
+}
+
+func TestRedPrimaryRejectsRecoveryBeforeExtendedRange(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		esn, ets uint64
+		seed     uint16
+		expected []uint64
+	}{
+		{"sequence underflow", 1, 960, 0, []uint64{1}},
+		{"timestamp underflow", 100, 480, 65534, []uint64{99, 100}},
+		{"both representable", 100, 960, 65534, []uint64{98, 99, 100}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &redExtendedSender{receiverCloseTestSender: receiverCloseTestSender{subscriberID: "subscriber"}}
+			r := &RedPrimaryReceiver{redPT: opusRedPT, logger: logger.GetLogger(), downTrackSpreader: utils.NewDownTrackSpreader[TrackSender](utils.DownTrackSpreaderParams{Logger: logger.GetLogger()})}
+			require.NoError(t, r.AddDownTrack(s))
+			_, err := r.depacketizer.Depacketize(&rtp.Packet{Header: rtp.Header{SequenceNumber: tc.seed}, Payload: []byte{111, 1}})
+			require.NoError(t, err)
+			primary := generatePkts(rtp.Header{SequenceNumber: 65535, Timestamp: 0, PayloadType: 111}, 3, 480)
+			pkt := generateRedPkts(t, primary, 2)[2]
+			require.Equal(t, int32(len(tc.expected)), r.ForwardRTP(&buffer.ExtPacket{Packet: pkt, ExtSequenceNumber: tc.esn, ExtTimestamp: tc.ets}, 0))
+			require.Equal(t, tc.expected, s.sequenceNumbers)
+			for _, timestamp := range s.timestamps {
+				require.LessOrEqual(t, timestamp, tc.ets)
+			}
+		})
+	}
 }

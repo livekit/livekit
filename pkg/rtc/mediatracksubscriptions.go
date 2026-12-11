@@ -40,6 +40,7 @@ type MediaTrackSubscriptions struct {
 
 	subscribedTracksMu sync.RWMutex
 	subscribedTracks   map[livekit.ParticipantID]types.SubscribedTrack
+	addingSubscribers  map[livekit.ParticipantID]struct{}
 
 	onDownTrackCreated           func(downTrack *sfu.DownTrack)
 	onSubscriberMaxQualityChange func(subscriberID livekit.ParticipantID, mime mime.MimeType, layer int32)
@@ -97,11 +98,21 @@ func (t *MediaTrackSubscriptions) AddSubscriber(sub types.LocalParticipant, wr *
 
 	// don't subscribe to the same track multiple times
 	t.subscribedTracksMu.Lock()
-	if _, ok := t.subscribedTracks[subscriberID]; ok {
+	_, adding := t.addingSubscribers[subscriberID]
+	if _, ok := t.subscribedTracks[subscriberID]; ok || adding {
 		t.subscribedTracksMu.Unlock()
 		return nil, errAlreadySubscribed
 	}
+	if t.addingSubscribers == nil {
+		t.addingSubscribers = make(map[livekit.ParticipantID]struct{})
+	}
+	t.addingSubscribers[subscriberID] = struct{}{}
 	t.subscribedTracksMu.Unlock()
+	defer func() {
+		t.subscribedTracksMu.Lock()
+		delete(t.addingSubscribers, subscriberID)
+		t.subscribedTracksMu.Unlock()
+	}()
 
 	subTrack, err := NewSubscribedTrack(SubscribedTrackParams{
 		ReceiverConfig:              t.params.ReceiverConfig,
@@ -130,6 +141,12 @@ func (t *MediaTrackSubscriptions) AddSubscriber(sub types.LocalParticipant, wr *
 	var reusingTransceiver atomic.Bool
 	var dtState sfu.DownTrackState
 	downTrack := subTrack.DownTrack()
+	added := false
+	defer func() {
+		if !added {
+			downTrack.CloseWithFlush(false, true)
+		}
+	}()
 	downTrack.OnBinding(func(err error) {
 		if err != nil {
 			go subTrack.Bound(err)
@@ -261,6 +278,7 @@ func (t *MediaTrackSubscriptions) AddSubscriber(sub types.LocalParticipant, wr *
 
 	t.subscribedTracksMu.Lock()
 	t.subscribedTracks[subscriberID] = subTrack
+	added = true
 	t.subscribedTracksMu.Unlock()
 
 	return subTrack, nil

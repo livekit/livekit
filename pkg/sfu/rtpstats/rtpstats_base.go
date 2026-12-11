@@ -117,6 +117,9 @@ type snapshot struct {
 	fecPacketsDiscarded uint64
 	fecPacketsRecovered uint64
 
+	// lost packets filled by a repair (RTX or FEC recovery), see RTPStatsReceiver.UpdateRepaired
+	packetsRepaired uint64
+
 	frames uint32
 
 	plis uint32
@@ -143,6 +146,7 @@ func (s *snapshot) MarshalLogObject(e zapcore.ObjectEncoder) error {
 	e.AddUint64("fecBytes", s.fecBytes)
 	e.AddUint64("fecPacketsDiscarded", s.fecPacketsDiscarded)
 	e.AddUint64("fecPacketsRecovered", s.fecPacketsRecovered)
+	e.AddUint64("packetsRepaired", s.packetsRepaired)
 	e.AddUint32("frames", s.frames)
 	e.AddUint32("plis", s.plis)
 	e.AddUint32("firs", s.firs)
@@ -218,18 +222,28 @@ func RTCPSenderReportPropagationDelay(rsrs *livekit.RTCPSenderReportState) time.
 // ------------------------------------------------------------------
 
 type rtpStatsBase struct {
-	*rtpStatsBaseLite
+	rtpStatsBaseLite
 
-	rtpConverter *rtputil.RTPConverter
+	// fields that every packet updates are together
+	rtpConverter rtputil.RTPConverter
 
-	firstTime           int64
-	firstTimeAdjustment time.Duration
-	highestTime         int64
+	firstTime   int64
+	highestTime int64
 
 	lastTransit            uint64
 	lastJitterExtTimestamp uint64
 
 	headerBytes uint64
+
+	jitter    float64
+	maxJitter float64
+
+	frames uint32
+
+	nextSnapshotID uint32
+	snapshots      []snapshot
+
+	firstTimeAdjustment time.Duration
 
 	packetsDuplicate     uint64
 	bytesDuplicate       uint64
@@ -244,10 +258,8 @@ type rtpStatsBase struct {
 	fecPacketsDiscarded uint64
 	fecPacketsRecovered uint64
 
-	frames uint32
-
-	jitter    float64
-	maxJitter float64
+	// lost packets filled by a repair (RTX or FEC recovery), see RTPStatsReceiver.UpdateRepaired
+	packetsRepaired uint64
 
 	firs    uint32
 	lastFir time.Time
@@ -260,17 +272,12 @@ type rtpStatsBase struct {
 
 	srFirst  *livekit.RTCPSenderReportState
 	srNewest *livekit.RTCPSenderReportState
-
-	nextSnapshotID uint32
-	snapshots      []snapshot
 }
 
-func newRTPStatsBase(params RTPStatsParams) *rtpStatsBase {
-	return &rtpStatsBase{
-		rtpStatsBaseLite: newRTPStatsBaseLite(params),
-		nextSnapshotID:   cFirstSnapshotID,
-		snapshots:        make([]snapshot, 2),
-	}
+func (r *rtpStatsBase) init(params RTPStatsParams) {
+	r.rtpStatsBaseLite.init(params)
+	r.nextSnapshotID = cFirstSnapshotID
+	r.snapshots = make([]snapshot, 2)
 }
 
 func (r *rtpStatsBase) SetClockRate(clockRate uint32) {
@@ -281,12 +288,12 @@ func (r *rtpStatsBase) SetClockRate(clockRate uint32) {
 }
 
 func (r *rtpStatsBase) setClockRateLocked(clockRate uint32) {
-	r.rtpConverter = rtputil.NewRTPConverter(int64(clockRate))
+	r.rtpConverter = *rtputil.NewRTPConverter(int64(clockRate))
 	r.rtpStatsBaseLite.setClockRateLocked(clockRate)
 }
 
 func (r *rtpStatsBase) seed(from *rtpStatsBase) bool {
-	if !r.rtpStatsBaseLite.seed(from.rtpStatsBaseLite) {
+	if !r.rtpStatsBaseLite.seed(&from.rtpStatsBaseLite) {
 		return false
 	}
 
@@ -311,6 +318,7 @@ func (r *rtpStatsBase) seed(from *rtpStatsBase) bool {
 	r.fecBytes = from.fecBytes
 	r.fecPacketsDiscarded = from.fecPacketsDiscarded
 	r.fecPacketsRecovered = from.fecPacketsRecovered
+	r.packetsRepaired = from.packetsRepaired
 
 	r.frames = from.frames
 
@@ -405,8 +413,8 @@ func (r *rtpStatsBase) UpdateKeyFrame(kfCount uint32) {
 }
 
 func (r *rtpStatsBase) KeyFrame() (uint32, time.Time) {
-	r.lock.RLock()
-	defer r.lock.RUnlock()
+	r.lock.Lock()
+	defer r.lock.Unlock()
 
 	return r.keyFrames, r.lastKeyFrame
 }
@@ -433,8 +441,8 @@ func (r *rtpStatsBase) UpdateRtt(rtt uint32) {
 }
 
 func (r *rtpStatsBase) GetRtt() uint32 {
-	r.lock.RLock()
-	defer r.lock.RUnlock()
+	r.lock.Lock()
+	defer r.lock.Unlock()
 
 	return r.rtt
 }
@@ -646,6 +654,7 @@ func (r *rtpStatsBase) marshalLogObject(
 	e.AddUint64("fecBytes", r.fecBytes)
 	e.AddUint64("fecPacketsDiscarded", r.fecPacketsDiscarded)
 	e.AddUint64("fecPacketsRecovered", r.fecPacketsRecovered)
+	e.AddUint64("packetsRepaired", r.packetsRepaired)
 
 	e.AddUint32("frames", r.frames)
 	e.AddFloat64("frameRate", float64(r.frames)/elapsedSeconds)
@@ -702,6 +711,11 @@ func (r *rtpStatsBase) toProto(
 	p.FecPacketsDiscarded = uint32(r.fecPacketsDiscarded)
 	p.FecPacketsRecovered = uint32(r.fecPacketsRecovered)
 
+	p.FecPackets = uint32(r.fecPackets)
+	p.FecBytes = r.fecBytes
+	p.FecPacketsDiscarded = uint32(r.fecPacketsDiscarded)
+	p.FecPacketsRecovered = uint32(r.fecPacketsRecovered)
+
 	p.Frames = r.frames
 	p.FrameRate = float64(r.frames) / p.Duration
 
@@ -729,7 +743,7 @@ func (r *rtpStatsBase) updateJitter(ets uint64, packetTime int64) float64 {
 	//          p1f1 -> p1f2 -> p2f1
 	//       In this case, p2f1 (packet 2, frame 1) will still be used in jitter calculation
 	//       although it is the second packet of a frame because of out-of-order receival.
-	if r.lastJitterExtTimestamp != ets && r.rtpConverter != nil {
+	if r.lastJitterExtTimestamp != ets && r.clockRate != 0 {
 		timeSinceFirst := packetTime - r.firstTime
 		packetTimeRTP := r.rtpConverter.ToRTPExt(time.Duration(timeSinceFirst))
 		transit := packetTimeRTP - ets
@@ -881,6 +895,7 @@ func (r *rtpStatsBase) getSnapshot(startTime int64, extStartSN uint64) snapshot 
 		fecBytes:             r.fecBytes,
 		fecPacketsDiscarded:  r.fecPacketsDiscarded,
 		fecPacketsRecovered:  r.fecPacketsRecovered,
+		packetsRepaired:      r.packetsRepaired,
 		frames:               r.frames,
 		plis:                 r.plis,
 		firs:                 r.firs,

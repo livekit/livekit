@@ -128,17 +128,8 @@ func (d *DependencyDescriptor) Select(extPkt *buffer.ExtPacket, _layer int32) (r
 		// ), "err", err)
 		return
 	}
-	switch sd {
-	case selectorDecisionDropped:
-		// a packet of an alreadty dropped frame, maintain decision
-		// d.logger.Debugw(fmt.Sprintf("drop packet already dropped, incoming %v, fn: %d/%d, sn: %d",
-		//	incomingLayer,
-		//	dd.FrameNumber,
-		//	extFrameNum,
-		//	extPkt.Packet.SequenceNumber,
-		// ))
-		return
-	}
+	// A first packet carrying the structure can arrive after another packet
+	// of its frame was dropped. Apply its state before preserving that decision.
 
 	if ddwdt.StructureUpdated {
 		// d.logger.Debugw("update dependency structure",
@@ -154,16 +145,28 @@ func (d *DependencyDescriptor) Select(extPkt *buffer.ExtPacket, _layer int32) (r
 		d.updateDependencyStructure(dd.AttachedStructure, ddwdt.DecodeTargets, extFrameNum)
 	}
 
+	if ddwdt.ActiveDecodeTargetsUpdated {
+		d.updateActiveDecodeTargets(*dd.ActiveDecodeTargetsBitmask)
+	}
+
+	switch sd {
+	case selectorDecisionDropped:
+		// a packet of an alreadty dropped frame, maintain decision
+		// d.logger.Debugw(fmt.Sprintf("drop packet already dropped, incoming %v, fn: %d/%d, sn: %d",
+		//	incomingLayer,
+		//	dd.FrameNumber,
+		//	extFrameNum,
+		//	extPkt.Packet.SequenceNumber,
+		// ))
+		return
+	}
+
 	if ddwdt.ExtKeyFrameNum != d.extKeyFrameNum {
 		// keyframe mismatch, drop and reset chains
 		d.logger.Debugw("drop packet for keyframe mismatch", "incoming", incomingLayer, "efn", extFrameNum, "sn", extPkt.Packet.SequenceNumber, "requiredKeyFrame", ddwdt.ExtKeyFrameNum, "structureKeyFrame", d.extKeyFrameNum)
 		d.decisions.AddDropped(extFrameNum)
 		d.invalidateKeyFrame()
 		return
-	}
-
-	if ddwdt.ActiveDecodeTargetsUpdated {
-		d.updateActiveDecodeTargets(*dd.ActiveDecodeTargetsBitmask)
 	}
 
 	if len(fd.ChainDiffs) != len(d.chains) {

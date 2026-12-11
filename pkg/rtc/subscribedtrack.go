@@ -34,6 +34,7 @@ import (
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/sfu"
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
+	"github.com/livekit/livekit-server/pkg/telemetry/prometheus"
 )
 
 const (
@@ -75,7 +76,11 @@ type SubscribedTrack struct {
 	onBindCallbacks []func(error)
 
 	onSubscribeStreamStarted atomic.Value //func(time.Duration)
-	onClose                  atomic.Value // func(bool)
+
+	closeLock              sync.Mutex
+	onClose                func(bool)
+	closed                 bool
+	closedExpectedToResume bool
 
 	debouncer func(func())
 
@@ -137,6 +142,7 @@ func NewSubscribedTrack(params SubscribedTrackParams) (*SubscribedTrack, error) 
 	stripPacketTrailer := params.MediaTrack.HasPacketTrailer() && !subSupportsPacketTrailer
 	downTrack, err := sfu.NewDownTrack(sfu.DownTrackParams{
 		Codecs:             codecs,
+		BindableCodecs:     params.WrappedReceiver.BindableCodecs(),
 		IsEncrypted:        isEncrypted,
 		Source:             params.MediaTrack.Source(),
 		Receiver:           params.WrappedReceiver,
@@ -148,6 +154,8 @@ func NewSubscribedTrack(params SubscribedTrackParams) (*SubscribedTrack, error) 
 		Pacer:              params.Subscriber.GetPacer(),
 		Trailer:            trailer,
 		StripPacketTrailer: stripPacketTrailer,
+		// a Go SDK egress muxes or decodes the stream, where a blank frame is a resolution change
+		DisableBlankVideoFrames: params.Subscriber.Kind() == livekit.ParticipantInfo_EGRESS && subClientInfo.isGo(),
 		Logger: LoggerWithTrack(
 			params.Subscriber.GetLogger().WithComponent(sutils.ComponentSub),
 			params.MediaTrack.ID(),
@@ -158,6 +166,8 @@ func NewSubscribedTrack(params SubscribedTrackParams) (*SubscribedTrack, error) 
 		SupportsCodecChange:            params.Subscriber.SupportsCodecChange(),
 		EnableStartAtDesiredQuality:    params.EnableStartAtDesiredQuality,
 		RTXBudget:                      params.SubscriberConfig.RTXBudget,
+		EnableFlexFEC:                  params.SubscriberConfig.FlexFEC.Enabled,
+		OnFECSent:                      prometheus.RecordFECDownstream,
 		Listener:                       s,
 	})
 	if err != nil {
@@ -212,6 +222,7 @@ func (t *SubscribedTrack) Bound(err error) {
 		if t.settings != nil {
 			if t.params.AdaptiveStream {
 				// remove `disabled` flag to force a visibility update
+				t.settings = utils.CloneProto(t.settings)
 				t.settings.Disabled = false
 				t.logger.Debugw("enabling subscriber track settings on bind", "settings", logger.Proto(t.settings))
 			}
@@ -239,8 +250,14 @@ func (t *SubscribedTrack) Bound(err error) {
 
 // for DownTrack callback to notify us that it's closed
 func (t *SubscribedTrack) Close(isExpectedToResume bool) {
-	if onClose := t.onClose.Load(); onClose != nil {
-		onClose.(func(bool))(isExpectedToResume)
+	t.closeLock.Lock()
+	t.closed = true
+	t.closedExpectedToResume = isExpectedToResume
+	onClose := t.onClose
+	t.closeLock.Unlock()
+
+	if onClose != nil {
+		onClose(isExpectedToResume)
 	}
 }
 
@@ -248,8 +265,16 @@ func (t *SubscribedTrack) OnSubscribeStreamStarted(f func(time.Duration)) {
 	t.onSubscribeStreamStarted.Store(f)
 }
 
+// OnClose also delivers an earlier close synchronously.
 func (t *SubscribedTrack) OnClose(f func(bool)) {
-	t.onClose.Store(f)
+	t.closeLock.Lock()
+	t.onClose = f
+	closed, isExpectedToResume := t.closed, t.closedExpectedToResume
+	t.closeLock.Unlock()
+
+	if closed && f != nil {
+		f(isExpectedToResume)
+	}
 }
 
 func (t *SubscribedTrack) IsBound() bool {
@@ -315,6 +340,9 @@ func (t *SubscribedTrack) SetPublisherMuted(muted bool) {
 	t.downTrack.PubMute(muted)
 }
 
+// UpdateSubscriberSettings takes settings already merged with earlier updates
+// by the subscription, see mergeSubscriberSettings. They are stored as is and
+// must not be changed after the call.
 func (t *SubscribedTrack) UpdateSubscriberSettings(settings *livekit.UpdateTrackSettings, isImmediate bool) {
 	t.settingsLock.Lock()
 	if proto.Equal(t.settings, settings) {
@@ -324,7 +352,7 @@ func (t *SubscribedTrack) UpdateSubscriberSettings(settings *livekit.UpdateTrack
 	}
 
 	isImmediate = isImmediate || (!settings.Disabled && settings.Disabled != t.isMutedLocked())
-	t.settings = proto.CloneOf(settings)
+	t.settings = settings
 	t.logger.Debugw("saving subscriber track settings", "settings", logger.Proto(t.settings))
 	t.settingsLock.Unlock()
 
@@ -349,6 +377,8 @@ func (t *SubscribedTrack) applySettings() {
 
 	t.settingsVersion = t.versionGenerator.Next()
 	settingsVersion := t.settingsVersion
+	// settings is replaced, never mutated, so the snapshot can be read without the lock
+	settings := t.settings
 	t.settingsLock.Unlock()
 
 	dt := t.DownTrack()
@@ -356,27 +386,30 @@ func (t *SubscribedTrack) applySettings() {
 	temporal := buffer.InvalidLayerTemporal
 	if dt.Kind() == webrtc.RTPCodecTypeVideo {
 		mt := t.MediaTrack()
-		quality := t.settings.Quality
+		quality := settings.Quality
 		mimeType := dt.Mime()
-		if t.settings.Width > 0 {
-			quality = mt.GetQualityForDimension(mimeType, t.settings.Width, t.settings.Height)
+		if settings.Width > 0 {
+			quality = mt.GetQualityForDimension(mimeType, settings.Width, settings.Height)
 		}
 
 		spatial = buffer.GetSpatialLayerForVideoQuality(mimeType, quality, mt.ToProto())
-		if t.settings.Fps > 0 {
-			temporal = mt.GetTemporalLayerForSpatialFps(mimeType, spatial, t.settings.Fps)
+		if settings.Fps > 0 {
+			temporal = mt.GetTemporalLayerForSpatialFps(mimeType, spatial, settings.Fps)
 		}
 	}
 
 	t.settingsLock.Lock()
-	if settingsVersion != t.settingsVersion {
+	if settingsVersion != t.settingsVersion || settings != t.settings {
 		// a newer settings has superseded this one
 		t.settingsLock.Unlock()
 		return
 	}
 
-	t.logger.Debugw("applying subscriber track settings", "settings", logger.Proto(t.settings))
-	if t.settings.Disabled {
+	t.logger.Debugw("applying subscriber track settings", "settings", logger.Proto(settings))
+	if settings.Fec != nil {
+		dt.SetFECProtection(settings.Fec)
+	}
+	if settings.Disabled {
 		dt.Mute(true)
 		t.settingsLock.Unlock()
 		return

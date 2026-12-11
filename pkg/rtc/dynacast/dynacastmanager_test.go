@@ -26,6 +26,7 @@ import (
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/protocol/codecs/mime"
 	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/logger"
 )
 
 type testDynacastManagerListener struct {
@@ -498,6 +499,24 @@ func TestCodecRegression(t *testing.T) {
 	})
 }
 
+func TestCodecRegressionWithoutTarget(t *testing.T) {
+	dm := NewDynacastManagerVideo(DynacastManagerVideoParams{
+		Listener: &testDynacastManagerListener{
+			onSubscribedMaxQualityChange: func([]*livekit.SubscribedCodec) {},
+		},
+	})
+	dm.AddCodec(mime.MimeTypeAV1)
+
+	require.NotPanics(t, func() { dm.HandleCodecRegression(mime.MimeTypeAV1, mime.MimeTypeUnknown) })
+
+	// a regression from an unknown codec does not create the target quality
+	dm.HandleCodecRegression(mime.MimeTypeUnknown, mime.MimeTypeVP8)
+	require.NotContains(t, dm.(*dynacastManagerVideo).dynacastQuality, mime.MimeTypeVP8)
+
+	dm.Close()
+	require.NotPanics(t, func() { dm.HandleCodecRegression(mime.MimeTypeAV1, mime.MimeTypeVP8) })
+}
+
 func TestResendCommittedQuality(t *testing.T) {
 	var lock sync.Mutex
 	var notified []string
@@ -567,4 +586,29 @@ func subscribedAudioCodecsAsString(c1 []*livekit.SubscribedAudioCodec) string {
 		s1.WriteString(c.String())
 	}
 	return s1.String()
+}
+
+type regressionTestQuality struct {
+	dynacastQualityNull
+	regressions int
+}
+
+func (q *regressionTestQuality) RegressTo(other dynacastQuality) {
+	if other == nil {
+		panic("nil destination")
+	}
+	q.regressions++
+}
+
+func TestCodecRegressionClosedDuringUpdate(t *testing.T) {
+	var manager *dynacastManagerBase
+	quality := &regressionTestQuality{}
+	manager = newDynacastManagerBase(dynacastManagerBaseParams{
+		Logger:                  logger.GetLogger(),
+		OnDynacastQualityCreate: func(mime.MimeType) dynacastQuality { return quality },
+		OnRegressCodec:          func(mime.MimeType, mime.MimeType) {},
+		OnUpdateNeeded:          func(bool) { manager.Close() },
+	})
+	require.NotPanics(t, func() { manager.HandleCodecRegression(mime.MimeTypeVP9, mime.MimeTypeVP8) })
+	require.Zero(t, quality.regressions)
 }

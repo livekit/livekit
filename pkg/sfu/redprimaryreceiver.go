@@ -82,8 +82,15 @@ func (r *RedPrimaryReceiver) ForwardRTP(pkt *buffer.ExtPacket, spatialLayer int3
 		if i != len(pkts)-1 {
 			// patch extended sequence number and time stamp for all but the last packet,
 			// last packet is the primary payload
-			pPkt.ExtSequenceNumber -= uint64(pkts[len(pkts)-1].SequenceNumber - pkts[i].SequenceNumber)
-			pPkt.ExtTimestamp -= uint64(pkts[len(pkts)-1].Timestamp - pkts[i].Timestamp)
+			snDistance := uint64(pkts[len(pkts)-1].SequenceNumber - sendPkt.SequenceNumber)
+			tsDistance := uint64(pkts[len(pkts)-1].Timestamp - sendPkt.Timestamp)
+			// A redundant block can precede the first extended sequence number or
+			// timestamp of the stream. It cannot be represented without underflow.
+			if snDistance > pkt.ExtSequenceNumber || tsDistance > pkt.ExtTimestamp {
+				continue
+			}
+			pPkt.ExtSequenceNumber -= snDistance
+			pPkt.ExtTimestamp -= tsDistance
 		}
 		pPkt.Packet = sendPkt
 
@@ -186,8 +193,8 @@ func (r *RedPrimaryReceiver) Close() {
 	closeTrackSenders(r.downTrackSpreader.CloseAndGetDownTracks())
 }
 
-func (r *RedPrimaryReceiver) ReadRTP(buf []byte, layer uint8, esn uint64) (int, error) {
-	n, err := r.TrackReceiver.ReadRTP(buf, layer, esn)
+func (r *RedPrimaryReceiver) ReadRTP(buf []byte, layer uint8, esn uint64, streamGeneration uint64) (int, error) {
+	n, err := r.TrackReceiver.ReadRTP(buf, layer, esn, streamGeneration)
 	if err != nil {
 		return n, err
 	}

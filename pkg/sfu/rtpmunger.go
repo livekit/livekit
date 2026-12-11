@@ -215,7 +215,10 @@ func (r *RTPMunger) UpdateAndGetSnTs(extPkt *buffer.ExtPacket, marker bool) (Tra
 		}
 
 		extSequenceNumber := extPkt.ExtSequenceNumber - snOffset
-		if extSequenceNumber >= r.extLastSN {
+		if extSequenceNumber == r.extLastSN {
+			return TranslationParamsRTP{snOrdering: SequenceNumberOrderingDuplicate}, errDuplicatePacket
+		}
+		if extSequenceNumber > r.extLastSN {
 			// should not happen, just being paranoid
 			r.logger.Errorw(
 				"unexpected packet ordering", nil,
