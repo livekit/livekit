@@ -122,6 +122,7 @@ const (
 	ParticipantCloseReasonMoveFailed
 	ParticipantCloseReasonAgentError
 	ParticipantCloseReasonSIPTrunkFailure
+	ParticipantCloseReasonMigrationSyncStateTimeout
 )
 
 func (p ParticipantCloseReason) String() string {
@@ -186,6 +187,8 @@ func (p ParticipantCloseReason) String() string {
 		return "AGENT_ERROR"
 	case ParticipantCloseReasonSIPTrunkFailure:
 		return "SIP_TRUNK_FAILURE"
+	case ParticipantCloseReasonMigrationSyncStateTimeout:
+		return "MIGRATION_SYNC_STATE_TIMEOUT"
 	default:
 		return fmt.Sprintf("%d", int(p))
 	}
@@ -213,7 +216,8 @@ func (p ParticipantCloseReason) ToDisconnectReason() livekit.DisconnectReason {
 	case ParticipantCloseReasonSimulateNodeFailure, ParticipantCloseReasonSimulateServerLeave:
 		return livekit.DisconnectReason_SERVER_SHUTDOWN
 	case ParticipantCloseReasonNegotiateFailed, ParticipantCloseReasonPublicationError, ParticipantCloseReasonSubscriptionError,
-		ParticipantCloseReasonDataChannelError, ParticipantCloseReasonMigrateCodecMismatch, ParticipantCloseReasonMoveFailed:
+		ParticipantCloseReasonDataChannelError, ParticipantCloseReasonMigrateCodecMismatch, ParticipantCloseReasonMoveFailed,
+		ParticipantCloseReasonMigrationSyncStateTimeout:
 		return livekit.DisconnectReason_STATE_MISMATCH
 	case ParticipantCloseReasonSignalSourceClose:
 		return livekit.DisconnectReason_SIGNAL_CLOSE
