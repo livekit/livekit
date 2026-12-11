@@ -490,6 +490,7 @@ type LocalParticipant interface {
 	GetLoggerResolver() logger.DeferredFieldResolver
 	GetReporter() roomobs.ParticipantSessionReporter
 	GetReporterResolver() roomobs.ParticipantReporterResolver
+	GetStatsReporterGroup() *StatsReporterGroup
 	GetAdaptiveStream() bool
 	GetEnableStartAtDesiredQuality() bool
 	ProtocolVersion() ProtocolVersion

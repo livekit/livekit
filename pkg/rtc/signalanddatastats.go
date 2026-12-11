@@ -37,6 +37,8 @@ type BytesTrackType string
 const (
 	BytesTrackTypeData   BytesTrackType = "DT"
 	BytesTrackTypeSignal BytesTrackType = "SG"
+
+	BytesTrackStatsReportInterval = 5 * time.Second
 )
 
 // -------------------------------
@@ -66,6 +68,7 @@ type BytesTrackStats struct {
 	totalSendMessages, totalRecvMessages atomic.Uint32
 	telemetryListener                    func() types.ParticipantTelemetryListener
 	reporter                             roomobs.TrackReporter
+	group                                *types.StatsReporterGroup
 	lastReportAt                         time.Time
 	done                                 core.Fuse
 }
@@ -79,6 +82,7 @@ func NewBytesTrackStats(
 	kindDetails []livekit.ParticipantInfo_KindDetail,
 	telemetryListener func() types.ParticipantTelemetryListener,
 	participantReporter roomobs.ParticipantSessionReporter,
+	group *types.StatsReporterGroup,
 ) *BytesTrackStats {
 	s := &BytesTrackStats{
 		country:           country,
@@ -89,8 +93,10 @@ func NewBytesTrackStats(
 		trackName:         trackName,
 		telemetryListener: telemetryListener,
 		reporter:          participantReporter.WithTrack(trackID.String()),
+		group:             group,
+		lastReportAt:      time.Now(),
 	}
-	go s.worker()
+	group.Add(s)
 	return s
 }
 
@@ -128,10 +134,13 @@ func (s *BytesTrackStats) GetTrafficTotals() *TrafficTotals {
 }
 
 func (s *BytesTrackStats) Stop() {
-	s.done.Break()
+	s.done.Once(func() {
+		s.group.Remove(s)
+		s.Report()
+	})
 }
 
-func (s *BytesTrackStats) report() {
+func (s *BytesTrackStats) Report() {
 	now := time.Now()
 	durationMs := min(now.Sub(s.lastReportAt).Milliseconds(), math.MaxUint16)
 	s.lastReportAt = now
@@ -195,24 +204,6 @@ func (s *BytesTrackStats) report() {
 			tx.ReportSendBytes(uint32(send))
 			tx.ReportSendPackets(packets)
 		})
-	}
-}
-
-func (s *BytesTrackStats) worker() {
-	s.lastReportAt = time.Now()
-	ticker := time.NewTicker(5 * time.Second)
-	defer func() {
-		ticker.Stop()
-		s.report()
-	}()
-
-	for {
-		select {
-		case <-s.done.Watch():
-			return
-		case <-ticker.C:
-			s.report()
-		}
 	}
 }
 
@@ -321,9 +312,31 @@ func (s *BytesSignalStats) maybeStart() {
 	go s.worker()
 }
 
+// Stop ends the worker, which sends the final report. Signal stats run their own worker, as the
+// signal connection can be on a different node from the participant.
+func (s *BytesSignalStats) Stop() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.done.Break()
+}
+
 func (s *BytesSignalStats) worker() {
-	s.BytesTrackStats.worker()
-	close(s.stopped)
+	s.lastReportAt = time.Now()
+	ticker := time.NewTicker(BytesTrackStatsReportInterval)
+	defer func() {
+		ticker.Stop()
+		s.Report()
+		close(s.stopped)
+	}()
+
+	for {
+		select {
+		case <-s.done.Watch():
+			return
+		case <-ticker.C:
+			s.Report()
+		}
+	}
 }
 
 func (s *BytesSignalStats) telemetryListener() types.ParticipantTelemetryListener {

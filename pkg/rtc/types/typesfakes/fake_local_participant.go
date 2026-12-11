@@ -609,6 +609,15 @@ type FakeLocalParticipant struct {
 	getResponseSinkReturnsOnCall map[int]struct {
 		result1 routing.MessageSink
 	}
+	GetStatsReporterGroupStub        func() *types.StatsReporterGroup
+	getStatsReporterGroupMutex       sync.RWMutex
+	getStatsReporterGroupArgsForCall []struct{}
+	getStatsReporterGroupReturns     struct {
+		result1 *types.StatsReporterGroup
+	}
+	getStatsReporterGroupReturnsOnCall map[int]struct {
+		result1 *types.StatsReporterGroup
+	}
 	GetSubscribedDataTracksStub        func() []types.DataDownTrack
 	getSubscribedDataTracksMutex       sync.RWMutex
 	getSubscribedDataTracksArgsForCall []struct {
@@ -4773,6 +4782,58 @@ func (fake *FakeLocalParticipant) GetResponseSinkReturnsOnCall(i int, result1 ro
 	}
 	fake.getResponseSinkReturnsOnCall[i] = struct {
 		result1 routing.MessageSink
+	}{result1}
+}
+
+func (fake *FakeLocalParticipant) GetStatsReporterGroup() *types.StatsReporterGroup {
+	fake.getStatsReporterGroupMutex.Lock()
+	ret, specificReturn := fake.getStatsReporterGroupReturnsOnCall[len(fake.getStatsReporterGroupArgsForCall)]
+	fake.getStatsReporterGroupArgsForCall = append(fake.getStatsReporterGroupArgsForCall, struct{}{})
+	stub := fake.GetStatsReporterGroupStub
+	fakeReturns := fake.getStatsReporterGroupReturns
+	fake.recordInvocation("GetStatsReporterGroup", []interface{}{})
+	fake.getStatsReporterGroupMutex.Unlock()
+	if stub != nil {
+		return stub()
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *FakeLocalParticipant) GetStatsReporterGroupCallCount() int {
+	fake.getStatsReporterGroupMutex.RLock()
+	defer fake.getStatsReporterGroupMutex.RUnlock()
+	return len(fake.getStatsReporterGroupArgsForCall)
+}
+
+func (fake *FakeLocalParticipant) GetStatsReporterGroupCalls(stub func() *types.StatsReporterGroup) {
+	fake.getStatsReporterGroupMutex.Lock()
+	defer fake.getStatsReporterGroupMutex.Unlock()
+	fake.GetStatsReporterGroupStub = stub
+}
+
+func (fake *FakeLocalParticipant) GetStatsReporterGroupReturns(result1 *types.StatsReporterGroup) {
+	fake.getStatsReporterGroupMutex.Lock()
+	defer fake.getStatsReporterGroupMutex.Unlock()
+	fake.GetStatsReporterGroupStub = nil
+	fake.getStatsReporterGroupReturns = struct {
+		result1 *types.StatsReporterGroup
+	}{result1}
+}
+
+func (fake *FakeLocalParticipant) GetStatsReporterGroupReturnsOnCall(i int, result1 *types.StatsReporterGroup) {
+	fake.getStatsReporterGroupMutex.Lock()
+	defer fake.getStatsReporterGroupMutex.Unlock()
+	fake.GetStatsReporterGroupStub = nil
+	if fake.getStatsReporterGroupReturnsOnCall == nil {
+		fake.getStatsReporterGroupReturnsOnCall = make(map[int]struct {
+			result1 *types.StatsReporterGroup
+		})
+	}
+	fake.getStatsReporterGroupReturnsOnCall[i] = struct {
+		result1 *types.StatsReporterGroup
 	}{result1}
 }
 
