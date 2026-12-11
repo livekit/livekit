@@ -190,3 +190,24 @@ func TestBytesSignalStatsStopBeforeJoinDoesNotReport(t *testing.T) {
 
 	require.Zero(t, ts.TrackStatsCallCount())
 }
+
+func TestBytesTrackStatsStopDuringTicksReportsAllBytes(t *testing.T) {
+	group := types.NewStatsReporterGroup(time.Millisecond)
+	defer group.Stop()
+
+	s, reporter := newTestBytesTrackStats("DTR_test", "depth_stats")
+	s.group = group
+	group.Add(s)
+
+	for range 50 {
+		s.AddBytes(10, true)
+		time.Sleep(100 * time.Microsecond)
+	}
+	s.Stop()
+
+	var sent uint32
+	for _, tx := range reporter.txs {
+		sent += tx.sendBytes
+	}
+	require.EqualValues(t, 500, sent)
+}

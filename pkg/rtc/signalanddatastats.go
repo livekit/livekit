@@ -69,6 +69,7 @@ type BytesTrackStats struct {
 	telemetryListener                    func() types.ParticipantTelemetryListener
 	reporter                             roomobs.TrackReporter
 	group                                *types.StatsReporterGroup
+	reportMu                             sync.Mutex
 	lastReportAt                         time.Time
 	done                                 core.Fuse
 }
@@ -141,6 +142,9 @@ func (s *BytesTrackStats) Stop() {
 }
 
 func (s *BytesTrackStats) Report() {
+	s.reportMu.Lock()
+	defer s.reportMu.Unlock()
+
 	now := time.Now()
 	durationMs := min(now.Sub(s.lastReportAt).Milliseconds(), math.MaxUint16)
 	s.lastReportAt = now

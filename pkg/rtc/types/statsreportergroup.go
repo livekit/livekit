@@ -50,7 +50,7 @@ func (g *StatsReporterGroup) Add(r PeriodicReporter) {
 	g.mu.Unlock()
 }
 
-// Remove waits for a running report of r to finish, so the caller can report r once more without a race.
+// Remove does not wait for a running report, so r can be reported once more after Remove returns.
 func (g *StatsReporterGroup) Remove(r PeriodicReporter) {
 	if g == nil {
 		return
@@ -71,6 +71,8 @@ func (g *StatsReporterGroup) worker(interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	// reports run outside the lock so that a slow report does not block Add and Remove
+	var members []PeriodicReporter
 	for {
 		select {
 		case <-g.done.Watch():
@@ -78,9 +80,15 @@ func (g *StatsReporterGroup) worker(interval time.Duration) {
 		case <-ticker.C:
 			g.mu.Lock()
 			for r := range g.members {
-				r.Report()
+				members = append(members, r)
 			}
 			g.mu.Unlock()
+
+			for _, r := range members {
+				r.Report()
+			}
+			clear(members)
+			members = members[:0]
 		}
 	}
 }

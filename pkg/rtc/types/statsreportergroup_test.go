@@ -39,10 +39,15 @@ func TestStatsReporterGroupReportsMembersUntilRemoved(t *testing.T) {
 	g.Add(b)
 	require.Eventually(t, func() bool { return a.reports.Load() >= 2 && b.reports.Load() >= 2 }, time.Second, time.Millisecond)
 
+	// a tick that started before Remove can still report a once, so wait for it to finish
 	g.Remove(a)
+	waitTicks := func(n int32) {
+		at := b.reports.Load()
+		require.Eventually(t, func() bool { return b.reports.Load() >= at+n }, time.Second, time.Millisecond)
+	}
+	waitTicks(2)
 	removedAt := a.reports.Load()
-	bAt := b.reports.Load()
-	require.Eventually(t, func() bool { return b.reports.Load() >= bAt+2 }, time.Second, time.Millisecond)
+	waitTicks(2)
 	require.Equal(t, removedAt, a.reports.Load())
 }
 
