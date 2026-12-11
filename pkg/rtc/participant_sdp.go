@@ -327,7 +327,10 @@ func (p *ParticipantImpl) configurePublisherAnswer(answer webrtc.SessionDescript
 
 	// payload type lookup scans the whole answer, resolve it once
 	opusPT, opusPTErr := parsedAnswer.GetPayloadTypeForCodec(sdp.Codec{Name: mime.MimeTypeCodecOpus.String()})
+	opusFmtpPT := strconv.Itoa(int(opusPT))
 	changed := false
+	// the opus fmtp each published section ends up with, empty when its line is dropped
+	var published []string
 	for _, m := range parsedAnswer.MediaDescriptions {
 		switch m.MediaName.Media {
 		case "audio":
@@ -367,27 +370,36 @@ func (p *ParticipantImpl) configurePublisherAnswer(answer webrtc.SessionDescript
 				continue
 			}
 
-			opusFmtpPT := strconv.Itoa(int(opusPT))
-			attrs := m.Attributes[:0]
-			for _, attr := range m.Attributes {
-				if pt, _, _ := strings.Cut(attr.Value, " "); attr.Key == "fmtp" && pt == opusFmtpPT {
-					changed = true
-					var ok bool
-					attr.Value, ok = rewriteOpusFmtp(
-						attr.Value,
-						!slices.Contains(ti.AudioFeatures, livekit.AudioTrackFeature_TF_NO_DTX),
-						slices.Contains(ti.AudioFeatures, livekit.AudioTrackFeature_TF_STEREO),
-					)
-					if !ok {
-						continue
-					}
+			changed = rewriteOpusFmtpAttr(m, opusFmtpPT, func(fmtp string) (string, bool) {
+				fmtp, ok := rewriteOpusFmtp(
+					fmtp,
+					!slices.Contains(ti.AudioFeatures, livekit.AudioTrackFeature_TF_NO_DTX),
+					slices.Contains(ti.AudioFeatures, livekit.AudioTrackFeature_TF_STEREO),
+				)
+				if !ok {
+					fmtp = ""
 				}
-				attrs = append(attrs, attr)
-			}
-			m.Attributes = attrs
+				published = append(published, fmtp)
+				return fmtp, ok
+			}) || changed
 
 		default:
 			continue
+		}
+	}
+
+	// a payload type has one set of parameters across a bundle, so when the published tracks agree,
+	// the audio sections the client does not send on, sendonly or inactive in the answer, take theirs
+	// too. Otherwise libwebrtc reports a bundled payload type collision on the answer, and rejects it
+	// where that check is enforced. A client decodes with the parameters of its own offer, so this
+	// changes nothing it receives.
+	if fmtps := slices.Compact(published); opusPTErr == nil && len(fmtps) == 1 {
+		for _, m := range parsedAnswer.MediaDescriptions {
+			_, sendonly := m.Attribute(sdp.AttrKeySendOnly)
+			_, inactive := m.Attribute(sdp.AttrKeyInactive)
+			if m.MediaName.Media == "audio" && m.MediaName.Port.Value != 0 && (sendonly || inactive) {
+				rewriteOpusFmtpAttr(m, opusFmtpPT, func(string) (string, bool) { return fmtps[0], fmtps[0] != "" })
+			}
 		}
 	}
 
@@ -402,6 +414,25 @@ func (p *ParticipantImpl) configurePublisherAnswer(answer webrtc.SessionDescript
 	}
 	answer.SDP = string(bytes)
 	return answer
+}
+
+// rewrites the section's fmtp line for payload type pt, dropping it when rewrite returns false, and
+// reports whether the section had one
+func rewriteOpusFmtpAttr(m *sdp.MediaDescription, pt string, rewrite func(string) (string, bool)) bool {
+	found := false
+	attrs := m.Attributes[:0]
+	for _, attr := range m.Attributes {
+		if linePT, _, _ := strings.Cut(attr.Value, " "); attr.Key == "fmtp" && linePT == pt {
+			found = true
+			var ok bool
+			if attr.Value, ok = rewrite(attr.Value); !ok {
+				continue
+			}
+		}
+		attrs = append(attrs, attr)
+	}
+	m.Attributes = attrs
+	return found
 }
 
 // rewrites by key, so a leading stereo=1 or usedtx=1 is replaced too and the rest keep their order;

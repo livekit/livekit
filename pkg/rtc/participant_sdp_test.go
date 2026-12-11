@@ -16,6 +16,7 @@ package rtc
 
 import (
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -186,6 +187,114 @@ func TestConfigurePublisherAnswerRewritesOpusFmtpByKey(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newParticipantWithOpusOffer(t, "C", tc.features...)
 			require.Equal(t, tc.want, publisherAnswerFmtp(t, p, tc.fmtp))
+		})
+	}
+}
+
+const echoedOpusFmtp = "minptime=10;stereo=1;useinbandfec=1"
+
+// an answer audio section with opus on payload type 111
+func opusAnswerSection(mid, direction, fmtp string) []string {
+	return []string{
+		"m=audio 9 UDP/TLS/RTP/SAVPF 111",
+		"c=IN IP4 0.0.0.0",
+		"a=mid:" + mid,
+		"a=" + direction,
+		"a=rtpmap:111 opus/48000/2",
+		"a=fmtp:111 " + fmtp,
+	}
+}
+
+// the opus fmtp of each section of the configured answer, "" where the line was dropped
+func configuredOpusFmtps(t *testing.T, p *ParticipantImpl, sections ...[]string) []string {
+	lines := []string{"v=0", "o=- 0 0 IN IP4 127.0.0.1", "s=-", "t=0 0"}
+	for _, section := range sections {
+		lines = append(lines, section...)
+	}
+	answer := p.configurePublisherAnswer(webrtc.SessionDescription{
+		Type: webrtc.SDPTypeAnswer,
+		SDP:  strings.Join(append(lines, ""), "\r\n"),
+	})
+	parsed, err := answer.Unmarshal()
+	require.NoError(t, err)
+	var fmtps []string
+	for _, m := range parsed.MediaDescriptions {
+		fmtp, _ := m.Attribute("fmtp")
+		fmtps = append(fmtps, fmtp)
+	}
+	return fmtps
+}
+
+func TestConfigurePublisherAnswerConformsPlaceholders(t *testing.T) {
+	p := newParticipantWithOpusOffer(t, "C")
+	rejected := opusAnswerSection("4", "sendonly", echoedOpusFmtp)
+	rejected[0] = "m=audio 0 UDP/TLS/RTP/SAVPF 111"
+	fmtps := configuredOpusFmtps(t, p,
+		opusAnswerSection("0", "recvonly", echoedOpusFmtp),
+		opusAnswerSection("1", "sendonly", echoedOpusFmtp),
+		opusAnswerSection("2", "inactive", echoedOpusFmtp),
+		// the client sends tracks the server has no info for yet
+		opusAnswerSection("3", "recvonly", echoedOpusFmtp),
+		opusAnswerSection("5", "sendrecv", echoedOpusFmtp),
+		rejected,
+	)
+	mic := "111 minptime=10;useinbandfec=1;usedtx=1"
+	echoed := "111 " + echoedOpusFmtp
+	require.Equal(t, []string{mic, mic, mic, echoed, echoed, echoed}, fmtps)
+}
+
+func TestConfigurePublisherAnswerDropsPlaceholderFmtpWithThePublishedOne(t *testing.T) {
+	p := newParticipantWithOpusOffer(t, "C", livekit.AudioTrackFeature_TF_NO_DTX)
+	fmtps := configuredOpusFmtps(t, p,
+		opusAnswerSection("0", "recvonly", "stereo=1"),
+		opusAnswerSection("1", "sendonly", "stereo=1"),
+	)
+	require.Equal(t, []string{"", ""}, fmtps)
+}
+
+func TestConfigurePublisherAnswerWithTwoPublishedTracks(t *testing.T) {
+	mono := "111 minptime=10;useinbandfec=1;usedtx=1"
+	stereo := "111 minptime=10;useinbandfec=1;usedtx=1;stereo=1;maxaveragebitrate=510000"
+	for _, tc := range []struct {
+		name     string
+		features []livekit.AudioTrackFeature
+		want     []string
+	}{
+		{
+			name: "placeholders take the parameters they agree on",
+			want: []string{mono, mono, mono},
+		},
+		{
+			name:     "placeholders are left alone when they differ",
+			features: []livekit.AudioTrackFeature{livekit.AudioTrackFeature_TF_STEREO},
+			want:     []string{mono, stereo, "111 " + echoedOpusFmtp},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newParticipantForTest("test")
+			p.AddTrack(&livekit.AddTrackRequest{Cid: "C", Name: "mic", Type: livekit.TrackType_AUDIO})
+			p.AddTrack(&livekit.AddTrackRequest{Cid: "D", Name: "other", Type: livekit.TrackType_AUDIO, AudioFeatures: tc.features})
+			offer := &sdp.SessionDescription{}
+			lines := []string{"v=0", "o=- 0 0 IN IP4 127.0.0.1", "s=-", "t=0 0"}
+			for mid, cid := range []string{"C", "D"} {
+				lines = append(lines,
+					"m=audio 9 UDP/TLS/RTP/SAVPF 111",
+					"c=IN IP4 0.0.0.0",
+					"a=mid:"+strconv.Itoa(mid),
+					"a=msid:- "+cid,
+					"a=sendonly",
+					"a=rtpmap:111 opus/48000/2",
+					"a=fmtp:111 "+echoedOpusFmtp,
+				)
+			}
+			require.NoError(t, offer.UnmarshalString(strings.Join(append(lines, ""), "\r\n")))
+			p.TransportManager.publisher.setRemoteOfferParsed(webrtc.SDPTypeOffer, offer)
+
+			require.Equal(t, tc.want, configuredOpusFmtps(t, p,
+				opusAnswerSection("0", "recvonly", echoedOpusFmtp),
+				opusAnswerSection("1", "recvonly", echoedOpusFmtp),
+				opusAnswerSection("2", "sendonly", echoedOpusFmtp),
+			))
 		})
 	}
 }
