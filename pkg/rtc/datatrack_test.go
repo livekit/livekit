@@ -528,3 +528,37 @@ func TestDataTrackResendDemand(t *testing.T) {
 	dt.ResendDemand()
 	require.Eventually(t, func() bool { return slices.Equal([]bool{false, true, true, true}, reported()) }, time.Second, 5*time.Millisecond)
 }
+
+// A node in the room counts as having subscribers until it reports, so a node that never
+// reports, e. g. an older version during a deploy, does not stop the data.
+func TestDataTrackSubscriberNodesFailOpen(t *testing.T) {
+	dt, reported := newDemandRecordingDataTrack(t, -1)
+	requireReported := func(expected ...bool) {
+		t.Helper()
+		require.Eventually(t, func() bool { return slices.Equal(expected, reported()) }, time.Second, 5*time.Millisecond)
+	}
+
+	// a node already in the room when the track is published
+	dt.AddSubscriberNodes("nodeB")
+	dt.StartDemandUpdates()
+	requireReported(true)
+
+	dt.NotifySubscriptionNode("nodeB", false)
+	requireReported(true, false)
+
+	// adding a node that has reported does not reset what it reported
+	dt.AddSubscriberNodes("nodeB")
+	time.Sleep(20 * time.Millisecond)
+	requireReported(true, false)
+
+	// a node joining the room
+	dt.AddSubscriberNodes("nodeC")
+	requireReported(true, false, true)
+	dt.RemoveSubscriberNode("nodeC")
+	requireReported(true, false, true, false)
+
+	// a node that left and came back has to report again
+	dt.RemoveSubscriberNode("nodeB")
+	dt.AddSubscriberNodes("nodeB")
+	requireReported(true, false, true, false, true)
+}

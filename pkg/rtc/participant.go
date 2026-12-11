@@ -192,36 +192,39 @@ type ParticipantParams struct {
 	PLIThrottleConfig       sfu.PLIThrottleConfig
 	CongestionControlConfig config.CongestionControlConfig
 	// codecs that are enabled for this room
-	PublishEnabledCodecs              []*livekit.Codec
-	SubscribeEnabledCodecs            []*livekit.Codec
-	Logger                            logger.Logger
-	LoggerResolver                    logger.DeferredFieldResolver
-	Reporter                          roomobs.ParticipantSessionReporter
-	ReporterResolver                  roomobs.ParticipantReporterResolver
-	SimTracks                         map[uint32]interceptor.SimulcastTrackInfo
-	Grants                            *auth.ClaimGrants
-	TokenExpiresAt                    time.Time
-	APIKey                            string
-	InitialVersion                    uint32
-	ClientConf                        *livekit.ClientConfiguration
-	ClientInfo                        ClientInfo
-	Region                            string
-	Migration                         bool
-	Reconnect                         bool
-	AdaptiveStream                    bool
-	AllowTCPFallback                  bool
-	TCPFallbackRTTThreshold           int
-	AllowUDPUnstableFallback          bool
-	TURNSEnabled                      bool
-	ParticipantListener               types.LocalParticipantListener
-	ParticipantHelper                 types.LocalParticipantHelper
-	DisableSupervisor                 bool
-	ReconnectOnPublicationError       bool
-	ReconnectOnSubscriptionError      bool
-	ReconnectOnDataChannelError       bool
-	VersionGenerator                  utils.TimedVersionGenerator
-	DisableDynacast                   bool
-	DisableDataTrackDynacast          bool
+	PublishEnabledCodecs         []*livekit.Codec
+	SubscribeEnabledCodecs       []*livekit.Codec
+	Logger                       logger.Logger
+	LoggerResolver               logger.DeferredFieldResolver
+	Reporter                     roomobs.ParticipantSessionReporter
+	ReporterResolver             roomobs.ParticipantReporterResolver
+	SimTracks                    map[uint32]interceptor.SimulcastTrackInfo
+	Grants                       *auth.ClaimGrants
+	TokenExpiresAt               time.Time
+	APIKey                       string
+	InitialVersion               uint32
+	ClientConf                   *livekit.ClientConfiguration
+	ClientInfo                   ClientInfo
+	Region                       string
+	Migration                    bool
+	Reconnect                    bool
+	AdaptiveStream               bool
+	AllowTCPFallback             bool
+	TCPFallbackRTTThreshold      int
+	AllowUDPUnstableFallback     bool
+	TURNSEnabled                 bool
+	ParticipantListener          types.LocalParticipantListener
+	ParticipantHelper            types.LocalParticipantHelper
+	DisableSupervisor            bool
+	ReconnectOnPublicationError  bool
+	ReconnectOnSubscriptionError bool
+	ReconnectOnDataChannelError  bool
+	VersionGenerator             utils.TimedVersionGenerator
+	DisableDynacast              bool
+	DisableDataTrackDynacast     bool
+	// DataTrackSubscriberNodes returns the other nodes in the room, which a published data
+	// track counts as having subscribers until they report otherwise.
+	DataTrackSubscriberNodes          func() []livekit.NodeID
 	SubscriberAllowPause              bool
 	SubscriptionLimitAudio            int32
 	SubscriptionLimitVideo            int32
@@ -1602,7 +1605,7 @@ func (p *ParticipantImpl) SetMigrateInfo(
 			dti,
 		)
 		p.UpDataTrackManager.AddPublishedDataTrack(dt)
-		dt.StartDemandUpdates()
+		p.startDataTrackDemandUpdates(dt)
 	}
 
 	if len(mediaTracks) != 0 || len(dataTracks) != 0 {
@@ -3223,6 +3226,13 @@ func (p *ParticipantImpl) onSubscribedAudioCodecChange(
 		"update", logger.Proto(subscribedAudioCodecUpdate),
 	)
 	return p.sendSubscribedAudioCodecUpdate(subscribedAudioCodecUpdate)
+}
+
+func (p *ParticipantImpl) startDataTrackDemandUpdates(dt *DataTrack) {
+	if p.params.DataTrackSubscriberNodes != nil {
+		dt.AddSubscriberNodes(p.params.DataTrackSubscriberNodes()...)
+	}
+	dt.StartDemandUpdates()
 }
 
 func (p *ParticipantImpl) onDataTrackDemandChange(pubHandle uint32, hasSubscribers bool) error {
