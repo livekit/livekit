@@ -136,6 +136,27 @@ func TestRoomJoin(t *testing.T) {
 		require.Equal(t, numTracks, p.SubscribeToTrackCallCount())
 	})
 
+	t.Run("subscriber activation reaches peers immediately", func(t *testing.T) {
+		rm := newRoomWithParticipants(t, testRoomOpts{num: 1})
+		observer := rm.GetParticipant("p0").(*typesfakes.FakeLocalParticipant)
+		listener := rm.LocalParticipantListener()
+		sub := NewMockParticipant("subscriber", types.CurrentProtocol, false, false, listener)
+		require.NoError(t, rm.Join(sub, nil, nil, iceServersForRoom))
+
+		pi := proto.Clone(sub.ToProto()).(*livekit.ParticipantInfo)
+		pi.State = livekit.ParticipantInfo_ACTIVE
+		sub.StateReturns(pi.State)
+		sub.ToProtoReturns(pi)
+
+		before := observer.SendParticipantUpdateCallCount()
+		listener.OnStateChange(sub)
+		require.Equal(t, before+1, observer.SendParticipantUpdateCallCount())
+		updates := observer.SendParticipantUpdateArgsForCall(before)
+		require.Len(t, updates, 1)
+		require.Equal(t, pi.Sid, updates[0].Sid)
+		require.Equal(t, livekit.ParticipantInfo_ACTIVE, updates[0].State)
+	})
+
 	t.Run("participant state change is broadcasted to others", func(t *testing.T) {
 		rm := newRoomWithParticipants(t, testRoomOpts{num: numParticipants})
 		var changedParticipant types.Participant
