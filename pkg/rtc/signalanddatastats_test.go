@@ -23,6 +23,7 @@ import (
 
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/rtc/types/typesfakes"
+	sfuutils "github.com/livekit/livekit-server/pkg/sfu/utils"
 	"github.com/livekit/livekit-server/pkg/telemetry/telemetryfakes"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/observability/roomobs"
@@ -165,7 +166,7 @@ func TestBytesTrackStatsReportsEmptyMessages(t *testing.T) {
 }
 
 func TestBytesTrackStatsStopReportsOnceAndLeavesGroup(t *testing.T) {
-	group := types.NewStatsReporterGroup(time.Hour)
+	group := sfuutils.NewStatsReporterGroup(time.Hour)
 	defer group.Stop()
 
 	s, reporter := newTestBytesTrackStats("DTR_test", "depth_stats")
@@ -192,7 +193,7 @@ func TestBytesSignalStatsStopBeforeJoinDoesNotReport(t *testing.T) {
 }
 
 func TestBytesTrackStatsStopDuringTicksReportsAllBytes(t *testing.T) {
-	group := types.NewStatsReporterGroup(time.Millisecond)
+	group := sfuutils.NewStatsReporterGroup(time.Millisecond)
 	defer group.Stop()
 
 	s, reporter := newTestBytesTrackStats("DTR_test", "depth_stats")

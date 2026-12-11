@@ -10,6 +10,7 @@ import (
 	"github.com/livekit/livekit-server/pkg/sfu"
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
 	"github.com/livekit/livekit-server/pkg/sfu/pacer"
+	sfuutils "github.com/livekit/livekit-server/pkg/sfu/utils"
 	"github.com/livekit/livekit-server/pkg/telemetry"
 	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/datatrack"
@@ -609,14 +610,14 @@ type FakeLocalParticipant struct {
 	getResponseSinkReturnsOnCall map[int]struct {
 		result1 routing.MessageSink
 	}
-	GetStatsReporterGroupStub        func() *types.StatsReporterGroup
+	GetStatsReporterGroupStub        func() *sfuutils.StatsReporterGroup
 	getStatsReporterGroupMutex       sync.RWMutex
 	getStatsReporterGroupArgsForCall []struct{}
 	getStatsReporterGroupReturns     struct {
-		result1 *types.StatsReporterGroup
+		result1 *sfuutils.StatsReporterGroup
 	}
 	getStatsReporterGroupReturnsOnCall map[int]struct {
-		result1 *types.StatsReporterGroup
+		result1 *sfuutils.StatsReporterGroup
 	}
 	GetSubscribedDataTracksStub        func() []types.DataDownTrack
 	getSubscribedDataTracksMutex       sync.RWMutex
@@ -4785,7 +4786,7 @@ func (fake *FakeLocalParticipant) GetResponseSinkReturnsOnCall(i int, result1 ro
 	}{result1}
 }
 
-func (fake *FakeLocalParticipant) GetStatsReporterGroup() *types.StatsReporterGroup {
+func (fake *FakeLocalParticipant) GetStatsReporterGroup() *sfuutils.StatsReporterGroup {
 	fake.getStatsReporterGroupMutex.Lock()
 	ret, specificReturn := fake.getStatsReporterGroupReturnsOnCall[len(fake.getStatsReporterGroupArgsForCall)]
 	fake.getStatsReporterGroupArgsForCall = append(fake.getStatsReporterGroupArgsForCall, struct{}{})
@@ -4808,32 +4809,32 @@ func (fake *FakeLocalParticipant) GetStatsReporterGroupCallCount() int {
 	return len(fake.getStatsReporterGroupArgsForCall)
 }
 
-func (fake *FakeLocalParticipant) GetStatsReporterGroupCalls(stub func() *types.StatsReporterGroup) {
+func (fake *FakeLocalParticipant) GetStatsReporterGroupCalls(stub func() *sfuutils.StatsReporterGroup) {
 	fake.getStatsReporterGroupMutex.Lock()
 	defer fake.getStatsReporterGroupMutex.Unlock()
 	fake.GetStatsReporterGroupStub = stub
 }
 
-func (fake *FakeLocalParticipant) GetStatsReporterGroupReturns(result1 *types.StatsReporterGroup) {
+func (fake *FakeLocalParticipant) GetStatsReporterGroupReturns(result1 *sfuutils.StatsReporterGroup) {
 	fake.getStatsReporterGroupMutex.Lock()
 	defer fake.getStatsReporterGroupMutex.Unlock()
 	fake.GetStatsReporterGroupStub = nil
 	fake.getStatsReporterGroupReturns = struct {
-		result1 *types.StatsReporterGroup
+		result1 *sfuutils.StatsReporterGroup
 	}{result1}
 }
 
-func (fake *FakeLocalParticipant) GetStatsReporterGroupReturnsOnCall(i int, result1 *types.StatsReporterGroup) {
+func (fake *FakeLocalParticipant) GetStatsReporterGroupReturnsOnCall(i int, result1 *sfuutils.StatsReporterGroup) {
 	fake.getStatsReporterGroupMutex.Lock()
 	defer fake.getStatsReporterGroupMutex.Unlock()
 	fake.GetStatsReporterGroupStub = nil
 	if fake.getStatsReporterGroupReturnsOnCall == nil {
 		fake.getStatsReporterGroupReturnsOnCall = make(map[int]struct {
-			result1 *types.StatsReporterGroup
+			result1 *sfuutils.StatsReporterGroup
 		})
 	}
 	fake.getStatsReporterGroupReturnsOnCall[i] = struct {
-		result1 *types.StatsReporterGroup
+		result1 *sfuutils.StatsReporterGroup
 	}{result1}
 }
 

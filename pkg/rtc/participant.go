@@ -64,6 +64,7 @@ import (
 	"github.com/livekit/livekit-server/pkg/sfu/interceptor"
 	"github.com/livekit/livekit-server/pkg/sfu/pacer"
 	"github.com/livekit/livekit-server/pkg/sfu/streamallocator"
+	sfuutils "github.com/livekit/livekit-server/pkg/sfu/utils"
 	"github.com/livekit/livekit-server/pkg/telemetry"
 	"github.com/livekit/livekit-server/pkg/telemetry/prometheus"
 	sutils "github.com/livekit/livekit-server/pkg/utils"
@@ -336,7 +337,7 @@ type ParticipantImpl struct {
 	updateLock  utils.Mutex
 
 	dataChannelStats *BytesTrackStats
-	bytesStatsGroup  *types.StatsReporterGroup
+	bytesStatsGroup  *sfuutils.StatsReporterGroup
 
 	reliableDataInfo reliableDataInfo
 
@@ -438,7 +439,7 @@ func NewParticipant(params ParticipantParams) (*ParticipantImpl, error) {
 	p.version.Store(params.InitialVersion)
 	p.timedVersion.Update(params.VersionGenerator.Next())
 
-	p.bytesStatsGroup = types.NewStatsReporterGroup(BytesTrackStatsReportInterval)
+	p.bytesStatsGroup = sfuutils.NewStatsReporterGroup(BytesTrackStatsReportInterval)
 	p.dataChannelStats = NewBytesTrackStats(
 		p.params.Country,
 		BytesTrackIDForParticipantID(BytesTrackTypeData, p.ID()),
@@ -576,7 +577,7 @@ func (p *ParticipantImpl) GetReporter() roomobs.ParticipantSessionReporter {
 	return p.params.Reporter
 }
 
-func (p *ParticipantImpl) GetStatsReporterGroup() *types.StatsReporterGroup {
+func (p *ParticipantImpl) GetStatsReporterGroup() *sfuutils.StatsReporterGroup {
 	return p.bytesStatsGroup
 }
 
