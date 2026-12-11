@@ -16,7 +16,6 @@ package rtc
 
 import (
 	"errors"
-	"slices"
 	"sync"
 
 	"github.com/frostbyte73/core"
@@ -121,9 +120,14 @@ func (d *DataTrack) AddSubscriber(sub types.LocalParticipant) (types.DataDownTra
 		return nil, errAlreadySubscribed
 	}
 
+	handle := sub.GetNextSubscribedDataTrackHandle()
+	if handle == 0 {
+		return nil, errors.New("data track subscriber handles exhausted")
+	}
 	bytesStats := NewBytesTrackStats(
 		sub.GetCountry(),
 		d.ID(),
+		d.Name(),
 		sub.ID(),
 		sub.Kind(),
 		sub.KindDetails(),
@@ -134,7 +138,7 @@ func (d *DataTrack) AddSubscriber(sub types.LocalParticipant) (types.DataDownTra
 		Logger:           sub.GetLogger().WithValues("trackID", d.ID()),
 		SubscriberID:     sub.ID(),
 		PublishDataTrack: d,
-		Handle:           sub.GetNextSubscribedDataTrackHandle(),
+		Handle:           handle,
 		Transport:        sub.GetDataTrackTransport(),
 		BytesTrackStats:  bytesStats,
 	})
@@ -170,21 +174,31 @@ func (d *DataTrack) IsSubscriber(subID livekit.ParticipantID) bool {
 }
 
 func (d *DataTrack) RevokeDisallowedSubscribers(allowedSubscriberIdentities []livekit.ParticipantIdentity) []livekit.ParticipantIdentity {
-	var revokedSubscriberIdentities []livekit.ParticipantIdentity
-
 	d.lock.Lock()
-	disallowed := make(map[livekit.ParticipantID]livekit.ParticipantIdentity)
+	if len(d.subscribedTracks) == 0 {
+		d.lock.Unlock()
+		return nil
+	}
+
+	allowedSet := buildAllowedSubscriberSet(len(d.subscribedTracks), allowedSubscriberIdentities)
+
+	var disallowed map[livekit.ParticipantID]livekit.ParticipantIdentity
 	for subID, subscribedTrack := range d.subscribedTracks {
 		if IsParticipantExemptFromTrackPermissionsRestrictions(subscribedTrack.subscriber) {
 			continue
 		}
 
-		if !slices.Contains(allowedSubscriberIdentities, subscribedTrack.subscriber.Identity()) {
-			disallowed[subID] = subscribedTrack.subscriber.Identity()
+		subIdentity := subscribedTrack.subscriber.Identity()
+		if !isSubscriberAllowed(allowedSubscriberIdentities, allowedSet, subIdentity) {
+			if disallowed == nil {
+				disallowed = make(map[livekit.ParticipantID]livekit.ParticipantIdentity)
+			}
+			disallowed[subID] = subIdentity
 		}
 	}
 	d.lock.Unlock()
 
+	var revokedSubscriberIdentities []livekit.ParticipantIdentity
 	for subID, subIdentity := range disallowed {
 		d.logger.Infow("revoking data track subscription",
 			"subscriber", subIdentity,
@@ -220,6 +234,9 @@ func (d *DataTrack) HandlePacket(data []byte, packet *datatrack.Packet, arrivalT
 	d.stats.Update(packet, arrivalTime, len(data))
 	if d.params.BytesTrackStats != nil {
 		d.params.BytesTrackStats.AddBytes(uint64(len(data)), false)
+		if packet.IsFinalOfFrame {
+			d.params.BytesTrackStats.AddFrame(false)
+		}
 	}
 
 	d.downTrackSpreader.Broadcast(func(dts types.DataTrackSender) {

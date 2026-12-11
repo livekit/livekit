@@ -313,6 +313,7 @@ func newTestRoomService(limitConf config.LimitConfig) *TestRoomService {
 		rpc.NewTopicFormatter(),
 		&rpcfakes.FakeTypedRoomClient{},
 		participantClient,
+		service.NilRevokeTokenClient{},
 	)
 	if err != nil {
 		panic(err)
@@ -363,4 +364,16 @@ type TestRoomService struct {
 	allocator         *servicefakes.FakeRoomAllocator
 	store             *servicefakes.FakeServiceStore
 	participantClient *rpcfakes.FakeTypedParticipantClient
+}
+
+func TestCreateRoomRejectsExcessAgentDispatches(t *testing.T) {
+	limitConf := config.DefaultConfig.Limit
+	svc := newTestRoomService(limitConf)
+	ctx := service.WithGrants(context.Background(), &auth.ClaimGrants{Video: &auth.VideoGrant{RoomCreate: true}}, "key")
+	req := &livekit.CreateRoomRequest{Name: "room", Agents: make([]*livekit.RoomAgentDispatch, limitConf.MaxAgentDispatchesPerRoom+1)}
+	_, err := svc.CreateRoom(ctx, req)
+	require.Error(t, err)
+	twirpErr, ok := err.(twirp.Error)
+	require.True(t, ok)
+	require.Equal(t, twirp.InvalidArgument, twirpErr.Code())
 }

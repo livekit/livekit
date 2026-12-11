@@ -16,6 +16,8 @@ package videolayerselector
 
 import (
 	"fmt"
+
+	dd "github.com/livekit/livekit-server/pkg/sfu/rtpextension/dependencydescriptor"
 )
 
 // ----------------------------------------------------------------------
@@ -98,11 +100,17 @@ func (s *SelectorDecisionCache) ExpectDecision(entity uint64, f func(entity uint
 		return false
 	}
 
-	if entity < s.last {
-		offset := s.last - entity
-		if offset >= s.numEntries {
-			return false // too old
-		}
+	if entity > s.last && entity-s.last >= s.numEntries {
+		return false // outside the bounded look-ahead window
+	}
+	if entity <= s.last && s.last-entity >= s.numEntries {
+		return false // too old
+	}
+	// At most one callback for each chain can wait on a frame, and a descriptor
+	// has at most MaxDecodeTargets chains. Bound this API too, even if a caller
+	// fails to deduplicate.
+	if len(s.onExpectEntityChanged[entity]) >= dd.MaxDecodeTargets {
+		return false
 	}
 
 	s.onExpectEntityChanged[entity] = append(s.onExpectEntityChanged[entity], f)

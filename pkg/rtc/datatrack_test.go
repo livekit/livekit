@@ -15,10 +15,14 @@
 package rtc
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/livekit/livekit-server/pkg/config"
+	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/rtc/types/typesfakes"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
@@ -31,6 +35,7 @@ func newTestDataTrackSubscriber(id livekit.ParticipantID, identity livekit.Parti
 	sub.IdentityReturns(identity)
 	sub.IsRecorderReturns(isRecorder)
 	sub.GetLoggerReturns(logger.GetLogger())
+	sub.GetNextSubscribedDataTrackHandleReturns(1)
 	sub.GetReporterReturns(roomobs.NewNoopParticipantSessionReporter())
 	sub.GetTelemetryListenerReturns(&typesfakes.FakeParticipantTelemetryListener{})
 	return sub
@@ -68,4 +73,292 @@ func TestDataTrackRevokeDisallowedSubscribers(t *testing.T) {
 	require.True(t, dt.IsSubscriber(allowed.ID()))
 	require.False(t, dt.IsSubscriber(disallowed.ID()))
 	require.True(t, dt.IsSubscriber(recorder.ID()))
+}
+
+type benchDataTrackParticipant struct {
+	types.LocalParticipant
+	id       livekit.ParticipantID
+	identity livekit.ParticipantIdentity
+}
+
+func (p *benchDataTrackParticipant) ID() livekit.ParticipantID             { return p.id }
+func (p *benchDataTrackParticipant) Identity() livekit.ParticipantIdentity { return p.identity }
+func (p *benchDataTrackParticipant) IsRecorder() bool                      { return false }
+
+func newTestRevokeDataTrack(sid, name string) *DataTrack {
+	return NewDataTrack(
+		DataTrackParams{
+			Logger:              logger.GetLogger(),
+			ParticipantID:       func() livekit.ParticipantID { return "pubID" },
+			ParticipantIdentity: "pub",
+		},
+		&livekit.DataTrackInfo{
+			PubHandle: 1,
+			Sid:       sid,
+			Name:      name,
+		},
+	)
+}
+
+func newTestDataTrackAllowedIdentities(n int) []livekit.ParticipantIdentity {
+	allowed := make([]livekit.ParticipantIdentity, 0, n)
+	for i := range n {
+		allowed = append(allowed, livekit.ParticipantIdentity(fmt.Sprintf("sub_%04d", i)))
+	}
+	return allowed
+}
+
+func addTestDataTrackSubscribers(t *testing.T, dt *DataTrack, n int, includeRecorder bool) {
+	t.Helper()
+	for i := range n {
+		id := livekit.ParticipantID(fmt.Sprintf("PA_%04d", i))
+		identity := livekit.ParticipantIdentity(fmt.Sprintf("sub_%04d", i))
+		_, err := dt.AddSubscriber(newTestDataTrackSubscriber(id, identity, false))
+		require.NoError(t, err)
+	}
+	if includeRecorder {
+		_, err := dt.AddSubscriber(newTestDataTrackSubscriber("PA_rec", "rec", true))
+		require.NoError(t, err)
+	}
+}
+
+func TestDataTrackRevokeDisallowedSubscribersLargeAllowlist(t *testing.T) {
+	t.Run("empty subscribers", func(t *testing.T) {
+		dt := newTestRevokeDataTrack("DTR_empty", "empty")
+		defer dt.Close()
+		require.Empty(t, dt.RevokeDisallowedSubscribers([]livekit.ParticipantIdentity{"sub_0000"}))
+	})
+
+	t.Run("single subscriber with large allowlist", func(t *testing.T) {
+		dt := newTestRevokeDataTrack("DTR_single", "single")
+		defer dt.Close()
+		addTestDataTrackSubscribers(t, dt, 1, false)
+
+		allowed := newTestDataTrackAllowedIdentities(15)
+		require.Empty(t, dt.RevokeDisallowedSubscribers(allowed))
+		require.True(t, dt.IsSubscriber("PA_0000"))
+
+		revoked := dt.RevokeDisallowedSubscribers(allowed[1:])
+		require.Equal(t, []livekit.ParticipantIdentity{"sub_0000"}, revoked)
+		require.False(t, dt.IsSubscriber("PA_0000"))
+	})
+
+	t.Run("non-nil empty allowlist revokes all non-exempt", func(t *testing.T) {
+		dt := newTestRevokeDataTrack("DTR_empty_allow", "empty_allow")
+		defer dt.Close()
+		addTestDataTrackSubscribers(t, dt, 3, true)
+
+		revoked := dt.RevokeDisallowedSubscribers([]livekit.ParticipantIdentity{})
+		require.ElementsMatch(t, []livekit.ParticipantIdentity{"sub_0000", "sub_0001", "sub_0002"}, revoked)
+		require.True(t, dt.IsSubscriber("PA_rec"))
+		require.Empty(t, dt.RevokeDisallowedSubscribers([]livekit.ParticipantIdentity{}))
+	})
+
+	t.Run("threshold boundary and large allowlist", func(t *testing.T) {
+		dt := newTestRevokeDataTrack("DTR_test", "test")
+		defer dt.Close()
+		addTestDataTrackSubscribers(t, dt, 20, true)
+
+		revoked := dt.RevokeDisallowedSubscribers(newTestDataTrackAllowedIdentities(15))
+		expected := []livekit.ParticipantIdentity{"sub_0015", "sub_0016", "sub_0017", "sub_0018", "sub_0019"}
+		require.ElementsMatch(t, expected, revoked)
+		require.Empty(t, dt.RevokeDisallowedSubscribers(newTestDataTrackAllowedIdentities(15)))
+
+		revokedBoundary := dt.RevokeDisallowedSubscribers(newTestDataTrackAllowedIdentities(allowedSubscribersMapThreshold))
+		require.Len(t, revokedBoundary, 15-allowedSubscribersMapThreshold)
+
+		for i := range allowedSubscribersMapThreshold {
+			require.True(t, dt.IsSubscriber(livekit.ParticipantID(fmt.Sprintf("PA_%04d", i))))
+		}
+		for i := allowedSubscribersMapThreshold; i < 20; i++ {
+			require.False(t, dt.IsSubscriber(livekit.ParticipantID(fmt.Sprintf("PA_%04d", i))))
+		}
+		require.True(t, dt.IsSubscriber("PA_rec"))
+	})
+}
+
+func TestDataTrackRevokeDisallowedSubscribersConcurrent(t *testing.T) {
+	dt := newTestRevokeDataTrack("DTR_conc", "conc")
+	defer dt.Close()
+
+	_, err := dt.AddSubscriber(newTestDataTrackSubscriber("PA_rec", "rec", true))
+	require.NoError(t, err)
+
+	allowlists := [][]livekit.ParticipantIdentity{
+		newTestDataTrackAllowedIdentities(20),
+		newTestDataTrackAllowedIdentities(allowedSubscribersMapThreshold),
+		{},
+	}
+
+	var wg sync.WaitGroup
+	for w := range 4 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := range 30 {
+				idx := (worker*7 + i) % 24
+				id := livekit.ParticipantID(fmt.Sprintf("PA_%04d", idx))
+				identity := livekit.ParticipantIdentity(fmt.Sprintf("sub_%04d", idx))
+				_, _ = dt.AddSubscriber(newTestDataTrackSubscriber(id, identity, false))
+				if i%3 == 0 {
+					dt.RemoveSubscriber(id)
+				}
+			}
+		}(w)
+	}
+
+	for r := range 4 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := range 40 {
+				_ = dt.RevokeDisallowedSubscribers(allowlists[(worker+i)%len(allowlists)])
+			}
+		}(r)
+	}
+	wg.Wait()
+
+	require.True(t, dt.IsSubscriber("PA_rec"))
+}
+
+func BenchmarkDataTrackRevokeDisallowedSubscribers(b *testing.B) {
+	for _, size := range []int{100, 500, 1000} {
+		b.Run(fmt.Sprintf("subscribers_%d", size), func(b *testing.B) {
+			dt := newTestRevokeDataTrack("DTR_bench", "bench")
+			defer dt.Close()
+
+			for i := range size {
+				id := livekit.ParticipantID(fmt.Sprintf("PA_%04d", i))
+				identity := livekit.ParticipantIdentity(fmt.Sprintf("sub_%04d", i))
+				dt.subscribedTracks[id] = subscribedDataTrack{
+					subscriber: &benchDataTrackParticipant{id: id, identity: identity},
+				}
+			}
+			allowed := newTestDataTrackAllowedIdentities(size)
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				_ = dt.RevokeDisallowedSubscribers(allowed)
+			}
+		})
+	}
+}
+
+func TestDataTrackHandleExhaustion(t *testing.T) {
+	p := &ParticipantImpl{nextSubscribedDataTrackHandle: 65534}
+	require.EqualValues(t, 65535, p.GetNextSubscribedDataTrackHandle())
+	require.Zero(t, p.GetNextSubscribedDataTrackHandle())
+	require.Zero(t, p.GetNextSubscribedDataTrackHandle())
+	dt := NewDataTrack(DataTrackParams{Logger: logger.GetLogger(), ParticipantID: func() livekit.ParticipantID { return "pub" }}, &livekit.DataTrackInfo{Sid: "DTR_test"})
+	defer dt.Close()
+	sub := &typesfakes.FakeLocalParticipant{}
+	sub.IDReturns("sub")
+	_, err := dt.AddSubscriber(sub)
+	require.ErrorContains(t, err, "handles exhausted")
+	require.False(t, dt.IsSubscriber("sub"))
+}
+
+func TestDataTrackManagerAdmissionAndClose(t *testing.T) {
+	listener := &typesfakes.FakeLocalParticipantListener{}
+	p := &typesfakes.FakeParticipant{}
+	p.GetParticipantListenerReturns(listener)
+	limitConfig := config.DefaultConfig.Limit
+	manager := NewUpDataTrackManager(UpDataTrackManagerParams{Logger: logger.GetLogger(), Participant: p, LimitConfig: limitConfig})
+	track := func(handle uint16, name string) *typesfakes.FakeDataTrack {
+		dt := &typesfakes.FakeDataTrack{}
+		dt.PubHandleReturns(handle)
+		dt.NameReturns(name)
+		return dt
+	}
+	first := track(1, "first")
+	require.Equal(t, livekit.RequestResponse_OK, manager.AddPublishedDataTrack(first))
+	duplicate := track(1, "duplicate")
+	require.Equal(t, livekit.RequestResponse_DUPLICATE_HANDLE, manager.AddPublishedDataTrack(duplicate))
+	require.Equal(t, 1, duplicate.CloseCallCount())
+	for i := 2; i <= limitConfig.MaxDataTracksPerParticipant; i++ {
+		require.Equal(t, livekit.RequestResponse_OK, manager.AddPublishedDataTrack(track(uint16(i), fmt.Sprint(i))))
+	}
+	overflow := track(30, "overflow")
+	require.Equal(t, livekit.RequestResponse_LIMIT_EXCEEDED, manager.AddPublishedDataTrack(overflow))
+	require.Equal(t, 1, overflow.CloseCallCount())
+	manager.Close()
+	require.Empty(t, manager.GetPublishedDataTracks())
+	late := track(31, "late")
+	require.Equal(t, livekit.RequestResponse_NOT_ALLOWED, manager.AddPublishedDataTrack(late))
+	require.Equal(t, 1, late.CloseCallCount())
+}
+
+func TestDataTrackManagerConcurrentDuplicate(t *testing.T) {
+	listener := &typesfakes.FakeLocalParticipantListener{}
+	p := &typesfakes.FakeParticipant{}
+	p.GetParticipantListenerReturns(listener)
+	manager := NewUpDataTrackManager(UpDataTrackManagerParams{Participant: p})
+	defer manager.Close()
+	var wg sync.WaitGroup
+	results := make(chan livekit.RequestResponse_Reason, 16)
+	for range 16 {
+		wg.Go(func() {
+			dt := &typesfakes.FakeDataTrack{}
+			dt.PubHandleReturns(1)
+			dt.NameReturns("same")
+			results <- manager.AddPublishedDataTrack(dt)
+		})
+	}
+	wg.Wait()
+	close(results)
+	accepted := 0
+	for reason := range results {
+		if reason == livekit.RequestResponse_OK {
+			accepted++
+		}
+	}
+	require.Equal(t, 1, accepted)
+	require.Len(t, manager.GetPublishedDataTracks(), 1)
+}
+
+func TestDataTrackPublicationNotificationRacesClose(t *testing.T) {
+	listener := &typesfakes.FakeLocalParticipantListener{}
+	p := &typesfakes.FakeParticipant{}
+	p.GetParticipantListenerReturns(listener)
+	manager := NewUpDataTrackManager(UpDataTrackManagerParams{Participant: p})
+	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var lock sync.Mutex
+	lastEvent := ""
+	listener.OnDataTrackPublishedCalls(func(types.Participant, types.DataTrack) {
+		close(entered)
+		<-release
+		lock.Lock()
+		lastEvent = "published"
+		lock.Unlock()
+	})
+	listener.OnDataTrackUnpublishedCalls(func(types.Participant, types.DataTrack) { lock.Lock(); lastEvent = "unpublished"; lock.Unlock() })
+	dt := &typesfakes.FakeDataTrack{}
+	dt.PubHandleReturns(1)
+	dt.NameReturns("test")
+	go func() { defer close(done); manager.AddPublishedDataTrack(dt) }()
+	<-entered
+	manager.Close()
+	close(release)
+	<-done
+	require.Empty(t, manager.GetPublishedDataTracks())
+	lock.Lock()
+	defer lock.Unlock()
+	require.Equal(t, "unpublished", lastEvent)
+}
+
+func TestDataTrackCloseNotifiesUnpublish(t *testing.T) {
+	listener := &typesfakes.FakeLocalParticipantListener{}
+	p := &typesfakes.FakeParticipant{}
+	p.GetParticipantListenerReturns(listener)
+	manager := NewUpDataTrackManager(UpDataTrackManagerParams{Participant: p})
+	dt := &typesfakes.FakeDataTrack{}
+	dt.PubHandleReturns(1)
+	dt.NameReturns("track")
+	manager.AddPublishedDataTrack(dt)
+	manager.Close()
+	manager.Close()
+	require.Equal(t, 1, dt.CloseCallCount())
+	require.Equal(t, 1, listener.OnDataTrackUnpublishedCallCount())
+	require.Empty(t, manager.GetPublishedDataTracks())
 }

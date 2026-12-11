@@ -3,9 +3,13 @@
 package router
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/livekit/livekit-server/pkg/limits"
 )
 
 func matches(t *testing.T, tpl, path string) bool {
@@ -91,4 +95,17 @@ func TestParseTemplateLenientBraces(t *testing.T) {
 		require.NoError(t, err, tpl)
 		require.Equal(t, tpl, tt.String())
 	}
+}
+
+func TestTemplateComplexityIsBounded(t *testing.T) {
+	_, err := ParseTemplate("/" + strings.Repeat("x", limits.MaxPathTemplateLength))
+	require.Error(t, err)
+	var tpl strings.Builder
+	for i := 0; i < limits.MaxPathTemplateParams; i++ {
+		fmt.Fprintf(&tpl, "/{p%d}", i)
+	}
+	_, err = ParseTemplate(tpl.String())
+	require.NoError(t, err)
+	_, err = ParseTemplate(tpl.String() + "/{extra}")
+	require.Error(t, err)
 }

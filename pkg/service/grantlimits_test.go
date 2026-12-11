@@ -82,6 +82,43 @@ func ConnectLimitCases() []ConnectLimitCase {
 			Err:   ErrAttributeExceedsLimits,
 		},
 		{
+			Name:  "room config metadata exceeds",
+			Limit: config.LimitConfig{MaxMetadataSize: 5},
+			Grant: grantWith(func(g *auth.ClaimGrants) { g.RoomConfig = &auth.RoomConfiguration{Metadata: "abcdefg"} }),
+			Err:   ErrMetadataExceedsLimits,
+		},
+		{
+			Name:  "room config agent metadata exceeds",
+			Limit: config.LimitConfig{MaxMetadataSize: 5},
+			Grant: grantWith(func(g *auth.ClaimGrants) {
+				g.RoomConfig = &auth.RoomConfiguration{Agents: []*livekit.RoomAgentDispatch{{Metadata: "abcdefg"}}}
+			}),
+			Err: ErrMetadataExceedsLimits,
+		},
+		{
+			Name:  "room config agent attributes exceeds",
+			Limit: config.LimitConfig{MaxAttributesSize: 5},
+			Grant: grantWith(func(g *auth.ClaimGrants) {
+				g.RoomConfig = &auth.RoomConfiguration{Agents: []*livekit.RoomAgentDispatch{{Attributes: map[string]string{"k": "abcdefg"}}}}
+			}),
+			Err: ErrAttributeExceedsLimits,
+		},
+		{
+			Name:  "room config agent lk attributes exceeds",
+			Limit: config.LimitConfig{MaxLKAttributesSize: 5},
+			Grant: grantWith(func(g *auth.ClaimGrants) {
+				g.RoomConfig = &auth.RoomConfiguration{Agents: []*livekit.RoomAgentDispatch{{Attributes: map[string]string{"lk.k": "abcdefg"}}}}
+			}),
+			Err: ErrAttributeExceedsLimits,
+		},
+		{
+			Name: "room config agent invalid thread id",
+			Grant: grantWith(func(g *auth.ClaimGrants) {
+				g.RoomConfig = &auth.RoomConfiguration{Agents: []*livekit.RoomAgentDispatch{{ThreadId: "not-a-thread-id"}}}
+			}),
+			Err: ErrInvalidAgentThreadID,
+		},
+		{
 			Name:  "lk attributes exceeds",
 			Limit: config.LimitConfig{MaxAttributesSize: 100, MaxLKAttributesSize: 5},
 			Grant: grantWith(func(g *auth.ClaimGrants) { g.Attributes = map[string]string{"lk.k": "abcdefg"} }),
@@ -125,13 +162,14 @@ func TestConnectLimits(t *testing.T) {
 		})
 	}
 
-	t.Run("signal/identity exceeds after publish suffix", func(t *testing.T) {
+	t.Run("signal/reject identity suffix", func(t *testing.T) {
 		g := baseGrant()
 		g.Video.SetCanPublish(true)
-		// "id" fits a limit of 5, but the final identity "id#abcd" does not
+		// A client may never choose a second token identity.
 		params := ValidateConnectRequestParams{publish: "abcd"}
 		_, code, err := ValidateConnectRequest(logger.GetLogger(), grantRequest(g), config.LimitConfig{MaxParticipantIdentityLength: 5}, params, nil, stubRoomAllocator{})
-		require.ErrorIs(t, err, ErrParticipantIdentityExceedsLimits)
+		require.ErrorContains(t, err, "suffix is no longer supported")
+		require.Equal(t, "id", g.Identity)
 		require.Equal(t, http.StatusBadRequest, code)
 	})
 
@@ -140,6 +178,13 @@ func TestConnectLimits(t *testing.T) {
 		_, code, err := ValidateConnectRequest(logger.GetLogger(), grantRequest(baseGrant()), limit, ValidateConnectRequestParams{}, nil, stubRoomAllocator{})
 		require.NoError(t, err)
 		require.Equal(t, http.StatusOK, code)
+	})
+
+	t.Run("room config with a nil agent", func(t *testing.T) {
+		g := baseGrant()
+		g.RoomConfig = &auth.RoomConfiguration{Agents: []*livekit.RoomAgentDispatch{nil}}
+		limit := config.LimitConfig{MaxMetadataSize: 5, MaxAttributesSize: 5}
+		require.NoError(t, CheckConnectLimits(logger.GetLogger(), limit, g.Identity, livekit.RoomName(g.Video.Room), g))
 	})
 
 	t.Run("lk attributes do not count against attributes limit", func(t *testing.T) {

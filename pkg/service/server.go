@@ -87,6 +87,7 @@ func NewLivekitServer(conf *config.Config,
 	telemetryService telemetry.TelemetryService,
 	signalServer *SignalServer,
 	turnServer *turn.Server,
+	tokenRevocationStore TokenRevocationStore,
 	currentNode routing.LocalNode,
 ) (s *LivekitServer, err error) {
 	s = &LivekitServer{
@@ -146,7 +147,7 @@ func NewLivekitServer(conf *config.Config,
 	}
 
 	s.httpServer = &http.Server{
-		Handler: NewHTTPHandler(conf, keyProvider, mux, agentFront),
+		Handler: NewHTTPHandler(conf, keyProvider, tokenRevocationStore, mux, agentFront),
 	}
 
 	if conf.PrometheusPort > 0 {
@@ -195,7 +196,8 @@ func NewLivekitServer(conf *config.Config,
 		wtMux.Handle("/agent", agentWTService)
 
 		s.webtransportServer = NewWebTransportServer(tlsConf)
-		s.webtransportServer.H3.Handler = NewWebTransportHandler(keyProvider, s.webtransportServer, wtMux)
+		s.webtransportServer.ConfigureReceiveWindows(conf.Agents.Endpoints.MaxStreams)
+		s.webtransportServer.H3.Handler = NewWebTransportHandler(keyProvider, tokenRevocationStore, s.webtransportServer, wtMux)
 	}
 
 	if err = router.RemoveDeadNodes(); err != nil {
@@ -487,7 +489,7 @@ func (s *LivekitServer) backgroundWorker() {
 // NewHTTPHandler builds the node's public HTTP handler: the agent endpoint prefix
 // on its own middleware chain, everything else on the API chain. A nil agentFront
 // leaves the prefix unserved, and those paths fall through to apiHandler.
-func NewHTTPHandler(conf *config.Config, keyProvider auth.KeyProvider, apiHandler, agentFront http.Handler) http.Handler {
+func NewHTTPHandler(conf *config.Config, keyProvider auth.KeyProvider, tokenRevocationStore TokenRevocationStore, apiHandler, agentFront http.Handler) http.Handler {
 	apiMiddlewares := []negroni.Handler{
 		// always first
 		negroni.NewRecovery(),
@@ -502,11 +504,13 @@ func NewHTTPHandler(conf *config.Config, keyProvider auth.KeyProvider, apiHandle
 		NewAgentEndpointCORS(),
 	}
 	if keyProvider != nil {
-		authMiddleware := NewAPIKeyAuthMiddleware(keyProvider)
+		authMiddleware := NewAPIKeyAuthMiddleware(keyProvider, tokenRevocationStore)
 		apiMiddlewares = append(apiMiddlewares, authMiddleware)
 		agentMiddlewares = append(agentMiddlewares, authMiddleware)
 	}
 
+	// after the body limiter, which bounds what the guard reads
+	apiMiddlewares = append(apiMiddlewares, newAPIDecodeGuard(conf.Limit.MaxAPIRequestBodySize))
 	api := configureMiddlewares(apiHandler, apiMiddlewares...)
 	var dispatch http.Handler = api
 	if agentFront != nil {
