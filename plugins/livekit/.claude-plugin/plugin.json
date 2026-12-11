@@ -1,6 +1,5 @@
 {
   "name": "livekit-server",
-  "displayName": "LiveKit Server",
   "version": "1.13.11",
   "description": "Run, configure, build, and deploy the LiveKit WebRTC SFU server. Skills cover livekit-server --dev, YAML/CLI config, mage/Docker workflows, and self-hosting with Redis, TURN, and Helm.",
   "author": {
@@ -10,11 +9,6 @@
   "homepage": "https://docs.livekit.io/transport/self-hosting/",
   "repository": "https://github.com/livekit/livekit",
   "license": "Apache-2.0",
-  "icon": "./assets/logo.png",
-  "documentationUrl": "https://docs.livekit.io/transport/self-hosting/",
-  "supportUrl": "https://github.com/livekit/livekit/issues",
-  "privacyPolicyUrl": "https://livekit.io/legal/privacy-policy",
-  "termsOfServiceUrl": "https://livekit.io/legal/terms-of-service",
   "keywords": [
     "livekit",
     "webrtc",
