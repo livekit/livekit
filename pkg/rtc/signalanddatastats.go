@@ -26,7 +26,6 @@ import (
 	"go.uber.org/atomic"
 
 	"github.com/livekit/livekit-server/pkg/rtc/types"
-	sfuutils "github.com/livekit/livekit-server/pkg/sfu/utils"
 	"github.com/livekit/livekit-server/pkg/telemetry"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/observability/roomobs"
@@ -69,7 +68,7 @@ type BytesTrackStats struct {
 	totalSendMessages, totalRecvMessages atomic.Uint32
 	telemetryListener                    func() types.ParticipantTelemetryListener
 	reporter                             roomobs.TrackReporter
-	group                                *sfuutils.StatsReporterGroup
+	group                                *types.StatsReporterGroup
 	reportMu                             sync.Mutex
 	lastReportAt                         time.Time
 	done                                 core.Fuse
@@ -84,7 +83,7 @@ func NewBytesTrackStats(
 	kindDetails []livekit.ParticipantInfo_KindDetail,
 	telemetryListener func() types.ParticipantTelemetryListener,
 	participantReporter roomobs.ParticipantSessionReporter,
-	group *sfuutils.StatsReporterGroup,
+	group *types.StatsReporterGroup,
 ) *BytesTrackStats {
 	s := &BytesTrackStats{
 		country:           country,

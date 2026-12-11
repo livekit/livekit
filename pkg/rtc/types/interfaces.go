@@ -33,7 +33,6 @@ import (
 	"github.com/livekit/livekit-server/pkg/sfu"
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
 	"github.com/livekit/livekit-server/pkg/sfu/pacer"
-	sfuutils "github.com/livekit/livekit-server/pkg/sfu/utils"
 	"github.com/livekit/livekit-server/pkg/telemetry"
 	"github.com/livekit/protocol/datatrack"
 
@@ -491,7 +490,7 @@ type LocalParticipant interface {
 	GetLoggerResolver() logger.DeferredFieldResolver
 	GetReporter() roomobs.ParticipantSessionReporter
 	GetReporterResolver() roomobs.ParticipantReporterResolver
-	GetStatsReporterGroup() *sfuutils.StatsReporterGroup
+	GetStatsReporterGroup() *StatsReporterGroup
 	GetAdaptiveStream() bool
 	GetEnableStartAtDesiredQuality() bool
 	ProtocolVersion() ProtocolVersion
