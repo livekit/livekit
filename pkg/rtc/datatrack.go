@@ -133,6 +133,7 @@ func (d *DataTrack) AddSubscriber(sub types.LocalParticipant) (types.DataDownTra
 		sub.KindDetails(),
 		sub.GetTelemetryListener,
 		sub.GetReporter(),
+		sub.GetStatsReporterGroup(),
 	)
 	dataDownTrack, err := NewDataDownTrack(DataDownTrackParams{
 		Logger:           sub.GetLogger().WithValues("trackID", d.ID()),

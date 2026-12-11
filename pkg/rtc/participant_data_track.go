@@ -143,6 +143,7 @@ func (p *ParticipantImpl) HandlePublishDataTrackRequest(req *livekit.PublishData
 				p.KindDetails(),
 				p.GetTelemetryListener,
 				p.params.Reporter,
+				p.bytesStatsGroup,
 			),
 		},
 		dti,
