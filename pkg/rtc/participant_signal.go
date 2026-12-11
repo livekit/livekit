@@ -254,6 +254,9 @@ func (p *ParticipantImpl) reconnectResponseSentAndFlush() error {
 	p.queuedUpdates = nil
 	p.updateLock.Unlock()
 
+	// demand computed before the connection was ready was dropped
+	p.resendDataTrackDemand()
+
 	if len(queuedUpdates) > 0 {
 		return p.SendParticipantUpdate(queuedUpdates)
 	}
@@ -265,6 +268,9 @@ func (p *ParticipantImpl) reconnectResponseSentAndFlush() error {
 // handshake. Called when the connection opens, including when it opens without a
 // ReconnectResponse having been written.
 func (p *ParticipantImpl) flushQueuedUpdates() {
+	// data track demand is not queued while the connection is closed, send the current state
+	p.resendDataTrackDemand()
+
 	p.updateLock.Lock()
 	queuedUpdates := p.queuedUpdates
 	p.queuedUpdates = nil
@@ -477,6 +483,20 @@ func (p *ParticipantImpl) SendDataTrackSubscriberHandles(handles map[uint32]*liv
 	return p.signaller.WriteMessage(p.signalling.SignalDataTrackSubscriberHandles(&livekit.DataTrackSubscriberHandles{
 		SubHandles: handles,
 	}))
+}
+
+// resendDataTrackDemand sends each published data track's demand again. Demand updates
+// written while the signal connection is closed are dropped, and the publisher keeps the
+// last one it received, so a resumed or migrated connection has to repeat them.
+func (p *ParticipantImpl) resendDataTrackDemand() {
+	if p.UpDataTrackManager == nil {
+		return
+	}
+	for _, track := range p.UpDataTrackManager.GetPublishedDataTracks() {
+		if dt, ok := track.(*DataTrack); ok {
+			dt.ResendDemand()
+		}
+	}
 }
 
 func (p *ParticipantImpl) sendDataTrackDemandUpdate(dataTrackDemandUpdate *livekit.DataTrackDemandUpdate) error {
