@@ -898,22 +898,12 @@ func (r *Room) GetAgentDispatches(dispatchID string) ([]*livekit.AgentDispatch, 
 }
 
 func (r *Room) AddAgentDispatch(dispatch *livekit.AgentDispatch) (*livekit.AgentDispatch, error) {
-	ad, err := r.createAgentDispatch(dispatch)
+	ad, err := r.createAgentDispatchAndLaunch(dispatch, true)
 	if err != nil {
 		return nil, err
 	}
 
 	r.launchRoomAgents([]*agentDispatch{ad})
-
-	r.lock.RLock()
-	// launchPublisherAgents starts a goroutine to send requests, so is safe to call locked
-	for _, p := range r.participants {
-		if p.IsPublisher() {
-			r.launchTargetAgents([]*agentDispatch{ad}, p, livekit.JobType_JT_PUBLISHER)
-		}
-		r.launchTargetAgents([]*agentDispatch{ad}, p, livekit.JobType_JT_PARTICIPANT)
-	}
-	r.lock.RUnlock()
 
 	return ad.AgentDispatch, nil
 }
@@ -1163,17 +1153,14 @@ func (r *Room) onTrackPublished(participant types.Participant, track types.Media
 
 	// launch jobs
 	r.lock.Lock()
-	hasPublished := r.hasPublished[participant.Identity()]
+	if !r.hasPublished[participant.Identity()] {
+		// in the same lock hold as setting hasPublished, see AddAgentDispatch
+		r.launchTargetAgents(slices.Collect(maps.Values(r.agentDispatches)), participant, livekit.JobType_JT_PUBLISHER)
+	}
 	r.hasPublished[participant.Identity()] = true
 	launchedParticipantEgress := r.launchedParticipantEgress[participant.Identity()]
 	r.launchedParticipantEgress[participant.Identity()] = true
 	r.lock.Unlock()
-
-	if !hasPublished {
-		r.lock.RLock()
-		r.launchTargetAgents(slices.Collect(maps.Values(r.agentDispatches)), participant, livekit.JobType_JT_PUBLISHER)
-		r.lock.RUnlock()
-	}
 	if !launchedParticipantEgress {
 		if req := egress.AutoParticipantRequest(r.internal, string(r.Name()), string(participant.Identity())); req != nil {
 			go func() {
@@ -1975,6 +1962,15 @@ func (r *Room) DebugInfo() map[string]any {
 }
 
 func (r *Room) createAgentDispatch(dispatch *livekit.AgentDispatch) (*agentDispatch, error) {
+	return r.createAgentDispatchAndLaunch(dispatch, false)
+}
+
+// createAgentDispatchAndLaunch creates a dispatch. With launchTargets set, it also launches the
+// dispatch's participant and publisher jobs for the current participants, in the same lock hold
+// that adds the dispatch to the map. Join and onTrackPublished launch the jobs of every dispatch
+// in the map under the lock, so a participant that joins or publishes concurrently gets each job
+// exactly once.
+func (r *Room) createAgentDispatchAndLaunch(dispatch *livekit.AgentDispatch, launchTargets bool) (*agentDispatch, error) {
 	r.agentDispatchMu.Lock()
 	defer r.agentDispatchMu.Unlock()
 
@@ -2018,6 +2014,15 @@ func (r *Room) createAgentDispatch(dispatch *livekit.AgentDispatch) (*agentDispa
 		delete(r.agentDispatches, evicted.Id)
 	}
 	r.agentDispatches[ad.Id] = ad
+	if launchTargets {
+		// launchTargetAgents starts a goroutine to send requests, so is safe to call locked
+		for _, p := range r.participants {
+			if r.hasPublished[p.Identity()] && p.IsPublisher() {
+				r.launchTargetAgents([]*agentDispatch{ad}, p, livekit.JobType_JT_PUBLISHER)
+			}
+			r.launchTargetAgents([]*agentDispatch{ad}, p, livekit.JobType_JT_PARTICIPANT)
+		}
+	}
 	r.lock.Unlock()
 
 	if evicted != nil && r.agentStore != nil {
