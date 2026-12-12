@@ -26,8 +26,6 @@ import (
 	"github.com/livekit/protocol/rpc"
 	"github.com/livekit/psrpc"
 
-	"github.com/livekit/livekit-server/pkg/config"
-	"github.com/livekit/livekit-server/pkg/routing/routingfakes"
 	"github.com/livekit/livekit-server/pkg/rtc"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/rtc/types/typesfakes"
@@ -86,6 +84,7 @@ func newTestRoomForService(t *testing.T, roomName livekit.RoomName, sid string) 
 		nil,
 		rtc.WebRTCConfig{},
 		config.RoomConfig{},
+		config.LimitConfig{},
 		&sfu.AudioConfig{},
 		&livekit.ServerInfo{},
 		nil,
@@ -163,6 +162,7 @@ func TestDeleteRoomIfCurrentLockFailure(t *testing.T) {
 		nil,
 		rtc.WebRTCConfig{},
 		config.RoomConfig{},
+		config.LimitConfig{},
 		&sfu.AudioConfig{},
 		nil,
 		nil,
