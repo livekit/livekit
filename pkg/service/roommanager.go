@@ -226,6 +226,13 @@ func (r *RoomManager) GetRoom(_ context.Context, roomName livekit.RoomName) *rtc
 	return r.rooms[roomName]
 }
 
+// Rooms returns the rooms on this node.
+func (r *RoomManager) Rooms() []*rtc.Room {
+	r.lock.RLock()
+	defer r.lock.RUnlock()
+	return slices.Collect(maps.Values(r.rooms))
+}
+
 // deleteRoom completely deletes all room information, including active sessions, room store, and routing info
 func (r *RoomManager) deleteRoom(ctx context.Context, roomName livekit.RoomName) error {
 	logger.Infow("deleting room state", "room", roomName)
@@ -256,11 +263,7 @@ func (r *RoomManager) deleteRoom(ctx context.Context, roomName livekit.RoomName)
 }
 
 func (r *RoomManager) CloseIdleRooms() {
-	r.lock.RLock()
-	rooms := slices.Collect(maps.Values(r.rooms))
-	r.lock.RUnlock()
-
-	for _, room := range rooms {
+	for _, room := range r.Rooms() {
 		room.CloseIfEmpty()
 	}
 }
@@ -279,11 +282,7 @@ func (r *RoomManager) HasParticipants() bool {
 
 func (r *RoomManager) Stop() {
 	// disconnect all clients
-	r.lock.RLock()
-	rooms := slices.Collect(maps.Values(r.rooms))
-	r.lock.RUnlock()
-
-	for _, room := range rooms {
+	for _, room := range r.Rooms() {
 		room.Close(types.RoomCloseReasonServerShutdown)
 	}
 

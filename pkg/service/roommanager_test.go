@@ -169,6 +169,20 @@ func TestRoomCompositeEgressOnCreateRoom(t *testing.T) {
 	})
 }
 
+func TestRooms(t *testing.T) {
+	conf, err := config.NewConfig("", true, nil, nil)
+	require.NoError(t, err)
+	rm := newTestRoomManager(t, conf, nil)
+	require.Empty(t, rm.Rooms())
+
+	_, err = rm.CreateRoom(context.Background(), &livekit.CreateRoomRequest{Name: "room-a"})
+	require.NoError(t, err)
+
+	rooms := rm.Rooms()
+	require.Len(t, rooms, 1)
+	require.Equal(t, livekit.RoomName("room-a"), rooms[0].Name())
+}
+
 // TestStartSessionConnectLimits checks that StartSession on the RTC node rejects the same
 // over-limit joins as the HTTP join paths, without relying on the caller's validation.
 func TestStartSessionConnectLimits(t *testing.T) {
