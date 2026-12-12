@@ -599,15 +599,12 @@ func (r *RTPStatsSender) Update(
 			r.packetsOutOfOrder++
 		}
 
-		switch lost, ok := r.isSnInfoLost(extSequenceNumber, r.extHighestSN); {
-		case !ok:
-			// older than the snInfo window, not known to be sent before, so not a duplicate
-		case !lost:
+		if !r.isSnInfoLost(extSequenceNumber, r.extHighestSN) {
 			r.bytesDuplicate += pktSize
 			r.headerBytesDuplicate += uint64(hdrSize)
 			r.packetsDuplicate++
 			isDuplicate = true
-		default:
+		} else {
 			r.packetsLost--
 			r.setSnInfo(extSequenceNumber, r.extHighestSN, uint16(pktSize), uint8(hdrSize), uint16(payloadSize), marker, true)
 		}
@@ -1353,14 +1350,13 @@ func (r *RTPStatsSender) clearSnInfos(extStartInclusive uint64, extEndExclusive 
 	}
 }
 
-// isSnInfoLost returns ok = false when esn is outside the snInfo window.
-func (r *RTPStatsSender) isSnInfoLost(esn uint64, ehsn uint64) (lost bool, ok bool) {
+func (r *RTPStatsSender) isSnInfoLost(esn uint64, ehsn uint64) bool {
 	slot := r.getSnInfoOutOfOrderSlot(esn, ehsn)
 	if slot < 0 {
-		return false, false
+		return false
 	}
 
-	return r.snInfos[slot].pktSize == 0, true
+	return r.snInfos[slot].pktSize == 0
 }
 
 func (r *RTPStatsSender) getIntervalStats(

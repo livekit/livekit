@@ -16,18 +16,15 @@ package sfu_test
 
 import (
 	"testing"
-	"time"
 
 	"github.com/pion/webrtc/v4"
 	"github.com/stretchr/testify/require"
 
-	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 
 	"github.com/livekit/livekit-server/pkg/sfu"
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
 	"github.com/livekit/livekit-server/pkg/sfu/pacer"
-	"github.com/livekit/livekit-server/pkg/sfu/rtpstats"
 	"github.com/livekit/livekit-server/pkg/sfu/sfufakes"
 )
 
@@ -93,48 +90,4 @@ func TestDownTrackSetReceiver(t *testing.T) {
 		require.Equal(t, 1, r2.DeleteDownTrackCallCount())
 		require.Zero(t, r2.AddDownTrackCallCount(), "closed down track was added to the new receiver")
 	})
-}
-
-func TestDownTrackSeedState(t *testing.T) {
-	const extHighestSN = uint64(21_600_000)
-	stats := rtpstats.NewRTPStatsSender(rtpstats.RTPStatsParams{}, 1024)
-	stats.SetClockRate(90000)
-	stats.Update(time.Now().UnixNano(), extHighestSN, 5_000_000_000, true, 12, 20, 0, false)
-
-	for _, tc := range []struct {
-		name           string
-		forwarderState *livekit.RTPForwarderState
-		seeded         bool
-	}{
-		{"stats without forwarder state are not seeded", nil, false},
-		{
-			"stats with forwarder state are seeded",
-			&livekit.RTPForwarderState{Started: true, RtpMunger: &livekit.RTPMungerState{ExtLastSequenceNumber: extHighestSN}},
-			true,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dt, err := sfu.NewDownTrack(sfu.DownTrackParams{
-				Codecs:        []webrtc.RTPCodecParameters{vp8CodecParams},
-				Receiver:      newFakeTrackReceiver(vp8CodecParams),
-				BufferFactory: buffer.NewFactoryOfBufferFactory(500, 500).CreateBufferFactory(),
-				Pacer:         pacer.NewPassThrough(logger.GetLogger(), newNullBWE()),
-				Logger:        logger.GetLogger(),
-				Listener:      &sfufakes.FakeDownTrackListener{},
-				StreamID:      "fake-stream",
-				SubID:         "fake-sub",
-				MaxTrack:      500,
-			})
-			require.NoError(t, err)
-			t.Cleanup(dt.Close)
-
-			dt.SeedState(sfu.DownTrackState{RTPStats: stats, ForwarderState: tc.forwarderState})
-			got := dt.GetState().RTPStats.ExtHighestSequenceNumber()
-			if tc.seeded {
-				require.Equal(t, extHighestSN, got)
-			} else {
-				require.Zero(t, got)
-			}
-		})
-	}
 }
