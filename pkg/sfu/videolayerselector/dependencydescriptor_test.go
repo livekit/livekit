@@ -525,6 +525,7 @@ func TestDependencyDescriptorSpatialSwitchUpInKeyFrame(t *testing.T) {
 	keyDtis := []dd.DecodeTargetIndication{dd.DecodeTargetSwitch, dd.DecodeTargetSwitch}
 	upperDtis := []dd.DecodeTargetIndication{dd.DecodeTargetNotPresent, dd.DecodeTargetSwitch}
 	lowerDtis := []dd.DecodeTargetIndication{dd.DecodeTargetRequired, dd.DecodeTargetNotPresent}
+	lowerKeyDtis := []dd.DecodeTargetIndication{dd.DecodeTargetSwitch, dd.DecodeTargetNotPresent}
 	structure := &dd.FrameDependencyStructure{
 		NumDecodeTargets:             2,
 		NumChains:                    2,
@@ -534,37 +535,48 @@ func TestDependencyDescriptorSpatialSwitchUpInKeyFrame(t *testing.T) {
 			{SpatialId: 1, ChainDiffs: []int{1, 1}, DecodeTargetIndications: upperDtis},
 		},
 	}
+	type frame struct {
+		fn, keyFn  uint64
+		ts         uint64
+		spatial    int
+		chainDiffs []int
+		dtis       []dd.DecodeTargetIndication
+	}
 	// one packet of a two spatial layer stream, structure rides the first packet of the key frame
-	packet := func(fn uint64, keyFn uint64, spatial int, chainDiffs []int, dtis []dd.DecodeTargetIndication, first bool, last bool) *buffer.ExtPacket {
+	packet := func(f frame, first bool, last bool) *buffer.ExtPacket {
 		descriptor := &dd.DependencyDescriptor{
 			FirstPacketInFrame: first,
 			LastPacketInFrame:  last,
-			FrameNumber:        uint16(fn),
+			FrameNumber:        uint16(f.fn),
 			FrameDependencies: &dd.FrameDependencyTemplate{
-				SpatialId:               spatial,
-				ChainDiffs:              chainDiffs,
-				DecodeTargetIndications: dtis,
+				SpatialId:               f.spatial,
+				ChainDiffs:              f.chainDiffs,
+				DecodeTargetIndications: f.dtis,
 			},
 		}
 		ext := &buffer.ExtDependencyDescriptor{
 			Descriptor:     descriptor,
 			DecodeTargets:  decodeTargets,
 			Integrity:      true,
-			ExtFrameNum:    fn,
-			ExtKeyFrameNum: keyFn,
+			ExtFrameNum:    f.fn,
+			ExtKeyFrameNum: f.keyFn,
 		}
-		if fn == keyFn && first {
+		if f.fn == f.keyFn && first {
 			descriptor.AttachedStructure = structure
 			descriptor.ActiveDecodeTargetsBitmask = &activeBitmask
 			ext.StructureUpdated = true
 			ext.ActiveDecodeTargetsUpdated = true
 		}
 		return &buffer.ExtPacket{
-			IsKeyFrame:           fn == keyFn,
+			IsKeyFrame:           f.fn == f.keyFn,
+			ExtTimestamp:         f.ts,
 			DependencyDescriptor: ext,
-			Packet:               &rtp.Packet{Header: rtp.Header{SSRC: 1234}},
+			Packet:               &rtp.Packet{Header: rtp.Header{SSRC: 1234, Timestamp: uint32(f.ts)}},
 		}
 	}
+	// key frame temporal unit, the upper layer refers to the lower layer
+	keyLower := frame{fn: 100, keyFn: 100, ts: 3000, spatial: 0, chainDiffs: []int{0, 0}, dtis: keyDtis}
+	keyUpper := frame{fn: 101, keyFn: 100, ts: 3000, spatial: 1, chainDiffs: []int{1, 1}, dtis: upperDtis}
 	newSelector := func() *DependencyDescriptor {
 		selector := NewDependencyDescriptor(logger.GetLogger())
 		selector.SetTarget(buffer.VideoLayer{Spatial: 0})
@@ -578,18 +590,18 @@ func TestDependencyDescriptorSpatialSwitchUpInKeyFrame(t *testing.T) {
 
 	t.Run("target raised after the lower layer waits for the next key frame", func(t *testing.T) {
 		selector := newSelector()
-		ret := selector.Select(packet(100, 100, 0, []int{0, 0}, keyDtis, true, true), 0)
+		ret := selector.Select(packet(keyLower, true, true), 0)
 		require.True(t, ret.IsSelected)
 		require.True(t, ret.RTPMarker)
 
 		raiseTarget(selector)
 
-		// upper layer of the key frame, its temporal unit ended with the lower layer
-		ret = selector.Select(packet(101, 100, 1, []int{1, 1}, upperDtis, true, true), 0)
+		// the temporal unit ended with the lower layer
+		ret = selector.Select(packet(keyUpper, true, true), 0)
 		require.False(t, ret.IsSelected)
 		require.Equal(t, int32(0), selector.GetCurrent().Spatial)
 
-		ret = selector.Select(packet(102, 100, 0, []int{2, 1}, lowerDtis, true, true), 0)
+		ret = selector.Select(packet(frame{fn: 102, keyFn: 100, ts: 6000, spatial: 0, chainDiffs: []int{2, 1}, dtis: lowerDtis}, true, true), 0)
 		require.True(t, ret.IsSelected)
 		require.False(t, ret.IsSwitching)
 		require.True(t, ret.RTPMarker)
@@ -597,11 +609,11 @@ func TestDependencyDescriptorSpatialSwitchUpInKeyFrame(t *testing.T) {
 		require.False(t, locked)
 		require.Equal(t, int32(1), layer)
 
-		ret = selector.Select(packet(104, 104, 0, []int{0, 0}, keyDtis, true, true), 0)
+		ret = selector.Select(packet(frame{fn: 104, keyFn: 104, ts: 9000, spatial: 0, chainDiffs: []int{0, 0}, dtis: keyDtis}, true, true), 0)
 		require.True(t, ret.IsSelected)
 		require.True(t, ret.IsSwitching)
 		require.False(t, ret.RTPMarker)
-		ret = selector.Select(packet(105, 104, 1, []int{1, 1}, upperDtis, true, true), 0)
+		ret = selector.Select(packet(frame{fn: 105, keyFn: 104, ts: 9000, spatial: 1, chainDiffs: []int{1, 1}, dtis: upperDtis}, true, true), 0)
 		require.True(t, ret.IsSelected)
 		require.True(t, ret.RTPMarker)
 		locked, _ = selector.CheckSync()
@@ -610,18 +622,49 @@ func TestDependencyDescriptorSpatialSwitchUpInKeyFrame(t *testing.T) {
 
 	t.Run("target raised inside the lower layer switches in the same key frame", func(t *testing.T) {
 		selector := newSelector()
-		ret := selector.Select(packet(100, 100, 0, []int{0, 0}, keyDtis, true, false), 0)
+		ret := selector.Select(packet(keyLower, true, false), 0)
 		require.True(t, ret.IsSelected)
 		require.False(t, ret.RTPMarker)
 
 		raiseTarget(selector)
 
-		ret = selector.Select(packet(100, 100, 0, []int{0, 0}, keyDtis, false, true), 0)
+		ret = selector.Select(packet(keyLower, false, true), 0)
 		require.True(t, ret.IsSelected)
 		require.True(t, ret.IsSwitching)
 		require.False(t, ret.RTPMarker)
-		ret = selector.Select(packet(101, 100, 1, []int{1, 1}, upperDtis, true, true), 0)
+		ret = selector.Select(packet(keyUpper, true, true), 0)
 		require.True(t, ret.IsSelected)
+		require.True(t, ret.RTPMarker)
+		require.Equal(t, int32(1), selector.GetCurrent().Spatial)
+	})
+
+	t.Run("upper layer ahead of the last lower packet switches in the same key frame", func(t *testing.T) {
+		selector := newSelector()
+		require.True(t, selector.Select(packet(keyLower, true, false), 0).IsSelected)
+
+		raiseTarget(selector)
+
+		ret := selector.Select(packet(keyUpper, true, true), 0)
+		require.True(t, ret.IsSelected)
+		require.True(t, ret.IsSwitching)
+		require.True(t, ret.RTPMarker)
+		ret = selector.Select(packet(keyLower, false, true), 0)
+		require.True(t, ret.IsSelected)
+		require.False(t, ret.RTPMarker)
+	})
+
+	t.Run("independent upper layer switches on its own key frame", func(t *testing.T) {
+		selector := newSelector()
+		require.True(t, selector.Select(packet(frame{fn: 100, keyFn: 100, ts: 3000, spatial: 0, chainDiffs: []int{0, 0}, dtis: lowerKeyDtis}, true, true), 0).IsSelected)
+		require.False(t, selector.Select(packet(frame{fn: 101, keyFn: 100, ts: 3000, spatial: 1, chainDiffs: []int{1, 0}, dtis: upperDtis}, true, true), 0).IsSelected)
+
+		raiseTarget(selector)
+
+		// the lower layer is not part of the upper decode target, no marker goes out in this temporal unit
+		require.False(t, selector.Select(packet(frame{fn: 104, keyFn: 104, ts: 9000, spatial: 0, chainDiffs: []int{0, 0}, dtis: lowerKeyDtis}, true, true), 0).IsSelected)
+		ret := selector.Select(packet(frame{fn: 105, keyFn: 104, ts: 9000, spatial: 1, chainDiffs: []int{1, 0}, dtis: upperDtis}, true, true), 0)
+		require.True(t, ret.IsSelected)
+		require.True(t, ret.IsSwitching)
 		require.True(t, ret.RTPMarker)
 		require.Equal(t, int32(1), selector.GetCurrent().Spatial)
 	})

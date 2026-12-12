@@ -51,6 +51,9 @@ type DependencyDescriptor struct {
 	ddClone dede.DependencyDescriptor
 
 	restartGeneration int
+
+	// RTP timestamp of the last temporal unit whose marker was forwarded
+	markerExtTS uint64
 }
 
 func NewDependencyDescriptor(logger logger.Logger) *DependencyDescriptor {
@@ -282,7 +285,7 @@ func (d *DependencyDescriptor) Select(extPkt *buffer.ExtPacket, _layer int32) (r
 		return
 	}
 
-	if d.currentLayer.IsValid() && incomingLayer.Spatial > d.currentLayer.Spatial {
+	if d.currentLayer.IsValid() && incomingLayer.Spatial > d.currentLayer.Spatial && extPkt.ExtTimestamp == d.markerExtTS {
 		// the marker of this temporal unit went out with the current layer, switch at the next key frame
 		d.decisions.AddDropped(extFrameNum)
 		return
@@ -385,6 +388,9 @@ func (d *DependencyDescriptor) Select(extPkt *buffer.ExtPacket, _layer int32) (r
 		d.decisions.AddForwarded(extFrameNum)
 	}
 	result.RTPMarker = extPkt.Packet.Header.Marker || (dd.LastPacketInFrame && d.currentLayer.Spatial == int32(fd.SpatialId))
+	if result.RTPMarker {
+		d.markerExtTS = extPkt.ExtTimestamp
+	}
 	result.IsSelected = true
 	return
 }
