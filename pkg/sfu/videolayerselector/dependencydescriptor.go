@@ -282,6 +282,12 @@ func (d *DependencyDescriptor) Select(extPkt *buffer.ExtPacket, _layer int32) (r
 		return
 	}
 
+	if d.currentLayer.IsValid() && incomingLayer.Spatial > d.currentLayer.Spatial {
+		// the marker of this temporal unit went out with the current layer, switch at the next key frame
+		d.decisions.AddDropped(extFrameNum)
+		return
+	}
+
 	if d.currentLayer != highestDecodeTarget.Layer {
 		result.IsSwitching = true
 		if !d.currentLayer.IsValid() {
