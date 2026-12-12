@@ -880,6 +880,25 @@ func Test_RTPStatsSender_Seed(t *testing.T) {
 	})
 }
 
+func Test_RTPStatsSender_OutOfOrderOlderThanWindow(t *testing.T) {
+	r := NewRTPStatsSender(RTPStatsParams{}, 128)
+	r.SetClockRate(90000)
+	at := time.Now().UnixNano()
+	for i := range 200 {
+		r.Update(at, 1000+uint64(i), uint64(1000+i*3000), true, 12, 1000, 0, false)
+		at += int64(time.Millisecond)
+	}
+
+	// inside the window, sent before
+	r.Update(at, 1150, 1000+150*3000, true, 12, 1000, 0, false)
+	require.EqualValues(t, 1, r.packetsDuplicate)
+
+	// older than the window, not known to be sent before
+	r.Update(at, 1010, 1000+10*3000, true, 12, 1000, 0, false)
+	require.EqualValues(t, 1, r.packetsDuplicate)
+	require.EqualValues(t, 2, r.packetsOutOfOrder)
+}
+
 func TestSenderMetadataUsesUnsignedSequenceSlots(t *testing.T) {
 	r := NewRTPStatsSender(RTPStatsParams{}, 256)
 	esn := uint64(1)<<63 + 3

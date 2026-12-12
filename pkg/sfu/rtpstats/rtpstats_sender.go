@@ -599,12 +599,15 @@ func (r *RTPStatsSender) Update(
 			r.packetsOutOfOrder++
 		}
 
-		if !r.isSnInfoLost(extSequenceNumber, r.extHighestSN) {
+		switch {
+		case r.getSnInfoOutOfOrderSlot(extSequenceNumber, r.extHighestSN) < 0:
+			// older than the snInfo window, not known to be sent before, so not a duplicate
+		case !r.isSnInfoLost(extSequenceNumber, r.extHighestSN):
 			r.bytesDuplicate += pktSize
 			r.headerBytesDuplicate += uint64(hdrSize)
 			r.packetsDuplicate++
 			isDuplicate = true
-		} else {
+		default:
 			r.packetsLost--
 			r.setSnInfo(extSequenceNumber, r.extHighestSN, uint16(pktSize), uint8(hdrSize), uint16(payloadSize), marker, true)
 		}
@@ -1406,6 +1409,14 @@ func (r *RTPStatsSender) ExtHighestSequenceNumber() uint64 {
 	defer r.lock.Unlock()
 
 	return r.extHighestSN
+}
+
+// ExtHighestSequenceNumberAndTimestamp returns false until the first packet is sent or the stats are seeded.
+func (r *RTPStatsSender) ExtHighestSequenceNumberAndTimestamp() (uint64, uint64, bool) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+
+	return r.extHighestSN, r.extHighestTS, r.initialized
 }
 
 // -------------------------------------------------------------------
