@@ -23,7 +23,6 @@ import (
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/pion/webrtc/v4"
-	"go.uber.org/atomic"
 
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/sfu"
@@ -138,8 +137,6 @@ func (t *MediaTrackSubscriptions) AddSubscriber(sub types.LocalParticipant, wr *
 	}
 
 	// Bind callback can happen from replaceTrack, so set it up early
-	var reusingTransceiver atomic.Bool
-	var dtState sfu.DownTrackState
 	downTrack := subTrack.DownTrack()
 	added := false
 	defer func() {
@@ -152,9 +149,8 @@ func (t *MediaTrackSubscriptions) AddSubscriber(sub types.LocalParticipant, wr *
 			go subTrack.Bound(err)
 			return
 		}
-		if reusingTransceiver.Load() {
-			sub.GetLogger().Debugw("seeding downtrack state", "trackID", trackID)
-			downTrack.SeedState(dtState)
+		if dtState := subTrack.pendingSeed.Swap(nil); dtState != nil {
+			downTrack.SeedState(*dtState)
 		}
 		if err = wr.AddDownTrack(downTrack); err != nil && err != sfu.ErrReceiverClosed {
 			sub.GetLogger().Errorw(
@@ -176,7 +172,7 @@ func (t *MediaTrackSubscriptions) AddSubscriber(sub types.LocalParticipant, wr *
 	// try cached RTP senders for a chance to replace track
 	var existingTransceiver *webrtc.RTPTransceiver
 	replacedTrack := false
-	existingTransceiver, dtState = sub.GetCachedDownTrack(trackID)
+	existingTransceiver, dtState := sub.GetCachedDownTrack(trackID)
 	if existingTransceiver != nil {
 		sub.GetLogger().Debugw(
 			"trying to use existing transceiver",
@@ -184,7 +180,7 @@ func (t *MediaTrackSubscriptions) AddSubscriber(sub types.LocalParticipant, wr *
 			"publisherID", subTrack.PublisherID(),
 			"trackID", trackID,
 		)
-		reusingTransceiver.Store(true)
+		subTrack.pendingSeed.Store(&dtState)
 		rtpSender := existingTransceiver.Sender()
 		if rtpSender != nil {
 			// replaced track will bind immediately without negotiation, SetTransceiver first before bind
@@ -213,7 +209,7 @@ func (t *MediaTrackSubscriptions) AddSubscriber(sub types.LocalParticipant, wr *
 			// will happen and that will notify remote of this stopped
 			// transceiver
 			existingTransceiver.Stop()
-			reusingTransceiver.Store(false)
+			subTrack.pendingSeed.Store(nil)
 		}
 	}
 
