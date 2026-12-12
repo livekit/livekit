@@ -653,6 +653,18 @@ func TestDependencyDescriptorSpatialSwitchUpInKeyFrame(t *testing.T) {
 		require.False(t, ret.RTPMarker)
 	})
 
+	t.Run("upper layer after the marker of a later temporal unit waits for the next key frame", func(t *testing.T) {
+		selector := newSelector()
+		require.True(t, selector.Select(packet(keyLower, true, true), 0).RTPMarker)
+		require.True(t, selector.Select(packet(frame{fn: 102, keyFn: 100, ts: 6000, spatial: 0, chainDiffs: []int{2, 1}, dtis: lowerDtis}, true, true), 0).RTPMarker)
+
+		raiseTarget(selector)
+
+		ret := selector.Select(packet(keyUpper, true, true), 0)
+		require.False(t, ret.IsSelected)
+		require.Equal(t, int32(0), selector.GetCurrent().Spatial)
+	})
+
 	t.Run("independent upper layer switches on its own key frame", func(t *testing.T) {
 		selector := newSelector()
 		require.True(t, selector.Select(packet(frame{fn: 100, keyFn: 100, ts: 3000, spatial: 0, chainDiffs: []int{0, 0}, dtis: lowerKeyDtis}, true, true), 0).IsSelected)
