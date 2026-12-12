@@ -149,6 +149,9 @@ func (t *MediaTrackSubscriptions) AddSubscriber(sub types.LocalParticipant, wr *
 			go subTrack.Bound(err)
 			return
 		}
+		if dtState := subTrack.pendingSeed.Swap(nil); dtState != nil {
+			downTrack.SeedState(*dtState)
+		}
 		if err = wr.AddDownTrack(downTrack); err != nil && err != sfu.ErrReceiverClosed {
 			sub.GetLogger().Errorw(
 				"could not add down track", err,
@@ -177,8 +180,7 @@ func (t *MediaTrackSubscriptions) AddSubscriber(sub types.LocalParticipant, wr *
 			"publisherID", subTrack.PublisherID(),
 			"trackID", trackID,
 		)
-		// seed now, not on bind, so that a down track closing before bind caches the state it took over
-		downTrack.SeedState(dtState)
+		subTrack.pendingSeed.Store(&dtState)
 		rtpSender := existingTransceiver.Sender()
 		if rtpSender != nil {
 			// replaced track will bind immediately without negotiation, SetTransceiver first before bind
@@ -207,6 +209,7 @@ func (t *MediaTrackSubscriptions) AddSubscriber(sub types.LocalParticipant, wr *
 			// will happen and that will notify remote of this stopped
 			// transceiver
 			existingTransceiver.Stop()
+			subTrack.pendingSeed.Store(nil)
 		}
 	}
 

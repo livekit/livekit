@@ -882,6 +882,8 @@ func TestMediaTrackSubscriptionsResumeSeedsDownTrack(t *testing.T) {
 		trackID := livekit.TrackID("TR_resume")
 		srcA, _ := startResumeForwarding(t, r, trackID)
 		require.NoError(t, srcA.RemoveSubscriber(r.sub.ID(), true))
+		handed, ok := r.cached(trackID)
+		require.True(t, ok)
 
 		dummy := NewDummyReceiver(&livekit.TrackInfo{Sid: string(trackID)}, "stream", codecs.OpusCodecParameters, nil)
 		srcB := newResumeSource(trackID)
@@ -892,6 +894,8 @@ func TestMediaTrackSubscriptionsResumeSeedsDownTrack(t *testing.T) {
 		c, ok := r.cached(trackID)
 		require.True(t, ok)
 		requireResumeSeededConsistently(t, c.state)
+		// the whole handed state passes through, codec munger state included
+		require.Same(t, handed.state.ForwarderState, c.state.ForwarderState)
 
 		srcC := newResumeSource(trackID)
 		st, err := srcC.AddSubscriber(r.sub, newResumeWrappedReceiver(trackID, newResumeOpusReceiver(trackID)))
