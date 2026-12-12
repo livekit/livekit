@@ -1925,25 +1925,22 @@ func (f *Forwarder) processSourceSwitch(extPkt *buffer.ExtPacket, layer int32) (
 			return starting, errSkipStartOnOutOfOrderPacket
 		}
 
-		if !f.startFromSenderStats() {
-			f.started = true
-			f.referenceLayerSpatial = layer
-			f.rtpMunger.SetLastSnTs(extPkt)
-			f.codecMunger.SetLast(extPkt)
-			f.logger.Debugw(
-				"starting forwarding",
-				"sequenceNumber", extPkt.Packet.SequenceNumber,
-				"extSequenceNumber", extPkt.ExtSequenceNumber,
-				"timestamp", extPkt.Packet.Timestamp,
-				"extTimestamp", extPkt.ExtTimestamp,
-				"layer", layer,
-				"referenceLayerSpatial", f.referenceLayerSpatial,
-			)
-			starting = true
-			return starting, nil
-		}
-	}
-	if f.referenceLayerSpatial == buffer.InvalidLayerSpatial {
+		f.started = true
+		f.referenceLayerSpatial = layer
+		f.rtpMunger.SetLastSnTs(extPkt)
+		f.codecMunger.SetLast(extPkt)
+		f.logger.Debugw(
+			"starting forwarding",
+			"sequenceNumber", extPkt.Packet.SequenceNumber,
+			"extSequenceNumber", extPkt.ExtSequenceNumber,
+			"timestamp", extPkt.Packet.Timestamp,
+			"extTimestamp", extPkt.ExtTimestamp,
+			"layer", layer,
+			"referenceLayerSpatial", f.referenceLayerSpatial,
+		)
+		starting = true
+		return starting, nil
+	} else if f.referenceLayerSpatial == buffer.InvalidLayerSpatial {
 		if extPkt.IsOutOfOrder {
 			return starting, errSkipStartOnOutOfOrderPacket
 		}
@@ -2422,7 +2419,7 @@ func (f *Forwarder) translateCodecHeader(extPkt *buffer.ExtPacket, tp *Translati
 }
 
 func (f *Forwarder) maybeStart() {
-	if f.started || f.startFromSenderStats() {
+	if f.started {
 		return
 	}
 
@@ -2451,33 +2448,6 @@ func (f *Forwarder) maybeStart() {
 		"timestamp", extPkt.Packet.Timestamp,
 		"preStartTime", f.preStartTime,
 	)
-}
-
-// startFromSenderStats continues the sequence numbers and timestamps of sender stats seeded without forwarder state,
-// so that the subscriber does not see them jump on the same SSRC. Should be called with lock held.
-func (f *Forwarder) startFromSenderStats() bool {
-	if f.rtpStats == nil {
-		return false
-	}
-	extHighestSN, extHighestTS, ok := f.rtpStats.ExtHighestSequenceNumberAndTimestamp()
-	if !ok {
-		return false
-	}
-
-	f.started = true
-	f.startPending = true
-	f.rtpMunger.SeedState(&livekit.RTPMungerState{
-		ExtLastSequenceNumber:       extHighestSN,
-		ExtSecondLastSequenceNumber: extHighestSN - 1,
-		ExtLastTimestamp:            extHighestTS,
-		ExtSecondLastTimestamp:      extHighestTS,
-	})
-	f.logger.Infow(
-		"starting from sender stats",
-		"extHighestSN", extHighestSN,
-		"extHighestTS", extHighestTS,
-	)
-	return true
 }
 
 func (f *Forwarder) GetSnTsForPadding(num int, frameRate uint32, forceMarker bool) ([]SnTs, error) {

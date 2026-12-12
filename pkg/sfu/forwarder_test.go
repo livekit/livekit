@@ -3100,44 +3100,6 @@ func TestForwarderRestartKeepsTimestampContinuity(t *testing.T) {
 	require.Less(t, advance, int64(90000), "timestamp jumped %d ticks (%.1f s) across the switch after restart", advance, float64(advance)/90000)
 }
 
-// Sender stats seeded without forwarder state: the first packet or padding continues their sequence numbers and timestamps.
-func TestForwarderStartContinuesSeededSenderStats(t *testing.T) {
-	const (
-		extHighestSN = uint64(21_600_000)
-		extHighestTS = uint64(5_000_000_000)
-	)
-	newSeeded := func(t *testing.T) *Forwarder {
-		from := rtpstats.NewRTPStatsSender(rtpstats.RTPStatsParams{}, 1024)
-		from.SetClockRate(90000)
-		from.Update(mono.UnixNano(), extHighestSN, extHighestTS, true, 12, 20, 0, false)
-
-		f := newWrapTestForwarder(t, true)
-		f.rtpStats.SetClockRate(90000)
-		f.rtpStats.Seed(from)
-		return f
-	}
-
-	t.Run("media", func(t *testing.T) {
-		f := newSeeded(t)
-		f.AllocateOptimal([]int32{0}, wrapTestBitrates(0), true, false)
-		tp, err := f.GetTranslationParams(wrapTestKeyFrame(t, wrapTestSSRCLow, 9150, 1000, 0, 0), 0)
-		require.NoError(t, err)
-		require.False(t, tp.shouldDrop)
-		require.True(t, tp.isStarting)
-		require.Equal(t, extHighestSN+1, tp.rtp.extSequenceNumber)
-		require.Greater(t, tp.rtp.extTimestamp, extHighestTS)
-		require.Less(t, tp.rtp.extTimestamp-extHighestTS, uint64(90000))
-	})
-
-	t.Run("padding", func(t *testing.T) {
-		f := newSeeded(t)
-		snts, err := f.GetSnTsForPadding(1, 30, true)
-		require.NoError(t, err)
-		require.Equal(t, extHighestSN+1, snts[0].extSequenceNumber)
-		require.GreaterOrEqual(t, snts[0].extTimestamp, extHighestTS)
-	})
-}
-
 // Stream without a usable reference layer (incomplete sender reports, skipReferenceTS): refTS is
 // the last outgoing timestamp, already on the downtrack's timeline. No dummy start offset may be
 // computed or applied, otherwise the gap between the last packet and the restart is added again

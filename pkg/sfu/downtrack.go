@@ -1668,7 +1668,8 @@ func (d *DownTrack) SeedState(state DownTrackState) {
 	if state.RTPStats != nil || state.ForwarderState != nil {
 		d.params.Logger.Debugw("seeding downtrack state", "state", state)
 	}
-	if state.RTPStats != nil {
+	// stats without a started forwarder would sit above the restarted outgoing sequence numbers
+	if state.RTPStats != nil && state.ForwarderState.GetStarted() {
 		d.rtpStats.Seed(state.RTPStats)
 		d.deltaStatsSenderSnapshotId = state.DeltaStatsSenderSnapshotId
 		if d.playoutDelay != nil {

@@ -905,9 +905,12 @@ func TestSenderMetadataUsesUnsignedSequenceSlots(t *testing.T) {
 	require.NotPanics(t, func() {
 		r.setSnInfo(esn, esn, 100, 12, 88, true, false)
 		require.Equal(t, 3, r.getSnInfoOutOfOrderSlot(esn, esn))
-		require.False(t, r.isSnInfoLost(esn, esn))
+		lost, ok := r.isSnInfoLost(esn, esn)
+		require.True(t, ok)
+		require.False(t, lost)
 		require.Equal(t, uint64(1), r.getIntervalStats(esn, esn+1, esn).packets)
 		r.clearSnInfos(esn, esn+1)
-		require.True(t, r.isSnInfoLost(esn, esn))
+		lost, _ = r.isSnInfoLost(esn, esn)
+		require.True(t, lost)
 	})
 }
