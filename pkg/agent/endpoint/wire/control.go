@@ -20,6 +20,8 @@ import (
 	"io"
 
 	"google.golang.org/protobuf/proto"
+
+	"github.com/livekit/livekit-server/pkg/utils"
 )
 
 // MaxControlMessageSize bounds one framed control message so a malformed length
@@ -69,5 +71,5 @@ func readLenPrefixed(r io.Reader, m proto.Message, max uint32) error {
 	if _, err := io.ReadFull(r, b); err != nil {
 		return err
 	}
-	return proto.Unmarshal(b, m)
+	return utils.UnmarshalProtoBounded(b, m, int64(max))
 }

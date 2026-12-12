@@ -35,8 +35,8 @@ type Session interface {
 	// OpenStreams reports the streams currently open on this session - the
 	// least-outstanding-requests signal for worker selection.
 	OpenStreams() int
-	// MaxStreams is the soft cap on concurrent streams, used to derive spare
-	// capacity for node-selection weighting.
+	// MaxStreams caps concurrent streams and derives spare capacity for
+	// node-selection weighting.
 	MaxStreams() int
 	// Close tears the session down.
 	Close(reason string)

@@ -123,7 +123,7 @@ func (a *attempt) requestHeader() http.Header {
 	h.Del("Expect") // the front owns 100-continue semantics client-side
 
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		if prior := h.Get("X-Forwarded-For"); prior != "" {
+		if prior := strings.Join(h.Values("X-Forwarded-For"), ", "); prior != "" {
 			h.Set("X-Forwarded-For", prior+", "+host)
 		} else {
 			h.Set("X-Forwarded-For", host)
@@ -243,7 +243,7 @@ func (a *attempt) readResponse(
 			base = h.Clone()
 		}
 		copyResponseHeaders(h, resp.Header)
-		w.WriteHeader(resp.StatusCode)
+		writeInformationalHeader(w, resp.StatusCode)
 		clear(h)
 		maps.Copy(h, base)
 		a.committed = true
@@ -383,4 +383,21 @@ func (c *countingReader) Read(p []byte) (int, error) {
 		c.n.Add(int64(n))
 	}
 	return n, err
+}
+
+// Informational responses must reach net/http without wrappers treating them
+// as the final status. In particular negroni records any WriteHeader as written
+// and would suppress the worker's subsequent final response.
+func writeInformationalHeader(w http.ResponseWriter, status int) {
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(clientWriteTimeout))
+	for {
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			break
+		}
+		w = u.Unwrap()
+	}
+	w.WriteHeader(status)
+	_ = rc.SetWriteDeadline(time.Time{})
 }

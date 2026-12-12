@@ -15,6 +15,7 @@
 package service_test
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -71,4 +72,11 @@ func TestAuthMiddleware(t *testing.T) {
 	m.ServeHTTP(w, r, handler)
 	require.Nil(t, grants)
 	require.Equal(t, http.StatusUnauthorized, w.Code)
+}
+
+func TestWorkerTokenCannotComeFromRoom(t *testing.T) {
+	for _, grant := range []*auth.VideoGrant{nil, {Agent: true, Room: "room"}, {Agent: true, RoomJoin: true}, {RoomJoin: true}} {
+		require.Error(t, service.EnsureAgentWorkerPermission(service.WithGrants(context.Background(), &auth.ClaimGrants{Video: grant}, "key")))
+	}
+	require.NoError(t, service.EnsureAgentWorkerPermission(service.WithGrants(context.Background(), &auth.ClaimGrants{Video: &auth.VideoGrant{Agent: true}}, "key")))
 }

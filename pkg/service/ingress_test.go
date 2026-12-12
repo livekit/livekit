@@ -16,6 +16,7 @@ package service_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -39,6 +40,7 @@ func TestCreateURLPullIngressScheme(t *testing.T) {
 
 		svc := service.NewIngressServiceWithIngressLauncher(
 			&config.IngressConfig{EnableUDPURLPull: enableUDP},
+			config.LimitConfig{},
 			"nodeID",
 			nil,
 			nil,
@@ -124,6 +126,7 @@ func TestIngressAPIWithNilState(t *testing.T) {
 
 		svc := service.NewIngressServiceWithIngressLauncher(
 			&config.IngressConfig{},
+			config.LimitConfig{},
 			"nodeID",
 			nil,
 			unusedIngressClient{},
@@ -156,12 +159,97 @@ func TestIngressAPIWithNilState(t *testing.T) {
 	})
 }
 
+// The ingress joins the room with a token holding the ingress' room name, identity, name
+// and metadata, and the join path checks those against the limits. The API must reject
+// values the ingress could never join with, as CreateRoom and UpdateParticipant do.
+func TestIngressLimits(t *testing.T) {
+	limits := config.LimitConfig{
+		MaxRoomNameLength:            8,
+		MaxParticipantIdentityLength: 8,
+		MaxParticipantNameLength:     8,
+		MaxMetadataSize:              8,
+	}
+	adminCtx := service.WithGrants(context.Background(), &auth.ClaimGrants{Video: &auth.VideoGrant{IngressAdmin: true}}, "")
+	long := strings.Repeat("a", 9)
+
+	over := map[string]func(*livekit.CreateIngressRequest){
+		"room name": func(r *livekit.CreateIngressRequest) { r.RoomName = long },
+		"identity":  func(r *livekit.CreateIngressRequest) { r.ParticipantIdentity = long },
+		"name":      func(r *livekit.CreateIngressRequest) { r.ParticipantName = long },
+		"metadata":  func(r *livekit.CreateIngressRequest) { r.ParticipantMetadata = long },
+	}
+
+	t.Run("CreateIngress", func(t *testing.T) {
+		launcher := &servicefakes.FakeIngressLauncher{}
+		launcher.LaunchPullIngressCalls(func(_ context.Context, info *livekit.IngressInfo) (*livekit.IngressInfo, error) {
+			return info, nil
+		})
+		svc := service.NewIngressServiceWithIngressLauncher(
+			&config.IngressConfig{}, limits, "nodeID", nil, nil, &servicefakes.FakeIngressStore{}, nil, nil, launcher,
+		)
+		newReq := func() *livekit.CreateIngressRequest {
+			return &livekit.CreateIngressRequest{
+				InputType:           livekit.IngressInput_URL_INPUT,
+				Url:                 "https://example.com/live",
+				RoomName:            "room",
+				ParticipantIdentity: "ingress",
+				ParticipantName:     "name",
+				ParticipantMetadata: "meta",
+			}
+		}
+
+		for field, set := range over {
+			req := newReq()
+			set(req)
+			_, err := svc.CreateIngress(adminCtx, req)
+			require.Error(t, err, field)
+		}
+		require.Zero(t, launcher.LaunchPullIngressCallCount())
+
+		_, err := svc.CreateIngress(adminCtx, newReq())
+		require.NoError(t, err)
+		require.Equal(t, 1, launcher.LaunchPullIngressCallCount())
+	})
+
+	t.Run("UpdateIngress", func(t *testing.T) {
+		store := &servicefakes.FakeIngressStore{}
+		store.LoadIngressReturns(&livekit.IngressInfo{
+			IngressId:           "IN_test",
+			StreamKey:           "sk",
+			RoomName:            "room",
+			ParticipantIdentity: "ingress",
+			Reusable:            true,
+			State:               &livekit.IngressState{},
+		}, nil)
+		svc := service.NewIngressServiceWithIngressLauncher(
+			&config.IngressConfig{}, limits, "nodeID", nil, unusedIngressClient{}, store,
+			&servicefakes.FakeIOClient{}, &telemetryfakes.FakeTelemetryService{}, &servicefakes.FakeIngressLauncher{},
+		)
+
+		for field, req := range map[string]*livekit.UpdateIngressRequest{
+			"room name": {IngressId: "IN_test", RoomName: long},
+			"identity":  {IngressId: "IN_test", ParticipantIdentity: long},
+			"name":      {IngressId: "IN_test", ParticipantName: long},
+			"metadata":  {IngressId: "IN_test", ParticipantMetadata: long},
+		} {
+			_, err := svc.UpdateIngress(adminCtx, req)
+			require.Error(t, err, field)
+		}
+		require.Zero(t, store.UpdateIngressCallCount())
+
+		_, err := svc.UpdateIngress(adminCtx, &livekit.UpdateIngressRequest{IngressId: "IN_test", ParticipantName: "renamed"})
+		require.NoError(t, err)
+		require.Equal(t, 1, store.UpdateIngressCallCount())
+	})
+}
+
 // Without redis there is no ingress store (see getIngressStore), but there is an
 // ingress client, on the local message bus. Every ingress API must answer
 // ErrIngressNotConnected there instead of reaching for the store.
 func TestIngressAPIWithoutStore(t *testing.T) {
 	svc := service.NewIngressServiceWithIngressLauncher(
 		&config.IngressConfig{},
+		config.LimitConfig{},
 		"nodeID",
 		nil,
 		unusedIngressClient{},
@@ -191,5 +279,61 @@ func TestIngressAPIWithoutStore(t *testing.T) {
 	t.Run("DeleteIngress", func(t *testing.T) {
 		_, err := svc.DeleteIngress(adminCtx, &livekit.DeleteIngressRequest{IngressId: "IN_test"})
 		require.ErrorIs(t, err, service.ErrIngressNotConnected)
+	})
+}
+
+func TestIngressMalformedURLDoesNotExposeCredentials(t *testing.T) {
+	svc := service.NewIngressServiceWithIngressLauncher(&config.IngressConfig{}, config.LimitConfig{}, "node", nil, nil, &servicefakes.FakeIngressStore{}, nil, nil, nil)
+	ctx := service.WithGrants(context.Background(), &auth.ClaimGrants{Video: &auth.VideoGrant{IngressAdmin: true}}, "")
+	_, err := svc.CreateIngressWithUrl(ctx, "", &livekit.CreateIngressRequest{InputType: livekit.IngressInput_URL_INPUT, Url: "https://fake-user:fake-pass@example.invalid/%zz"})
+	require.ErrorContains(t, err, "invalid source URL")
+	require.NotContains(t, err.Error(), "fake-user")
+	require.NotContains(t, err.Error(), "fake-pass")
+}
+
+func TestCreateIngressRepeatedRequestID(t *testing.T) {
+	newService := func() (*service.IngressService, *servicefakes.FakeIngressLauncher) {
+		launcher := &servicefakes.FakeIngressLauncher{}
+		launcher.LaunchPullIngressCalls(func(_ context.Context, info *livekit.IngressInfo) (*livekit.IngressInfo, error) {
+			return info, nil
+		})
+		svc := service.NewIngressServiceWithIngressLauncher(
+			&config.IngressConfig{}, config.LimitConfig{}, "nodeID", nil, nil,
+			&servicefakes.FakeIngressStore{}, &servicefakes.FakeIOClient{}, &telemetryfakes.FakeTelemetryService{}, launcher,
+		)
+		return svc, launcher
+	}
+
+	ctx := service.WithRequestID(
+		service.WithGrants(context.Background(), &auth.ClaimGrants{Video: &auth.VideoGrant{IngressAdmin: true}}, ""),
+		"req_repeated",
+	)
+
+	createTwice := func(t *testing.T, urlStr string, req *livekit.CreateIngressRequest) (string, string) {
+		svc, _ := newService()
+		first, err := svc.CreateIngressWithUrl(ctx, urlStr, req)
+		require.NoError(t, err)
+		second, err := svc.CreateIngressWithUrl(ctx, urlStr, req)
+		require.NoError(t, err)
+		return first.IngressId, second.IngressId
+	}
+
+	t.Run("url pull gets a new ingress per create", func(t *testing.T) {
+		a, b := createTwice(t, "", &livekit.CreateIngressRequest{
+			InputType:           livekit.IngressInput_URL_INPUT,
+			Url:                 "https://example.invalid/stream.m3u8",
+			RoomName:            "room",
+			ParticipantIdentity: "ingress",
+		})
+		require.NotEqual(t, a, b, "URL pull creates with one request ID must not share an ingress ID")
+	})
+
+	t.Run("rtmp retry keeps the same ingress", func(t *testing.T) {
+		a, b := createTwice(t, "rtmp://example.invalid/live", &livekit.CreateIngressRequest{
+			InputType:           livekit.IngressInput_RTMP_INPUT,
+			RoomName:            "room",
+			ParticipantIdentity: "ingress",
+		})
+		require.Equal(t, a, b, "RTMP creates with one request ID must resolve to one ingress ID")
 	})
 }

@@ -244,7 +244,7 @@ func (r *DependencyDescriptorParser) Parse(pkt *rtp.Packet) (*ExtDependencyDescr
 				"extSeq", extSeq,
 				"fn", ddVal.FrameNumber,
 				"extFN", extFN,
-				"descriptor", ddVal.String(),
+				"descriptor", ddVal,
 				"unwrappedFN", unwrapped,
 				"frameWrapAround", r.frameWrapAround,
 			)

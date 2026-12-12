@@ -15,7 +15,9 @@
 package rtc
 
 import (
+	"context"
 	"fmt"
+	"net"
 	"runtime"
 	"strings"
 	"sync"
@@ -28,11 +30,14 @@ import (
 
 	"github.com/livekit/protocol/auth/authfakes"
 	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/logger"
+	"github.com/livekit/protocol/utils"
 	"github.com/livekit/protocol/webhook"
 
 	"github.com/livekit/livekit-server/version"
 
 	"github.com/livekit/livekit-server/pkg/config"
+	"github.com/livekit/livekit-server/pkg/routing/routingfakes"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/rtc/types/typesfakes"
 	"github.com/livekit/livekit-server/pkg/sfu"
@@ -42,10 +47,6 @@ import (
 	"github.com/livekit/livekit-server/pkg/telemetry/telemetryfakes"
 	"github.com/livekit/livekit-server/pkg/testutils"
 )
-
-func init() {
-	prometheus.Init("test", livekit.NodeType_SERVER)
-}
 
 const (
 	numParticipants     = 3
@@ -59,6 +60,8 @@ func init() {
 	// global from the goroutines these tests spin up.
 	loggingConf := config.LoggingConfig{PionLevel: config.DefaultConfig.Logging.PionLevel}
 	config.InitLoggerFromConfig(&loggingConf)
+	// Initialize logging before metrics start their background workers.
+	prometheus.Init("test", livekit.NodeType_SERVER)
 	roomUpdateInterval = defaultDelay
 }
 
@@ -509,6 +512,51 @@ func TestNewTrack(t *testing.T) {
 		require.Equal(t, 0, p0.SubscribeToTrackCallCount())
 		require.Equal(t, 1, p1.SubscribeToTrackCallCount())
 	})
+
+	// a one-shot signalling participant (WHIP) subscribes synchronously and the track
+	// resolver takes the room lock again; holding it across SubscribeToTrack deadlocks
+	// the room as soon as a writer queues in between
+	t.Run("subscribes without holding the room lock", func(t *testing.T) {
+		rm := newRoomWithParticipants(t, testRoomOpts{num: 3})
+		lpl := rm.LocalParticipantListener()
+
+		noAutoSub := NewMockParticipant("noAutoSub", types.CurrentProtocol, false, true, lpl)
+		require.NoError(t, rm.Join(noAutoSub, nil, &ParticipantOptions{AutoSubscribe: false}, iceServersForRoom))
+		noAutoSub.StateReturns(livekit.ParticipantInfo_ACTIVE)
+
+		pub := rm.GetParticipant("p0").(*typesfakes.FakeLocalParticipant)
+		subs := []*typesfakes.FakeLocalParticipant{
+			rm.GetParticipant("p1").(*typesfakes.FakeLocalParticipant),
+			rm.GetParticipant("p2").(*typesfakes.FakeLocalParticipant),
+		}
+		var blocked atomic.Int32
+		for _, p := range rm.GetParticipants() {
+			p.(*typesfakes.FakeLocalParticipant).SubscribeToTrackCalls(func(livekit.TrackID, bool) {
+				// a writer has to get through while the subscribe runs
+				acquired := make(chan struct{})
+				go func() {
+					rm.lock.Lock()
+					close(acquired)
+					rm.lock.Unlock()
+				}()
+				select {
+				case <-acquired:
+				case <-time.After(time.Second):
+					blocked.Inc()
+				}
+			})
+		}
+
+		track := NewMockTrack(livekit.TrackType_VIDEO, "webcam")
+		lpl.OnTrackPublished(pub, track)
+
+		for _, sub := range subs {
+			require.Equal(t, 1, sub.SubscribeToTrackCallCount())
+		}
+		require.Equal(t, 0, pub.SubscribeToTrackCallCount())
+		require.Equal(t, 0, noAutoSub.SubscribeToTrackCallCount())
+		require.Zero(t, blocked.Load(), "SubscribeToTrack called with the room lock held")
+	})
 }
 
 func TestActiveSpeakers(t *testing.T) {
@@ -852,6 +900,51 @@ func TestDataChannel(t *testing.T) {
 	})
 }
 
+func TestBroadcastSkipsParticipantsTheReceiveFilterDenies(t *testing.T) {
+	t.Parallel()
+
+	rm := newRoomWithParticipants(t, testRoomOpts{num: 3})
+	sender := rm.GetParticipant("p0").(*typesfakes.FakeLocalParticipant)
+	allowed := rm.GetParticipant("p1").(*typesfakes.FakeLocalParticipant)
+	denied := rm.GetParticipant("p2").(*typesfakes.FakeLocalParticipant)
+	denied.CanReceiveDataPacketReturns(false)
+
+	BroadcastDataPacketForRoom(rm, sender, livekit.DataPacket_RELIABLE, &livekit.DataPacket{
+		Value: &livekit.DataPacket_ChatMessage{ChatMessage: &livekit.ChatMessage{Message: "hi"}},
+	}, rm.logger)
+	BroadcastMetricsForRoom(rm, sender, &livekit.DataPacket{
+		Value: &livekit.DataPacket_Metrics{Metrics: &livekit.MetricsBatch{}},
+	}, rm.logger)
+
+	require.Equal(t, 1, allowed.SendDataMessageCallCount())
+	require.Equal(t, 1, allowed.HandleMetricsCallCount())
+	require.Zero(t, denied.SendDataMessageCallCount())
+	require.Zero(t, denied.HandleMetricsCallCount())
+}
+
+func TestJoiningReplayCachesThePacketLiveReceiversGet(t *testing.T) {
+	t.Parallel()
+
+	rm := newRoomWithParticipants(t, testRoomOpts{num: 2})
+	sender := rm.GetParticipant("p0").(*typesfakes.FakeLocalParticipant)
+	rm.onDataMessage(sender, livekit.DataPacket_RELIABLE, &livekit.DataPacket{
+		Sequence: 1,
+		Value: &livekit.DataPacket_User{User: &livekit.UserPacket{
+			ParticipantIdentity:   "p0",
+			DestinationIdentities: []string{"p1"},
+		}},
+	})
+
+	cached := rm.GetCachedReliableDataMessage(map[livekit.ParticipantID]uint32{sender.ID(): 0})
+	require.Len(t, cached, 1)
+	require.Equal(t, []livekit.ParticipantIdentity{"p1"}, cached[0].DestIdentities)
+	var dp livekit.DataPacket
+	require.NoError(t, proto.Unmarshal(cached[0].Data, &dp))
+	require.Equal(t, livekit.DataPacket_RELIABLE, dp.Kind)
+	require.Equal(t, "p0", dp.ParticipantIdentity)
+	require.Equal(t, []string{"p1"}, dp.DestinationIdentities)
+}
+
 func TestHiddenParticipants(t *testing.T) {
 	t.Run("other participants don't receive hidden updates", func(t *testing.T) {
 		rm := newRoomWithParticipants(t, testRoomOpts{num: 2, numHidden: 1})
@@ -895,9 +988,10 @@ func TestRoomUpdate(t *testing.T) {
 		p2 := NewMockParticipant("p2", types.CurrentProtocol, false, false, rm.LocalParticipantListener())
 		require.NoError(t, rm.Join(p2, nil, nil, iceServersForRoom))
 
-		// p1 should have received an update
-		time.Sleep(2 * defaultDelay)
-		require.LessOrEqual(t, 1, p1.SendRoomUpdateCallCount())
+		// Wait for the asynchronous room-update callback.
+		require.Eventually(t, func() bool {
+			return p1.SendRoomUpdateCallCount() >= 1
+		}, time.Second, time.Millisecond)
 		require.EqualValues(t, 2, p1.SendRoomUpdateArgsForCall(p1.SendRoomUpdateCallCount()-1).NumParticipants)
 	})
 
@@ -940,6 +1034,7 @@ func newRoomWithParticipants(t *testing.T, opts testRoomOpts) *Room {
 			EmptyTimeout:     5 * 60,
 			DepartureTimeout: 1,
 		},
+		config.DefaultConfig.Limit,
 		&sfu.AudioConfig{
 			AudioLevelConfig: audio.AudioLevelConfig{
 				UpdateInterval:  audioUpdateInterval,
@@ -1064,4 +1159,371 @@ func TestParticipantEgressGuardOnRemove(t *testing.T) {
 		require.False(t, rm.launchedParticipantEgress[p.Identity()])
 		require.False(t, rm.hasPublished[p.Identity()])
 	})
+}
+
+func TestSimulateSwitchCandidateProtocolKeepsConfig(t *testing.T) {
+	rm := newRoomWithParticipants(t, testRoomOpts{num: 1})
+	p := rm.GetParticipants()[0].(*typesfakes.FakeLocalParticipant)
+
+	require.NoError(t, rm.onSimulateScenario(p, &livekit.SimulateScenario{
+		Scenario: &livekit.SimulateScenario_SwitchCandidateProtocol{SwitchCandidateProtocol: livekit.CandidateProtocol_TLS},
+	}))
+
+	// the client rejoins after the simulate, so the config must be reported for that join
+	require.Equal(t, 1, p.SimulateICEFallbackCallCount())
+	iceConfig := p.SimulateICEFallbackArgsForCall(0)
+	require.Equal(t, livekit.ICECandidateType_ICT_TLS, iceConfig.PreferenceSubscriber)
+	require.Equal(t, livekit.ICECandidateType_ICT_TLS, iceConfig.PreferencePublisher)
+}
+
+func TestResumeUsesFallbackLearnedOnReconnect(t *testing.T) {
+	const (
+		none = livekit.ICECandidateType_ICT_NONE
+		tcp  = livekit.ICECandidateType_ICT_TCP
+		tls  = livekit.ICECandidateType_ICT_TLS
+	)
+	cases := []struct {
+		name string
+		// connection type of the pair that failed right after it connected
+		failed      types.ICEConnectionType
+		tcpListener bool
+		turns       bool
+		// the server saw the failure and chose the fallback before the client resumed
+		serverSawFailure bool
+		expected         livekit.ICECandidateType
+	}{
+		{"TCP failure reported by the client", types.ICEConnectionTypeTCP, true, true, false, tls},
+		{"UDP failure reported by the client", types.ICEConnectionTypeUDP, true, true, false, tcp},
+		{"UDP failure reported by the client, no ICE/TCP", types.ICEConnectionTypeUDP, false, true, false, tls},
+		{"UDP failure reported by the client, no ICE/TCP, no TURN/TLS", types.ICEConnectionTypeUDP, false, false, false, none},
+		{"UDP failure seen by the server before the resume", types.ICEConnectionTypeUDP, true, true, true, tcp},
+		{"UDP failure seen by the server before the resume, no ICE/TCP", types.ICEConnectionTypeUDP, false, true, true, tls},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			room := newRoomWithParticipants(t, testRoomOpts{})
+			p := newParticipantForTestWithOpts("resumer", &participantOpts{
+				protocolVersion: 17,
+				clientInfo:      &livekit.ClientInfo{Sdk: livekit.ClientInfo_JS, Version: "2.15.2"},
+			})
+			t.Cleanup(func() { p.Close(false, types.ParticipantCloseReasonNone, false) })
+
+			tm := p.TransportManager
+			tm.params.AllowTCPFallback = true
+			tm.params.TURNSEnabled = c.turns
+			if c.tcpListener {
+				tm.params.Config.TCPMuxListener = &net.TCPListener{}
+			}
+			for _, pc := range []*PCTransport{tm.publisher, tm.subscriber} {
+				pc.connectionDetails.Type = c.failed
+			}
+			tm.subscriber.iceFirstConnectedAt = time.Now()
+			p.UpdateLastSeenSignal()
+
+			// resolves the config like the room manager: the learned fallback, else no preference
+			var learned *livekit.ICEConfig
+			p.OnICEConfigChanged(func(_ types.LocalParticipant, iceConfig *livekit.ICEConfig) { learned = iceConfig })
+			tlsServers := []*livekit.ICEServer{{Urls: []string{"turns:turn.example.com:443?transport=tcp"}}}
+			resolveICE := func() (*livekit.ICEConfig, []*livekit.ICEServer) {
+				iceConfig := &livekit.ICEConfig{}
+				if learned != nil {
+					iceConfig = learned
+				}
+				p.SetICEConfig(iceConfig)
+				if iceConfig.PreferenceSubscriber == tls {
+					return iceConfig, tlsServers
+				}
+				return iceConfig, iceServersForRoom
+			}
+
+			if c.serverSawFailure {
+				tm.handleConnectionFailed(true, c.failed)
+				require.Equal(t, c.expected, learned.GetPreferenceSubscriber())
+			}
+			// the previous signal connection closed before the client resumed
+			p.SetSignalSourceValid(false)
+
+			sink := &routingfakes.FakeMessageSink{}
+			require.NoError(t, room.ResumeParticipant(p, &routingfakes.FakeMessageSource{}, sink, resolveICE, livekit.ReconnectReason_RR_SUBSCRIBER_FAILED, 0))
+
+			var res *livekit.ReconnectResponse
+			for i := range sink.WriteMessageCallCount() {
+				if r := sink.WriteMessageArgsForCall(i).(*livekit.SignalResponse).GetReconnect(); r != nil {
+					res = r
+					break
+				}
+			}
+			require.NotNil(t, res)
+			if c.expected == tls {
+				require.Equal(t, livekit.ClientConfigSetting_ENABLED, res.GetClientConfiguration().GetForceRelay())
+				require.Equal(t, tlsServers, res.IceServers)
+			} else {
+				require.Equal(t, livekit.ClientConfigSetting_UNSET, res.GetClientConfiguration().GetForceRelay())
+				require.Equal(t, iceServersForRoom, res.IceServers)
+			}
+			require.Equal(t, c.expected, p.GetICEConfig().GetPreferenceSubscriber())
+
+			// the publisher has the pair from before the resume, a late failure of it keeps the fallback
+			tm.handleConnectionFailed(true, c.failed)
+			require.Equal(t, c.expected, p.GetICEConfig().GetPreferenceSubscriber())
+			require.Equal(t, c.expected, learned.GetPreferenceSubscriber())
+		})
+	}
+}
+
+func TestSimulatedSpeakerUpdateBound(t *testing.T) {
+	room := newRoomWithParticipants(t, testRoomOpts{num: 1})
+	p := room.GetParticipants()[0]
+	pending := func() int {
+		room.simulationLock.Lock()
+		defer room.simulationLock.Unlock()
+		return len(room.simulatedSpeakerUpdates)
+	}
+
+	require.Error(t, room.onSimulateScenario(p, &livekit.SimulateScenario{Scenario: &livekit.SimulateScenario_SpeakerUpdate{SpeakerUpdate: 2147483647}}))
+	for i := 0; i < 100; i++ {
+		require.NoError(t, room.onSimulateScenario(p, &livekit.SimulateScenario{Scenario: &livekit.SimulateScenario_SpeakerUpdate{SpeakerUpdate: 1}}))
+	}
+	require.Equal(t, 1, pending())
+	require.Eventually(t, func() bool { return pending() == 0 }, 3*time.Second, 50*time.Millisecond)
+}
+
+func TestClosedTrackNotRegistered(t *testing.T) {
+	manager := NewRoomTrackManager(logger.GetLogger())
+	track := NewMockTrack(livekit.TrackType_AUDIO, "mic")
+	manager.AddTrack(track, "publisher", "pubID")
+	require.Empty(t, manager.tracks)
+	track.IsOpenReturnsOnCall(1, true)
+	track.IsOpenReturnsOnCall(2, false)
+	manager.AddTrack(track, "publisher", "pubID")
+	require.Empty(t, manager.tracks)
+}
+
+func TestPublisherUpdatesThrottled(t *testing.T) {
+	rm := newRoomWithParticipants(t, testRoomOpts{num: 2})
+	pub := rm.GetParticipant("p0").(*typesfakes.FakeLocalParticipant)
+	sub := rm.GetParticipant("p1").(*typesfakes.FakeLocalParticipant)
+	time.Sleep(2 * publisherUpdateInterval)
+	base := sub.SendParticipantUpdateCallCount()
+
+	// first update is sent right away, the rest are coalesced into one
+	for range 3 {
+		rm.broadcastParticipantState(pub, broadcastOptions{skipSource: true})
+	}
+	require.Equal(t, base+1, sub.SendParticipantUpdateCallCount())
+	require.Eventually(t, func() bool {
+		return sub.SendParticipantUpdateCallCount() == base+2
+	}, time.Second, 10*time.Millisecond)
+
+	// disconnect is not throttled
+	pi := proto.Clone(pub.ToProto()).(*livekit.ParticipantInfo)
+	pi.State = livekit.ParticipantInfo_DISCONNECTED
+	pub.ToProtoReturns(pi)
+	rm.broadcastParticipantState(pub, broadcastOptions{skipSource: true})
+	require.Equal(t, base+3, sub.SendParticipantUpdateCallCount())
+}
+
+type recordingDispatchDeletionStore struct {
+	AgentStore
+	deleted []*livekit.AgentDispatch
+}
+
+func (s *recordingDispatchDeletionStore) DeleteAgentDispatch(_ context.Context, dispatch *livekit.AgentDispatch) error {
+	s.deleted = append(s.deleted, dispatch)
+	return nil
+}
+
+func TestDeletedDispatchLeavesPersistentStore(t *testing.T) {
+	room := newRoomWithParticipants(t, testRoomOpts{})
+	dispatch := &livekit.AgentDispatch{Id: "dispatch"}
+	_, err := room.createAgentDispatch(dispatch)
+	require.NoError(t, err)
+	store := &recordingDispatchDeletionStore{}
+	room.agentStore = store
+	_, err = room.DeleteAgentDispatch(dispatch.Id)
+	require.NoError(t, err)
+	require.Equal(t, []*livekit.AgentDispatch{dispatch}, store.deleted)
+}
+
+func TestReplacedParticipantStateIsIgnored(t *testing.T) {
+	room := newRoomWithParticipants(t, testRoomOpts{num: 1})
+	var changed []types.Participant
+	room.OnParticipantChanged(func(p types.Participant) { changed = append(changed, p) })
+
+	// replaced session of p0
+	stale := NewMockParticipant("p0", types.CurrentProtocol, false, false, room.LocalParticipantListener())
+	stale.StateReturns(livekit.ParticipantInfo_ACTIVE)
+	room.onStateChange(stale)
+	require.Empty(t, changed)
+
+	// removed session still reports DISCONNECTED
+	removed := NewMockParticipant("p1", types.CurrentProtocol, false, false, room.LocalParticipantListener())
+	removed.StateReturns(livekit.ParticipantInfo_DISCONNECTED)
+	room.onStateChange(removed)
+	require.Equal(t, []types.Participant{removed}, changed)
+}
+
+func TestAgentDispatchCountBound(t *testing.T) {
+	room := newRoomWithParticipants(t, testRoomOpts{})
+	for i := 0; i < config.DefaultConfig.Limit.MaxAgentDispatchesPerRoom; i++ {
+		_, err := room.createAgentDispatch(&livekit.AgentDispatch{Id: fmt.Sprint(i)})
+		require.NoError(t, err)
+	}
+	_, err := room.createAgentDispatch(&livekit.AgentDispatch{Id: "extra"})
+	require.Error(t, err)
+	_, err = room.createAgentDispatch(&livekit.AgentDispatch{Id: "0"})
+	require.NoError(t, err)
+	require.Len(t, room.agentDispatches, config.DefaultConfig.Limit.MaxAgentDispatchesPerRoom)
+}
+
+func TestHiddenParticipantCounts(t *testing.T) {
+	room := newRoomWithParticipants(t, testRoomOpts{num: 1, numHidden: 1})
+	visible := room.GetParticipant("p0").(*typesfakes.FakeLocalParticipant)
+	hidden := room.GetParticipant("p1").(*typesfakes.FakeLocalParticipant)
+	visible.IsPublisherReturns(true)
+	hidden.IsPublisherReturns(true)
+	info := room.updateProto()
+	require.EqualValues(t, 1, info.NumParticipants)
+	require.EqualValues(t, 1, info.NumPublishers)
+}
+
+func TestUnknownTracksDoNotCreateRoomNotifiers(t *testing.T) {
+	room := newRoomWithParticipants(t, testRoomOpts{})
+	sub := NewMockParticipant("sub", types.CurrentProtocol, false, false, room.LocalParticipantListener())
+	for i := 0; i < 1000; i++ {
+		id := livekit.TrackID(fmt.Sprintf("unknown-%d", i))
+		require.Nil(t, room.ResolveMediaTrackForSubscriber(sub, id).TrackChangedNotifier)
+		require.Nil(t, room.ResolveDataTrackForSubscriber(sub, id).TrackChangedNotifier)
+		require.Nil(t, room.trackManager.changedNotifier.GetNotifier(string(id)))
+	}
+}
+
+func TestHiddenParticipantDataBlobLookup(t *testing.T) {
+	room := newRoomWithParticipants(t, testRoomOpts{num: 1, numHidden: 1})
+	visible := room.GetParticipant("p0").(*typesfakes.FakeLocalParticipant)
+	hidden := room.GetParticipant("p1").(*typesfakes.FakeLocalParticipant)
+	room.onGetDataBlob(visible, &livekit.GetDataBlobRequest{ParticipantIdentity: "p1"})
+	_, publisher := visible.ProcessGetDataBlobRequestArgsForCall(0)
+	require.Nil(t, publisher)
+	room.onGetDataBlob(hidden, &livekit.GetDataBlobRequest{ParticipantIdentity: "p1"})
+	_, publisher = hidden.ProcessGetDataBlobRequestArgsForCall(0)
+	require.Equal(t, hidden, publisher)
+}
+
+func TestTrackPublishedSubscribesWithoutRoomLock(t *testing.T) {
+	room := newRoomWithParticipants(t, testRoomOpts{num: 2})
+	ps := room.GetParticipants()
+	publisher := ps[0]
+	subscriber := ps[1].(*typesfakes.FakeLocalParticipant)
+	subscriber.SubscribeToTrackCalls(func(livekit.TrackID, bool) {
+		room.lock.Lock()
+		require.NotNil(t, room.participants)
+		room.lock.Unlock()
+	})
+	track := NewMockTrack(livekit.TrackType_AUDIO, "mic")
+	track.IsOpenReturns(true)
+	done := make(chan struct{})
+	go func() { room.onTrackPublished(publisher, track); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("subscription called while holding room lock")
+	}
+	require.Equal(t, 1, subscriber.SubscribeToTrackCallCount())
+}
+
+func TestJoinWatchdogRegistersCloseCleanup(t *testing.T) {
+	room := newRoomWithParticipants(t, testRoomOpts{num: 1})
+	participant := room.GetParticipant("p0").(*typesfakes.FakeLocalParticipant)
+	found := false
+	for i := 0; i < participant.AddOnCloseCallCount(); i++ {
+		key, callback := participant.AddOnCloseArgsForCall(i)
+		if key == types.ParticipantCloseKeyJoinTimer {
+			found = true
+			callback(participant)
+		}
+	}
+	require.True(t, found, "join watchdog must register participant close cleanup")
+}
+
+func TestPublisherFlushRespectsEachPublisherDeadline(t *testing.T) {
+	a := NewMockParticipant("a", types.CurrentProtocol, false, true, nil)
+	b := NewMockParticipant("b", types.CurrentProtocol, false, true, nil)
+	sub := NewMockParticipant("sub", types.CurrentProtocol, false, false, nil)
+	bNext := proto.CloneOf(b.ToProto())
+	bNext.Version++
+	type delivery struct {
+		at   time.Time
+		info *livekit.ParticipantInfo
+	}
+	sentB := make(chan delivery, 1)
+	sub.SendParticipantUpdateCalls(func(updates []*livekit.ParticipantInfo) error {
+		for _, pi := range updates {
+			if pi.Identity == "b" {
+				sentB <- delivery{at: time.Now(), info: pi}
+			}
+		}
+		return nil
+	})
+	room := &Room{
+		participants: map[livekit.ParticipantIdentity]types.LocalParticipant{"a": a, "b": b, "sub": sub},
+		batchedUpdates: map[livekit.ParticipantIdentity]*ParticipantUpdate{
+			"a": {ParticipantInfo: a.ToProto()},
+			"b": {ParticipantInfo: bNext},
+		},
+		publisherUpdatesSentAt: map[livekit.ParticipantIdentity]time.Time{
+			"a": time.Now().Add(-2 * publisherUpdateInterval),
+		},
+		publisherUpdatesFlushQueued: true,
+	}
+	// A is due, while B must remain queued until its own deadline.
+	lastSentB := time.Now()
+	room.publisherUpdatesSentAt["b"] = lastSentB
+	room.flushPublisherUpdates()
+	select {
+	case sent := <-sentB:
+		require.GreaterOrEqual(t, sent.at.Sub(lastSentB), publisherUpdateInterval)
+		require.Equal(t, bNext, sent.info)
+	case <-time.After(2 * time.Second):
+		t.Fatal("publisher B was not flushed")
+	}
+	room.batchedUpdatesMu.Lock()
+	queued := len(room.batchedUpdates)
+	room.batchedUpdatesMu.Unlock()
+	require.Zero(t, queued)
+}
+
+func TestSubscriberBatchDoesNotFlushPublisherEarly(t *testing.T) {
+	pub := NewMockParticipant("pub", types.CurrentProtocol, false, true, nil)
+	sub := NewMockParticipant("sub", types.CurrentProtocol, false, false, nil)
+	room := &Room{
+		participants: map[livekit.ParticipantIdentity]types.LocalParticipant{"pub": pub, "sub": sub},
+		batchedUpdates: map[livekit.ParticipantIdentity]*ParticipantUpdate{
+			"pub": {ParticipantInfo: pub.ToProto()},
+			"sub": {ParticipantInfo: sub.ToProto()},
+		},
+		closed:     make(chan struct{}),
+		protoProxy: utils.NewProtoProxy(0, func() *livekit.Room { return &livekit.Room{} }),
+	}
+	defer room.protoProxy.Stop()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		room.changeUpdateWorker()
+	}()
+	defer func() {
+		close(room.closed)
+		<-done
+	}()
+	// The subscriber batch must leave all publisher entries to their timer.
+	require.Eventually(t, func() bool {
+		return sub.SendParticipantUpdateCallCount() != 0
+	}, 2*subscriberUpdateInterval, 10*time.Millisecond)
+	require.Equal(t, []*livekit.ParticipantInfo{sub.ToProto()}, sub.SendParticipantUpdateArgsForCall(0))
+	room.batchedUpdatesMu.Lock()
+	_, publisherQueued := room.batchedUpdates["pub"]
+	_, subscriberQueued := room.batchedUpdates["sub"]
+	room.batchedUpdatesMu.Unlock()
+	require.True(t, publisherQueued)
+	require.False(t, subscriberQueued)
 }

@@ -410,11 +410,30 @@ func NewRTPStatsSender(params RTPStatsParams, cacheSize int) *RTPStatsSender {
 }
 
 func (r *RTPStatsSender) Seed(from *RTPStatsSender) {
+	if from == nil || from == r {
+		return
+	}
+	// The previous sender's final stats callback can still update snapshots
+	// after Stop, so copy its state under its own lock first. Then apply the
+	// copy under this sender's lock, never holding both: two senders seeding
+	// from each other would otherwise deadlock.
+	staged := &RTPStatsSender{}
+	from.lock.Lock()
+	ok := staged.seedLocked(from)
+	from.lock.Unlock()
+	if !ok {
+		return
+	}
+
 	r.lock.Lock()
 	defer r.lock.Unlock()
+	r.seedLocked(staged)
+}
 
+// seedLocked copies the state of from, both locked by the caller or private.
+func (r *RTPStatsSender) seedLocked(from *RTPStatsSender) bool {
 	if !r.seed(&from.rtpStatsBase) {
-		return
+		return false
 	}
 
 	// publisher clock rate is not seeded, a pair of publisher reports across nodes does not give a valid rate
@@ -445,6 +464,7 @@ func (r *RTPStatsSender) Seed(from *RTPStatsSender) {
 	r.nextSenderSnapshotID = from.nextSenderSnapshotID
 	r.senderSnapshots = make([]senderSnapshot, cap(from.senderSnapshots))
 	copy(r.senderSnapshots, from.senderSnapshots)
+	return true
 }
 
 func (r *RTPStatsSender) NewSnapshotId() uint32 {
@@ -1286,7 +1306,7 @@ func (r *RTPStatsSender) getSnInfoOutOfOrderSlot(esn uint64, ehsn uint64) int {
 		return -1
 	}
 
-	return int(esn) % len(r.snInfos)
+	return int(esn % uint64(len(r.snInfos)))
 }
 
 func (r *RTPStatsSender) setSnInfo(esn uint64, ehsn uint64, pktSize uint16, hdrSize uint8, payloadSize uint16, marker bool, isOutOfOrder bool) {
@@ -1297,7 +1317,7 @@ func (r *RTPStatsSender) setSnInfo(esn uint64, ehsn uint64, pktSize uint16, hdrS
 			return
 		}
 	} else {
-		slot = int(esn) % len(r.snInfos)
+		slot = int(esn % uint64(len(r.snInfos)))
 	}
 
 	snInfo := &r.snInfos[slot]
@@ -1326,7 +1346,7 @@ func (r *RTPStatsSender) clearSnInfos(extStartInclusive uint64, extEndExclusive 
 	}
 
 	for esn := extStartInclusive; esn != extEndExclusive; esn++ {
-		r.snInfos[int(esn)%len(r.snInfos)] = snInfo{}
+		r.snInfos[int(esn%uint64(len(r.snInfos)))] = snInfo{}
 	}
 }
 
@@ -1355,7 +1375,7 @@ func (r *RTPStatsSender) getIntervalStats(
 	intervalStats.packetsNotFoundMetadata = (extEndExclusive - extStartInclusive) - (extEndExclusiveClamped - extStartInclusiveClamped)
 
 	for esn := extStartInclusiveClamped; esn != extEndExclusiveClamped; esn++ {
-		snInfo := &r.snInfos[int(esn)%len(r.snInfos)]
+		snInfo := &r.snInfos[int(esn%uint64(len(r.snInfos)))]
 		switch {
 		case snInfo.pktSize == 0:
 			intervalStats.packetsLostFeed++

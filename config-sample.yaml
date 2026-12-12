@@ -149,6 +149,21 @@ rtc:
   # # forwarding.
   # flexfec:
   #   upstream_enabled: false
+  #   # Allow repairs for subscribers that negotiate FlexFEC. Clients select fec
+  #   # per track in UpdateTrackSettings with a mode and a level:
+  #   # - FEC_MODE_DISABLED (default): no repairs
+  #   # - FEC_MODE_ADAPTIVE: follows the subscriber's reported loss and RTT like
+  #   #   libwebrtc's hybrid NACK/FEC (no delta frame repairs below 20ms RTT)
+  #   # - FEC_MODE_FIXED: the level's repair packet overhead
+  #   # - FEC_MODE_MINIMUM: at least the level, rising adaptively with loss
+  #   # Levels are FEC_LEVEL_LOW (15%, also the default), FEC_LEVEL_MEDIUM (25%)
+  #   # or FEC_LEVEL_HIGH (35%), matching publish track presets. These are
+  #   # approximate: each protected frame/block gets at least one repair, so
+  #   # small frames can exceed the nominal percentage.
+  #   # Media is sent immediately; repairs follow the end of each frame, with
+  #   # large frames split into blocks of at most 48 packets. Stale partial frames
+  #   # spanning more than 200ms and packets without room for repair headers are skipped.
+  #   downstream_enabled: false
   # # allows automatic connection fallback to TCP and TURN/TLS (if configured) when UDP has been unstable, default true
   # allow_tcp_fallback: true
   # # signaling RTT (in milliseconds) below which ICE/TCP is attempted on a UDP failure; at or above it,
@@ -357,10 +372,13 @@ keys:
 #   # set UDP port range for TURN relay to connect to LiveKit SFU, by default it uses a any available port
 #   relay_range_start: 1024
 #   relay_range_end: 30000
-#   # caps the number of concurrent relay allocations a single participant credential may hold.
-#   # prevents one authenticated participant from exhausting the shared relay-port range for everyone else.
-#   # defaults to 12; a value <= 0 disables the quota.
-#   per_user_relay_allocation_limit: 12
+#   # caps the number of concurrent relay allocations a single participant identity in a room may hold,
+#   # also across rejoins. prevents one authenticated participant from exhausting the shared relay-port
+#   # range for everyone else. defaults to 24; a value <= 0 disables the quota.
+#   per_user_relay_allocation_limit: 24
+#   # caps the distinct peer IPs an allocation may grant permissions to over its lifetime.
+#   # defaults to 32; a value <= 0 disables the limit.
+#   per_allocation_permission_limit: 32
 #   # set external_tls to true if using a L4 load balancer to terminate TLS. when enabled,
 #   # LiveKit expects unencrypted traffic on tls_port, and still advertise tls_port as a TURN/TLS candidate.
 #   external_tls: true

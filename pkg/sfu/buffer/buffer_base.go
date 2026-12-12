@@ -32,6 +32,7 @@ import (
 	"go.uber.org/atomic"
 
 	"github.com/livekit/livekit-server/pkg/sfu/audio"
+	"github.com/livekit/livekit-server/pkg/sfu/flexfec"
 	act "github.com/livekit/livekit-server/pkg/sfu/rtpextension/abscapturetime"
 	dd "github.com/livekit/livekit-server/pkg/sfu/rtpextension/dependencydescriptor"
 	"github.com/livekit/livekit-server/pkg/sfu/rtpstats"
@@ -47,7 +48,8 @@ import (
 )
 
 var (
-	streamGenerationCounter atomic.Uint64
+	streamGenerationCounter   atomic.Uint64
+	errFECMediaPacketNotFound = errors.New("fec media packet not found")
 
 	ExtPacketFactory = &sync.Pool{
 		New: func() any {
@@ -158,15 +160,18 @@ const (
 )
 
 type BufferBaseParams struct {
-	SSRC                  uint32
-	MaxVideoPkts          int
-	MaxAudioPkts          int
-	LoggerComponents      []string
-	SendPLI               func()
-	OnStreamRestartLocked func()
-	IsReportingEnabled    bool
-	IsOOBSequenceNumber   bool
-	IsDDRestartEnabled    bool
+	SSRC                uint32
+	MaxVideoPkts        int
+	MaxAudioPkts        int
+	LoggerComponents    []string
+	SendPLI             func()
+	IsReportingEnabled  bool
+	IsOOBSequenceNumber bool
+	IsDDRestartEnabled  bool
+	// IsFlexFECEnabled permits upstream FlexFEC. A repair stream can be
+	// negotiated on a transport only because its subscriptions use FEC; it is
+	// then ignored and loss is reported as before.
+	IsFlexFECEnabled bool
 }
 
 type BufferBase struct {
@@ -195,8 +200,16 @@ type BufferBase struct {
 	payloadType    uint8
 	rtxPayloadType uint8
 	fecPayloadType uint8
+	fecSSRC        uint32
+	fecDecoder     *flexfec.Decoder
+	fecPktBuf      []byte
 
 	snRangeMap *utils.RangeMap[uint64, uint64]
+
+	// extended sequence numbers + 1 of packets repaired from RTX, indexed by
+	// sequence number modulo the history size; zero marks an empty slot.
+	// Allocated on the first repair, see rtxRepairedHistorySize.
+	rtxRepairedSNs []uint64
 
 	audioLevelConfig audio.AudioLevelConfig
 	audioLevel       *audio.AudioLevel
@@ -308,7 +321,7 @@ func (b *BufferBase) Bind(rtpParameters webrtc.RTPParameters, codec webrtc.RTPCo
 
 func (b *BufferBase) BindLocked(rtpParameters webrtc.RTPParameters, codec webrtc.RTPCodecCapability, bitrate int) error {
 	b.logger.Debugw("binding track")
-	if codec.ClockRate == 0 {
+	if codec.ClockRate == 0 || len(rtpParameters.Codecs) == 0 {
 		b.logger.Warnw("invalid codec", nil, "rtpParameters", rtpParameters, "codec", codec, "bitrate", bitrate)
 		return errInvalidCodec
 	}
@@ -344,7 +357,7 @@ func (b *BufferBase) BindLocked(rtpParameters webrtc.RTPParameters, codec webrtc
 
 	// find FlexFEC payload type, the repair stream is codec agnostic (no apt)
 	for _, codec := range rtpParameters.Codecs {
-		if strings.EqualFold(codec.MimeType, webrtc.MimeTypeFlexFEC03) {
+		if b.params.IsFlexFECEnabled && strings.EqualFold(codec.MimeType, webrtc.MimeTypeFlexFEC03) {
 			b.fecPayloadType = uint8(codec.PayloadType)
 			break
 		}
@@ -436,6 +449,7 @@ func (b *BufferBase) BindLocked(rtpParameters webrtc.RTPParameters, codec webrtc
 	}
 
 	b.StartKeyFrameSeeder()
+	b.maybeCreateFECDecoderLocked()
 
 	return nil
 }
@@ -584,6 +598,7 @@ func (b *BufferBase) restartStreamLocked(reason string, isDetected bool) {
 
 	// restart
 	b.snRangeMap = utils.NewRangeMap[uint64, uint64](100)
+	clear(b.rtxRepairedSNs)
 	b.setupRTPStats(b.clockRate)
 
 	b.streamGeneration = streamGenerationCounter.Inc()
@@ -612,9 +627,7 @@ func (b *BufferBase) restartStreamLocked(reason string, isDetected bool) {
 
 	b.StartKeyFrameSeeder()
 
-	if f := b.params.OnStreamRestartLocked; f != nil {
-		f()
-	}
+	b.recreateFECDecoderLocked()
 
 	if isDetected {
 		b.isRestartPending = true
@@ -801,6 +814,33 @@ func (b *BufferBase) HandleIncomingPacketLocked(
 		}
 	}
 
+	sequenceNumber := rtpPacket.SequenceNumber
+	extSequenceNumber, err := b.handleIncomingPacketLocked(
+		rawPkt, rtpPacket, arrivalTime, isBuffered, isRTX, skippedSeqs, oobSequenceNumber,
+	)
+	if b.fecDecoder != nil && !b.isRTXRepairedSequenceNumberLocked(sequenceNumber) {
+		// Media can complete a retained FEC window. Recover before callers
+		// generate feedback, using the publisher's sequence number because
+		// ingestion adjusts it when padding has been removed. A packet repaired
+		// from RTX is not the media FlexFEC protected, see markRTXRepairedLocked.
+		mediaPacket := *rtpPacket
+		mediaPacket.SequenceNumber = sequenceNumber
+		b.feedFECLocked(&mediaPacket, arrivalTime)
+	}
+	return extSequenceNumber, err
+}
+
+// handleIncomingPacketLocked ingests media without re-entering the decoder.
+// Recovered packets use this path because DecodeFEC already chains recovery.
+func (b *BufferBase) handleIncomingPacketLocked(
+	rawPkt []byte,
+	rtpPacket *rtp.Packet,
+	arrivalTime int64,
+	isBuffered bool,
+	isRTX bool,
+	skippedSeqs []uint16,
+	oobSequenceNumber uint16,
+) (uint64, error) {
 	b.processAudioSsrcLevelHeaderExtension(rtpPacket, arrivalTime)
 
 	if len(skippedSeqs) > 0 {
@@ -869,6 +909,14 @@ func (b *BufferBase) HandleIncomingPacketLocked(
 		)
 	default:
 		return 0, fmt.Errorf("unhandled reason: %s", flowState.UnhandledReason.String())
+	}
+
+	if isRTX && flowState.IsLossFilled && b.fecPayloadType != 0 {
+		// RTX retransmissions and FEC recoveries both arrive as repairs. Report
+		// them as lost only to publishers that negotiated FlexFEC, whose
+		// protection follows reported loss; other publishers keep seeing loss
+		// after repair, as before.
+		b.rtpStats.UpdateRepaired()
 	}
 
 	if b.params.IsOOBSequenceNumber {
@@ -987,6 +1035,186 @@ func (b *BufferBase) HandleIncomingPacketLocked(
 	return ep.ExtSequenceNumber, nil
 }
 
+// SetFlexFECEnabled permits upstream FlexFEC, see BufferBaseParams. It must be
+// called before Bind.
+func (b *BufferBase) SetFlexFECEnabled(enabled bool) {
+	b.Lock()
+	b.params.IsFlexFECEnabled = enabled
+	b.Unlock()
+}
+
+// SetFECSSRC identifies the repair stream protecting this buffer. It can be
+// called before or after Bind; decoding starts once FlexFEC is negotiated.
+func (b *BufferBase) SetFECSSRC(ssrc uint32) {
+	b.Lock()
+	b.fecSSRC = ssrc
+	b.maybeCreateFECDecoderLocked()
+	b.Unlock()
+}
+
+// maybeCreateFECDecoderLocked creates the FEC decoder as soon as the repair
+// stream SSRC is known and the buffer is bound with a negotiated flexfec
+// payload type. Protected media is read from the primary RTP packet bucket.
+func (b *BufferBase) maybeCreateFECDecoderLocked() {
+	if b.fecDecoder != nil || b.fecSSRC == 0 || b.bucket == nil || b.fecPayloadType == 0 {
+		return
+	}
+
+	b.fecDecoder = flexfec.NewDecoder(b.fecSSRC, b.SSRC(), b.getFECMediaPacketLocked, b.logger)
+	b.logger.Debugw("flexfec decoder created", "fecSSRC", b.fecSSRC, "mediaSSRC", b.SSRC())
+}
+
+// recreateFECDecoderLocked drops FlexFEC state from the previous sequence
+// space. Stream restart resyncs the packet bucket and sequence map, so repair
+// packets retained by the old decoder would recover against the wrong media
+// or be treated as duplicates of the new repair stream.
+func (b *BufferBase) recreateFECDecoderLocked() {
+	if b.fecDecoder == nil {
+		return
+	}
+
+	b.fecDecoder = nil
+	b.maybeCreateFECDecoderLocked()
+}
+
+func (b *BufferBase) getFECMediaPacketLocked(sequenceNumber uint16, dst []byte) (int, error) {
+	if b.bucket == nil || b.rtpStats == nil {
+		return 0, errFECMediaPacketNotFound
+	}
+
+	// FlexFEC masks use the publisher's sequence-number space. BufferBase
+	// removes padding-only packets from the downstream space, so resolve the
+	// original extended sequence number and apply the same adjustment used
+	// when the packet was inserted into the bucket.
+	extendedSN, bucketSN, ok := b.bucketSequenceNumberLocked(sequenceNumber)
+	if !ok || b.isRTXRepairedLocked(extendedSN) {
+		return 0, errFECMediaPacketNotFound
+	}
+
+	return b.bucket.GetPacket(dst, bucketSN)
+}
+
+// bucketSequenceNumberLocked maps a sequence number of the publisher's space
+// to its extended form and to the sequence number the packet has in the
+// bucket, which leaves out removed padding-only packets.
+func (b *BufferBase) bucketSequenceNumberLocked(sequenceNumber uint16) (extendedSN uint64, bucketSN uint64, ok bool) {
+	extendedSN, ok = b.publisherExtSequenceNumberLocked(sequenceNumber)
+	if !ok || b.snRangeMap == nil {
+		return 0, 0, false
+	}
+
+	sequenceNumberAdjustment, err := b.snRangeMap.GetValue(extendedSN)
+	if err != nil || sequenceNumberAdjustment > extendedSN {
+		return 0, 0, false
+	}
+	return extendedSN, extendedSN - sequenceNumberAdjustment, true
+}
+
+// isPacketCachedLocked reports whether the bucket holds the packet with this
+// sequence number of the publisher's space.
+func (b *BufferBase) isPacketCachedLocked(sequenceNumber uint16) bool {
+	if b.bucket == nil {
+		return false
+	}
+	_, bucketSN, ok := b.bucketSequenceNumberLocked(sequenceNumber)
+	if !ok {
+		return false
+	}
+	// an empty buffer only checks that the packet is there, without copying it
+	_, err := b.bucket.GetPacket(nil, bucketSN)
+	return errors.Is(err, bucket.ErrBufferTooSmall)
+}
+
+// FECDecoderStats returns cumulative FlexFEC decode counters of the buffer.
+func (b *BufferBase) FECDecoderStats() flexfec.DecoderStats {
+	b.RLock()
+	defer b.RUnlock()
+
+	if b.fecDecoder == nil {
+		return flexfec.DecoderStats{}
+	}
+	return b.fecDecoder.Stats()
+}
+
+// HandleFECPacket decodes a packet from the coupled FlexFEC repair stream
+// and injects recovered media into the regular packet pipeline. It reports
+// whether the packet was passed to the decoder.
+func (b *BufferBase) HandleFECPacket(fecPkt *rtp.Packet, arrivalTime int64) bool {
+	b.Lock()
+	defer b.Unlock()
+
+	return b.HandleFECPacketLocked(fecPkt, arrivalTime)
+}
+
+// HandleFECPacketLocked requires the buffer lock to be held. Recovery updates
+// NACK state before callers generate feedback.
+func (b *BufferBase) HandleFECPacketLocked(fecPkt *rtp.Packet, arrivalTime int64) bool {
+	if b.isClosed.Load() || b.bucket == nil {
+		return false
+	}
+
+	if b.fecPayloadType == 0 || fecPkt.PayloadType != b.fecPayloadType {
+		b.logger.Debugw("unexpected fec payload type", "expected", b.fecPayloadType, "actual", fecPkt.PayloadType)
+		return false
+	}
+
+	if b.fecDecoder == nil {
+		// normally created when the pair is declared, fall back to the
+		// observed repair stream SSRC
+		b.fecSSRC = fecPkt.SSRC
+		b.maybeCreateFECDecoderLocked()
+		if b.fecDecoder == nil {
+			b.logger.Infow("flexfec decoder unavailable after creation attempt", "fecSSRC", b.fecSSRC, "mediaSSRC", b.SSRC(), "payloadType", b.fecPayloadType)
+			return false
+		}
+	}
+
+	b.feedFECLocked(fecPkt, arrivalTime)
+	return true
+}
+
+// feedFECLocked runs a media or FEC packet through the FEC decoder and
+// injects recovered packets into the packet pipeline. Must be called with the
+// buffer lock held and a non-nil decoder.
+func (b *BufferBase) feedFECLocked(pkt *rtp.Packet, arrivalTime int64) {
+	statsBefore := b.fecDecoder.Stats()
+	recovered := b.fecDecoder.DecodeFEC(pkt)
+	statsAfter := b.fecDecoder.Stats()
+
+	fecPackets := statsAfter.FECPacketsReceived - statsBefore.FECPacketsReceived
+	fecBytes := statsAfter.FECBytesReceived - statsBefore.FECBytesReceived
+	fecPacketsDiscarded := statsAfter.FECPacketsDiscarded - statsBefore.FECPacketsDiscarded
+	fecPacketsRecovered := statsAfter.PacketsRecovered - statsBefore.PacketsRecovered
+	if b.rtpStats != nil {
+		b.rtpStats.UpdateFEC(
+			fecPackets,
+			fecBytes,
+			fecPacketsDiscarded,
+			fecPacketsRecovered,
+		)
+	}
+
+	prometheus.RecordFECUpstream(int(fecPackets), int(fecPacketsRecovered), int(fecPacketsDiscarded), fecBytes)
+
+	if len(recovered) > 0 && b.fecPktBuf == nil {
+		b.fecPktBuf = make([]byte, bucket.RTPMaxPktSize)
+	}
+	for _, rp := range recovered {
+		n, err := rp.MarshalTo(b.fecPktBuf)
+		if err != nil {
+			b.logger.Warnw("could not marshal fec recovered packet", err, "ssrc", b.SSRC(), "sn", rp.SequenceNumber)
+			continue
+		}
+
+		// recovered packets flow through the regular pipeline: they are
+		// forwarded downstream and stop NACKs for the lost sequence numbers.
+		// They do not re-enter the decoder because chained recovery already
+		// completed within DecodeFEC. RTCP is generated once by the caller
+		// after all recovered packets have updated NACK state.
+		b.handleIncomingPacketLocked(b.fecPktBuf[:n], rp, arrivalTime, false, true, nil, 0)
+	}
+}
+
 func (b *BufferBase) updateNACKState(sequenceNumber uint16, flowState rtpstats.RTPFlowState) {
 	if b.nacker == nil {
 		return
@@ -994,9 +1222,7 @@ func (b *BufferBase) updateNACKState(sequenceNumber uint16, flowState rtpstats.R
 
 	b.nacker.Remove(sequenceNumber)
 
-	for lost := flowState.LossStartInclusive; lost != flowState.LossEndExclusive; lost++ {
-		b.nacker.Push(uint16(lost))
-	}
+	b.nacker.PushRange(uint16(flowState.LossEndExclusive), flowState.LossEndExclusive-flowState.LossStartInclusive)
 }
 
 func (b *BufferBase) updateOOBNACKState(sequenceNumber uint16, arrivalTime int64, size int) {
@@ -1011,9 +1237,7 @@ func (b *BufferBase) updateOOBNACKState(sequenceNumber uint16, arrivalTime int64
 
 	b.nacker.Remove(sequenceNumber)
 
-	for lost := fsLite.LossStartInclusive; lost != fsLite.LossEndExclusive; lost++ {
-		b.nacker.Push(uint16(lost))
-	}
+	b.nacker.PushRange(uint16(fsLite.LossEndExclusive), fsLite.LossEndExclusive-fsLite.LossStartInclusive)
 }
 
 func (b *BufferBase) processAudioSsrcLevelHeaderExtension(p *rtp.Packet, arrivalTime int64) {
@@ -1186,6 +1410,9 @@ func (b *BufferBase) processVideoPacket(ep *ExtPacket) error {
 				b.logger.Warnw("could not unmarshal VP9 packet", err)
 				return err
 			}
+			if len(vp9Packet.Payload) == 0 {
+				return errors.New("VP9 packet has no frame payload")
+			}
 			ep.VideoLayer = VideoLayer{
 				Spatial:  int32(vp9Packet.SID),
 				Temporal: int32(vp9Packet.TID),
@@ -1237,6 +1464,10 @@ func (b *BufferBase) processVideoPacket(ep *ExtPacket) error {
 				}
 			}
 		}
+	}
+
+	if ep.Temporal < 0 || ep.Temporal > DefaultMaxLayerTemporal || ep.Spatial > DefaultMaxLayerSpatial {
+		return errors.New("video layer out of range")
 	}
 
 	if ep.IsKeyFrame {
@@ -1574,7 +1805,7 @@ func (b *BufferBase) GetTemporalLayerFpsForSpatial(layer int32) []float32 {
 	b.RLock()
 	defer b.RUnlock()
 
-	if int(layer) >= len(b.frameRateCalculator) {
+	if layer < 0 || int(layer) >= len(b.frameRateCalculator) {
 		return nil
 	}
 
@@ -1688,3 +1919,71 @@ func (b *BufferBase) GetRtcpReceptionReportLocked(proxyLoss uint8) *rtcp.Recepti
 }
 
 // ---------------------------------------------------------------
+
+// minRTXRepairedHistory is the smallest RTX repair history, see
+// rtxRepairedHistorySize.
+const minRTXRepairedHistory = 512
+
+// rtxRepairedHistorySize covers at least the video packet cache, so that two
+// repairs sharing a slot are rarely both cached. When they are, the earlier
+// repair counts as unusable, see isRTXRepairedLocked.
+func (b *BufferBase) rtxRepairedHistorySize() int {
+	return max(minRTXRepairedHistory, b.params.MaxVideoPkts)
+}
+
+// markRTXRepairedLocked records that a packet was repaired from RTX. Its
+// header comes from the RTX packet: libwebrtc adds a MID to retransmissions
+// until the RTX SSRC is acknowledged and sets abs-send-time and transport-cc
+// at send time, so it differs from the media FlexFEC protected. Like
+// libwebrtc, such packets are not used to recover others, see
+// isRTXRepairedLocked. Packets recovered by FEC are exact and are not marked.
+//
+// A retransmission of a packet that is already cached is not marked: the
+// bucket rejects it as a duplicate and keeps the exact packet.
+func (b *BufferBase) markRTXRepairedLocked(sequenceNumber uint16) {
+	extSN, ok := b.publisherExtSequenceNumberLocked(sequenceNumber)
+	if !ok || b.isPacketCachedLocked(sequenceNumber) {
+		return
+	}
+	if b.rtxRepairedSNs == nil {
+		b.rtxRepairedSNs = make([]uint64, b.rtxRepairedHistorySize())
+	}
+	// keep the newest mark of a slot: a late retry of an older packet must not
+	// clear a newer repair, which isRTXRepairedLocked still has to exclude
+	slot := extSN % uint64(len(b.rtxRepairedSNs))
+	b.rtxRepairedSNs[slot] = max(b.rtxRepairedSNs[slot], extSN+1)
+}
+
+// isRTXRepairedLocked reports whether the packet with the given extended
+// sequence number of the publisher's space was repaired from RTX. A slot that
+// a later repair reused no longer tells whether this packet was repaired as
+// well, so it counts as repaired: a packet that cannot be used only costs a
+// recovery, a repaired packet used to recover would corrupt it.
+func (b *BufferBase) isRTXRepairedLocked(extendedSN uint64) bool {
+	if len(b.rtxRepairedSNs) == 0 {
+		return false
+	}
+	marked := b.rtxRepairedSNs[extendedSN%uint64(len(b.rtxRepairedSNs))]
+	return marked != 0 && marked >= extendedSN+1
+}
+
+// isRTXRepairedSequenceNumberLocked is isRTXRepairedLocked for a sequence
+// number of the publisher's space.
+func (b *BufferBase) isRTXRepairedSequenceNumberLocked(sequenceNumber uint16) bool {
+	extSN, ok := b.publisherExtSequenceNumberLocked(sequenceNumber)
+	return ok && b.isRTXRepairedLocked(extSN)
+}
+
+// publisherExtSequenceNumberLocked extends a sequence number of the
+// publisher's space relative to the highest one received.
+func (b *BufferBase) publisherExtSequenceNumberLocked(sequenceNumber uint16) (uint64, bool) {
+	if b.rtpStats == nil {
+		return 0, false
+	}
+	highestSequenceNumber := b.rtpStats.ExtendedHighestSequenceNumber()
+	extendedSequenceNumber := int64(highestSequenceNumber) + int64(int16(sequenceNumber-uint16(highestSequenceNumber)))
+	if extendedSequenceNumber < 0 {
+		return 0, false
+	}
+	return uint64(extendedSequenceNumber), true
+}

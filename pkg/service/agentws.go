@@ -51,8 +51,7 @@ func (u AgentSocketUpgrader) Upgrade(
 		return
 	}
 
-	claims := GetGrants(r.Context())
-	if claims == nil || claims.Video == nil || !claims.Video.Agent {
+	if EnsureAgentWorkerPermission(r.Context()) != nil {
 		HandleError(w, r, http.StatusUnauthorized, rtc.ErrPermissionDenied)
 		return
 	}
@@ -66,7 +65,7 @@ func (u AgentSocketUpgrader) Upgrade(
 		return
 	}
 
-	if pv, err := strconv.Atoi(r.FormValue("protocol")); err == nil {
+	if pv, err := strconv.Atoi(r.URL.Query().Get("protocol")); err == nil {
 		registration.Protocol = agent.WorkerProtocolVersion(pv)
 	}
 

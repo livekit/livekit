@@ -48,6 +48,7 @@ type WebsocketClient interface {
 	WriteMessage(messageType int, data []byte) error
 	WriteControl(messageType int, data []byte, deadline time.Time) error
 	SetReadDeadline(deadline time.Time) error
+	SetWriteDeadline(deadline time.Time) error
 	Close() error
 }
 
@@ -302,8 +303,9 @@ func (s SignallingCloseReason) String() string {
 // ---------------------------------------------
 
 const (
-	ParticipantCloseKeyNormal = "normal"
-	ParticipantCloseKeyWHIP   = "whip"
+	ParticipantCloseKeyNormal    = "normal"
+	ParticipantCloseKeyWHIP      = "whip"
+	ParticipantCloseKeyJoinTimer = "joinTimer"
 )
 
 // ---------------------------------------------
@@ -450,11 +452,16 @@ type MoveToRoomParams struct {
 	Helper            LocalParticipantHelper
 }
 
+type ReceiveFilter interface {
+	CanReceiveDataPacket(grants *auth.ClaimGrants, dp *livekit.DataPacket) bool
+}
+
 type DataMessageCache struct {
 	Data           []byte
 	SenderID       livekit.ParticipantID
 	Seq            uint32
 	DestIdentities []livekit.ParticipantIdentity
+	DestSIDs       []livekit.ParticipantID
 }
 
 //counterfeiter:generate . LocalParticipantHelper
@@ -466,6 +473,8 @@ type LocalParticipantHelper interface {
 	GetSubscriberForwarderState(p LocalParticipant) (map[livekit.TrackID]*livekit.RTPForwarderState, error)
 	ShouldRegressCodec() bool
 	GetCachedReliableDataMessage(seqs map[livekit.ParticipantID]uint32) []*DataMessageCache
+	// IsMigratingOut reports whether another node is taking over the participant
+	IsMigratingOut(p LocalParticipant) bool
 }
 
 //counterfeiter:generate . LocalParticipant
@@ -481,6 +490,7 @@ type LocalParticipant interface {
 	GetLoggerResolver() logger.DeferredFieldResolver
 	GetReporter() roomobs.ParticipantSessionReporter
 	GetReporterResolver() roomobs.ParticipantReporterResolver
+	GetStatsReporterGroup() *StatsReporterGroup
 	GetAdaptiveStream() bool
 	GetEnableStartAtDesiredQuality() bool
 	ProtocolVersion() ProtocolVersion
@@ -532,6 +542,7 @@ type LocalParticipant interface {
 	CanPublishSource(source livekit.TrackSource) bool
 	CanSubscribe() bool
 	CanPublishData() bool
+	CanReceiveDataPacket(dp *livekit.DataPacket) bool
 
 	// PeerConnection
 	HandleICETrickle(trickleRequest *livekit.TrickleRequest)
@@ -545,6 +556,8 @@ type LocalParticipant interface {
 	HandleAnswer(sd *livekit.SessionDescription)
 	Negotiate(force bool)
 	ICERestart(iceConfig *livekit.ICEConfig)
+	SimulateICEFallback(iceConfig *livekit.ICEConfig)
+	HandleClientReconnect(reason livekit.ReconnectReason)
 	AddTrackLocal(trackLocal webrtc.TrackLocal, params AddTrackParams) (*webrtc.RTPSender, *webrtc.RTPTransceiver, error)
 	AddTransceiverFromTrackLocal(trackLocal webrtc.TrackLocal, params AddTrackParams) (*webrtc.RTPSender, *webrtc.RTPTransceiver, error)
 	RemoveTrackLocal(sender *webrtc.RTPSender) error
@@ -585,11 +598,11 @@ type LocalParticipant interface {
 	SendConnectionQualityUpdate(update *livekit.ConnectionQualityUpdate) error
 	SendSubscriptionPermissionUpdate(publisherID livekit.ParticipantID, trackID livekit.TrackID, allowed bool) error
 	SendRefreshToken(token string) error
-	HandleReconnectAndSendResponse(reconnectReason livekit.ReconnectReason, reconnectResponse *livekit.ReconnectResponse, recentlyDisconnectedParticipants []*livekit.ParticipantInfo) error
+	HandleReconnectAndSendResponse(reconnectResponse *livekit.ReconnectResponse, recentlyDisconnectedParticipants []*livekit.ParticipantInfo, lastPongTimestamp int64) error
 	IssueFullReconnect(reason ParticipantCloseReason)
 	SendRoomMovedResponse(moved *livekit.RoomMovedResponse) error
 	SendDataTrackSubscriberHandles(handles map[uint32]*livekit.DataTrackSubscriberHandles_PublishedDataTrack) error
-	GetRecentlyDisconnectedParticipants() []*livekit.ParticipantInfo
+	GetRecentlyDisconnectedParticipants(lastPongTimestamp int64) []*livekit.ParticipantInfo
 
 	AddOnClose(key string, callback func(LocalParticipant))
 	OnClaimsChanged(callback func(LocalParticipant))
@@ -623,6 +636,9 @@ type LocalParticipant interface {
 
 	SetICEConfig(iceConfig *livekit.ICEConfig)
 	GetICEConfig() *livekit.ICEConfig
+	// client preferred candidate protocol from join
+	GetCandidateProtocol() livekit.CandidateProtocol
+	// called when the transport learns a fallback ICE config after a failure
 	OnICEConfigChanged(callback func(participant LocalParticipant, iceConfig *livekit.ICEConfig))
 
 	UpdateSubscribedQuality(nodeID livekit.NodeID, trackID livekit.TrackID, maxQualities []SubscribedCodecQuality) error

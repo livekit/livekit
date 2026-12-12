@@ -375,14 +375,15 @@ func (t *MediaTrackReceiver) ClearReceiver(mime mime.MimeType, isExpectedToResum
 func (t *MediaTrackReceiver) ClearAllReceivers(isExpectedToResume bool) {
 	t.params.Logger.Debugw("clearing all receivers", "isExpectedToResume", isExpectedToResume)
 	t.lock.Lock()
-	receivers := t.receivers
 	t.receivers = nil
 
 	t.isExpectedToResume = isExpectedToResume
 	t.lock.Unlock()
 
-	for _, r := range receivers {
-		t.removeAllSubscribersForMime(r.Mime(), isExpectedToResume)
+	// RED primary subscribers negotiate Opus, so their downtrack mime differs
+	// from the RED receiver. Clearing the publication must remove every subscriber.
+	for _, subscriberID := range t.MediaTrackSubscriptions.GetAllSubscribers() {
+		t.RemoveSubscriber(subscriberID, isExpectedToResume)
 	}
 }
 
@@ -618,22 +619,27 @@ func (t *MediaTrackReceiver) removeAllSubscribersForMime(mime mime.MimeType, isE
 }
 
 func (t *MediaTrackReceiver) RevokeDisallowedSubscribers(allowedSubscriberIdentities []livekit.ParticipantIdentity) []livekit.ParticipantIdentity {
-	var revokedSubscriberIdentities []livekit.ParticipantIdentity
+	subTracks := t.MediaTrackSubscriptions.getAllSubscribedTracks()
+	if len(subTracks) == 0 {
+		return nil
+	}
 
-	// LK-TODO: large number of subscribers needs to be solved for this loop
-	for _, subTrack := range t.MediaTrackSubscriptions.getAllSubscribedTracks() {
+	allowedSet := buildAllowedSubscriberSet(len(subTracks), allowedSubscriberIdentities)
+
+	var revokedSubscriberIdentities []livekit.ParticipantIdentity
+	for _, subTrack := range subTracks {
 		if IsParticipantExemptFromTrackPermissionsRestrictions(subTrack.Subscriber()) {
 			continue
 		}
 
-		found := slices.Contains(allowedSubscriberIdentities, subTrack.SubscriberIdentity())
-		if !found {
+		subIdentity := subTrack.SubscriberIdentity()
+		if !isSubscriberAllowed(allowedSubscriberIdentities, allowedSet, subIdentity) {
 			t.params.Logger.Infow("revoking subscription",
-				"subscriber", subTrack.SubscriberIdentity(),
+				"subscriber", subIdentity,
 				"subscriberID", subTrack.SubscriberID(),
 			)
 			t.RemoveSubscriber(subTrack.SubscriberID(), false)
-			revokedSubscriberIdentities = append(revokedSubscriberIdentities, subTrack.SubscriberIdentity())
+			revokedSubscriberIdentities = append(revokedSubscriberIdentities, subIdentity)
 		}
 	}
 
@@ -976,10 +982,21 @@ func (t *MediaTrackReceiver) UpdateVideoTrack(update *livekit.UpdateLocalVideoTr
 	t.params.Logger.Debugw("updated video track", "before", logger.Proto(trackInfo), "after", logger.Proto(clonedInfo))
 }
 
-func (t *MediaTrackReceiver) UpdateVideoSize(mimeType mime.MimeType, sizes []codec.VideoSize) {
+func (t *MediaTrackReceiver) UpdateVideoSize(mimeType mime.MimeType) {
+	receiver := t.Receiver(mimeType)
+	if receiver == nil {
+		return
+	}
+
 	var changed bool
 	t.lock.Lock()
+	sizes := receiver.VideoSizes()
 	trackInfo := t.TrackInfo()
+	if announced := buffer.GetVideoLayersForMimeType(mimeType, trackInfo); len(announced) > len(sizes) {
+		t.lock.Unlock()
+		return
+	}
+
 	clonedInfo := proto.CloneOf(trackInfo)
 	var maxWidth, maxHeight uint32
 	for _, size := range sizes {
@@ -995,7 +1012,7 @@ func (t *MediaTrackReceiver) UpdateVideoSize(mimeType mime.MimeType, sizes []cod
 		changed = true
 	}
 
-	for _, c := range clonedInfo.Codecs {
+	for ci, c := range clonedInfo.Codecs {
 		if mime.NormalizeMimeType(c.MimeType) == mimeType {
 			for i, l := range c.Layers {
 				if i < len(sizes) && (sizes[i].Width != 0 || sizes[i].Height != 0) &&
@@ -1004,6 +1021,11 @@ func (t *MediaTrackReceiver) UpdateVideoSize(mimeType mime.MimeType, sizes []cod
 					l.Height = sizes[i].Height
 					changed = true
 				}
+			}
+
+			// for clients that don't use simulcast codecs (old client version or single codec)
+			if ci == 0 {
+				clonedInfo.Layers = c.Layers
 			}
 		}
 	}

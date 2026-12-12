@@ -4,11 +4,14 @@ package endpoint
 
 import (
 	"bufio"
+	"bytes"
+	"context"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -230,4 +233,123 @@ func TestWSFrameTrackerBoundaries(t *testing.T) {
 
 	f.advance([]byte{0x88, 0x00})
 	require.True(t, f.atBoundary())
+}
+
+type deadlineConn struct {
+	net.Conn
+	deadline  time.Time
+	unbounded bool
+}
+
+func (c *deadlineConn) SetWriteDeadline(d time.Time) error { c.deadline = d; return nil }
+func (c *deadlineConn) Write(p []byte) (int, error) {
+	if c.deadline.IsZero() {
+		c.unbounded = true
+	}
+	return len(p), nil
+}
+func TestTunnelClientWritesHaveIdleDeadlines(t *testing.T) {
+	c := &deadlineConn{}
+	tunnel := &tunnel{conn: c}
+	require.ErrorIs(t, tunnel.toClient(strings.NewReader("data"), make([]byte, 16)), io.EOF)
+	require.False(t, c.unbounded)
+}
+
+func TestTunnelDrainAfterIdleWriteDeadline(t *testing.T) {
+	server, client := net.Pipe()
+	t.Cleanup(func() { _ = server.Close(); _ = client.Close() })
+	worker, workerPeer := net.Pipe()
+	t.Cleanup(func() { _ = worker.Close(); _ = workerPeer.Close() })
+	tunnel := &tunnel{conn: server, stream: &pipeStream{r: worker, w: worker}}
+	// A completed data write leaves its deadline set, which expires while idle.
+	require.NoError(t, server.SetWriteDeadline(time.Now().Add(-time.Second)))
+	received := make(chan []byte, 1)
+	go func() { data, _ := io.ReadAll(client); received <- data }()
+	require.NoError(t, tunnel.Close())
+	require.Equal(t, wsGoingAwayCloseFrame, <-received)
+}
+
+// Stall the handshake return until drain attempts a close-frame write or closes
+// the connection. This forces the handshake's deadline clear to race with drain.
+type handshakeDrainConn struct {
+	net.Conn
+	headStarted  chan struct{}
+	drainStarted chan struct{}
+	cleared      chan struct{}
+	drainOnce    sync.Once
+}
+
+func (c *handshakeDrainConn) Write(p []byte) (int, error) {
+	if bytes.HasPrefix(p, []byte("HTTP/1.1 101")) {
+		close(c.headStarted)
+		<-c.drainStarted
+		return len(p), nil
+	}
+	c.drainOnce.Do(func() { close(c.drainStarted) })
+	return c.Conn.Write(p)
+}
+
+func (c *handshakeDrainConn) Close() error {
+	err := c.Conn.Close()
+	c.drainOnce.Do(func() { close(c.drainStarted) })
+	return err
+}
+
+func (c *handshakeDrainConn) SetWriteDeadline(d time.Time) error {
+	err := c.Conn.SetWriteDeadline(d)
+	if d.IsZero() {
+		close(c.cleared)
+	}
+	return err
+}
+
+type hijackResponseWriter struct {
+	*httptest.ResponseRecorder
+	conn net.Conn
+}
+
+func (w *hijackResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return w.conn, bufio.NewReadWriter(bufio.NewReader(w.conn), bufio.NewWriter(w.conn)), nil
+}
+
+func TestDrainDuringHandshakeKeepsCloseBounded(t *testing.T) {
+	server, client := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	c := &handshakeDrainConn{
+		Conn: server, headStarted: make(chan struct{}), drainStarted: make(chan struct{}), cleared: make(chan struct{}),
+	}
+	scope := NewScope(logger.GetLogger())
+	m, err := ParseManifest([]*livekit.AgentHttp_AgentEndpoint{{Path: "/ws", Methods: []string{"GET"}, Public: true}})
+	require.NoError(t, err)
+	reg := NewRegistry()
+	reg.Register(scope, NewRegistration(RegistrationParams{WorkerID: "w", Manifest: m, Session: &scriptedSession{script: func(r io.Reader, w *workerSide) {
+		defer w.Close()
+		drainRequest(r)
+		w.WriteString(wsSwitchingHead)
+		_, _ = io.Copy(io.Discard, r)
+	}}}))
+	f := NewFront(FrontParams{ResolveAccess: grantedTo(scope), Logger: logger.GetLogger()})
+	r := httptest.NewRequest(http.MethodGet, PathPrefix+"a/d/ws", nil)
+	r.Header.Set("Connection", "Upgrade")
+	r.Header.Set("Upgrade", "websocket")
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		f.ServeHTTP(&hijackResponseWriter{ResponseRecorder: httptest.NewRecorder(), conn: c}, r)
+	}()
+	<-c.headStarted
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	drainDone := make(chan struct{})
+	go func() { f.Drain(ctx); close(drainDone) }()
+	<-c.cleared
+	select {
+	case <-drainDone:
+	case <-time.After(2 * closeFrameWriteTimeout):
+		t.Error("handshake cleared the close-frame deadline; drain is still blocked")
+	}
+	_ = client.Close()
+	<-drainDone
+	<-serveDone
 }

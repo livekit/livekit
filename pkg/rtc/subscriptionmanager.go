@@ -27,6 +27,7 @@ import (
 	"github.com/pion/webrtc/v4/pkg/rtcerr"
 	"go.uber.org/atomic"
 
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/sfu"
 	"github.com/livekit/livekit-server/pkg/telemetry/prometheus"
@@ -185,6 +186,13 @@ func (m *SubscriptionManager) isClosed() bool {
 	}
 }
 
+// Caller holds m.lock. Bound all retained media/data entries together, including
+// settings received before subscribe. Track SIDs are server-generated short strings.
+func (m *SubscriptionManager) canCreateSubscriptionLocked(trackID livekit.TrackID) bool {
+	return !m.isClosed() && len(trackID) > 0 && len(trackID) <= limits.MaxIdentifierLength &&
+		len(m.subscriptions)+len(m.dataTrackSubscriptions) < limits.MaxSubscriptionEntries
+}
+
 func (m *SubscriptionManager) SubscribeToTrack(trackID livekit.TrackID, isSync bool) {
 	if m.isClosed() {
 		return
@@ -200,6 +208,10 @@ func (m *SubscriptionManager) SubscribeToTrack(trackID livekit.TrackID, isSync b
 	m.lock.Lock()
 	sub, ok := m.subscriptions[trackID]
 	if !ok {
+		if !m.canCreateSubscriptionLocked(trackID) {
+			m.lock.Unlock()
+			return
+		}
 		sLogger := m.params.Logger.WithValues(
 			"trackID", trackID,
 		)
@@ -244,6 +256,10 @@ func (m *SubscriptionManager) SubscribeToDataTrack(trackID livekit.TrackID) {
 	m.lock.Lock()
 	sub, ok := m.dataTrackSubscriptions[trackID]
 	if !ok {
+		if !m.canCreateSubscriptionLocked(trackID) {
+			m.lock.Unlock()
+			return
+		}
 		sLogger := m.params.Logger.WithValues(
 			"trackID", trackID,
 		)
@@ -305,6 +321,27 @@ func (m *SubscriptionManager) FailTrackBind(trackID livekit.TrackID, err error) 
 	m.lock.RUnlock()
 	if sub != nil {
 		m.handleBindFailure(sub, err)
+	}
+}
+
+func (m *SubscriptionManager) recordSubscribeRequested(s *mediaTrackSubscription) {
+	m.params.Participant.GetTelemetryListener().OnTrackSubscribeRequested(
+		s.subscriberID,
+		&livekit.TrackInfo{
+			Sid: string(s.trackID),
+		},
+	)
+}
+
+// startAttemptAfterUserError starts a new attempt once a subscribe that waited on the user succeeds
+func (m *SubscriptionManager) startAttemptAfterUserError(s *mediaTrackSubscription) {
+	// held to the end, so the caller that loses the race waits until the new attempt is set up
+	s.attemptLock.Lock()
+	defer s.attemptLock.Unlock()
+	if s.outcomeUserError.Swap(false) {
+		s.outcomeRecorded.Store(false)
+		s.restartAttemptTimers()
+		m.recordSubscribeRequested(s)
 	}
 }
 
@@ -405,6 +442,10 @@ func (m *SubscriptionManager) UpdateSubscribedTrackSettings(trackID livekit.Trac
 	m.lock.Lock()
 	sub, ok := m.subscriptions[trackID]
 	if !ok {
+		if !m.canCreateSubscriptionLocked(trackID) {
+			m.lock.Unlock()
+			return
+		}
 		sLogger := m.params.Logger.WithValues(
 			"trackID", trackID,
 		)
@@ -414,6 +455,23 @@ func (m *SubscriptionManager) UpdateSubscribedTrackSettings(trackID livekit.Trac
 	sub.keepForSubscribe()
 	m.lock.Unlock()
 
+	if settings != nil {
+		// copy field by field, so the client's track list and unknown fields do not stay pinned;
+		// a field added to UpdateTrackSettings or FECProtection must be added here
+		var fec *livekit.FECProtection
+		if settings.Fec != nil {
+			fec = &livekit.FECProtection{Mode: settings.Fec.Mode, Level: settings.Fec.Level}
+		}
+		settings = &livekit.UpdateTrackSettings{
+			Disabled: settings.Disabled,
+			Quality:  settings.Quality,
+			Width:    settings.Width,
+			Height:   settings.Height,
+			Fps:      settings.Fps,
+			Priority: settings.Priority,
+			Fec:      fec,
+		}
+	}
 	sub.setSettings(settings)
 }
 
@@ -421,6 +479,10 @@ func (m *SubscriptionManager) UpdateDataTrackSubscriptionOptions(trackID livekit
 	m.lock.Lock()
 	sub, ok := m.dataTrackSubscriptions[trackID]
 	if !ok {
+		if !m.canCreateSubscriptionLocked(trackID) {
+			m.lock.Unlock()
+			return
+		}
 		sLogger := m.params.Logger.WithValues(
 			"trackID", trackID,
 		)
@@ -430,6 +492,14 @@ func (m *SubscriptionManager) UpdateDataTrackSubscriptionOptions(trackID livekit
 	sub.keepForSubscribe()
 	m.lock.Unlock()
 
+	if subscriptionOptions != nil {
+		if subscriptionOptions.TargetFps != nil {
+			target := *subscriptionOptions.TargetFps
+			subscriptionOptions = &livekit.DataTrackSubscriptionOptions{TargetFps: &target}
+		} else {
+			subscriptionOptions = &livekit.DataTrackSubscriptionOptions{}
+		}
+	}
 	sub.setSubscriptionOptions(subscriptionOptions)
 }
 
@@ -539,12 +609,12 @@ func (m *SubscriptionManager) reconcileSubscription(s *mediaTrackSubscription) {
 
 		numAttempts := s.getNumAttempts()
 		if numAttempts == 0 {
-			m.params.Participant.GetTelemetryListener().OnTrackSubscribeRequested(
-				s.subscriberID,
-				&livekit.TrackInfo{
-					Sid: string(s.trackID),
-				},
-			)
+			if s.outcomeRecorded.Swap(false) {
+				// a new attempt after an earlier one ended, time it from now
+				s.restartAttemptTimers()
+			}
+			s.outcomeUserError.Store(false)
+			m.recordSubscribeRequested(s)
 		}
 		if err := m.subscribe(s); err != nil {
 			s.recordAttempt(false)
@@ -590,6 +660,7 @@ func (m *SubscriptionManager) reconcileSubscription(s *mediaTrackSubscription) {
 				}
 			}
 		} else {
+			m.startAttemptAfterUserError(s)
 			s.recordAttempt(true)
 		}
 
@@ -625,7 +696,7 @@ func (m *SubscriptionManager) reconcileSubscription(s *mediaTrackSubscription) {
 	}
 
 	m.lock.Lock()
-	if m.subscriptions[s.trackID] == s && s.needsCleanup() {
+	if m.subscriptions[s.trackID] == s && s.cleanup(func() bool { return s.subscribedTrack != nil }) {
 		s.logger.Debugw("cleanup removing subscription")
 		delete(m.subscriptions, s.trackID)
 	}
@@ -696,23 +767,10 @@ func (m *SubscriptionManager) reconcileDataTrackSubscription(s *dataTrackSubscri
 		if err := m.unsubscribeDataTrack(s); err != nil {
 			s.logger.Warnw("failed to unsubscribe", err)
 		}
-
-		// a subscribe during the removal sets the entry as desired again, keep it then
-		m.lock.Lock()
-		removed := m.dataTrackSubscriptions[s.trackID] == s && !s.isDesired()
-		if removed {
-			delete(m.dataTrackSubscriptions, s.trackID)
-		}
-		m.lock.Unlock()
-		m.notifyDataTrackSubscriberHandles()
-		if !removed {
-			m.queueReconcileDataTrack(s.trackID)
-		}
-		return
 	}
 
 	m.lock.Lock()
-	cleanedUp := m.dataTrackSubscriptions[s.trackID] == s && s.needsCleanup()
+	cleanedUp := m.dataTrackSubscriptions[s.trackID] == s && s.cleanup(func() bool { return s.dataDownTrack != nil })
 	if cleanedUp {
 		s.logger.Debugw("cleanup removing data track subscription")
 		delete(m.dataTrackSubscriptions, s.trackID)
@@ -857,15 +915,13 @@ func (m *SubscriptionManager) subscribe(sub *mediaTrackSubscription) error {
 		return ErrNoTrackPermission
 	}
 
-	if err := m.addSubscriber(sub, track, false); err != nil {
-		return err
-	}
-
-	m.markSubscribedTo(sub.getPublisherID(), trackID)
-	return nil
+	return m.addSubscriber(sub, track, false)
 }
 
 func (m *SubscriptionManager) subscribeSynchronous(trackID livekit.TrackID) error {
+	if m.isClosed() || len(trackID) == 0 || len(trackID) > limits.MaxIdentifierLength {
+		return ErrTrackNotFound
+	}
 	m.params.Logger.Debugw("executing subscribe synchronous", "trackID", trackID)
 
 	if !m.params.Participant.CanSubscribe() {
@@ -879,10 +935,20 @@ func (m *SubscriptionManager) subscribeSynchronous(trackID livekit.TrackID) erro
 	if track == nil {
 		return ErrTrackNotFound
 	}
+	if !res.HasPermission {
+		return ErrNoTrackPermission
+	}
+	if !m.hasCapacityForSubscription(track.Kind()) {
+		return ErrSubscriptionLimitExceeded
+	}
 
 	m.lock.Lock()
 	sub, ok := m.subscriptions[trackID]
 	if !ok {
+		if !m.canCreateSubscriptionLocked(trackID) {
+			m.lock.Unlock()
+			return ErrSubscriptionLimitExceeded
+		}
 		sLogger := m.params.Logger.WithValues(
 			"trackID", trackID,
 		)
@@ -890,6 +956,9 @@ func (m *SubscriptionManager) subscribeSynchronous(trackID livekit.TrackID) erro
 		m.subscriptions[trackID] = sub
 	}
 	m.lock.Unlock()
+	sub.setPublisher(res.PublisherIdentity, res.PublisherID)
+	sub.setHasPermission(true)
+	sub.trySetKind(track.Kind())
 	sub.setDesired(true)
 
 	return m.addSubscriber(sub, track, true)
@@ -923,7 +992,10 @@ func (m *SubscriptionManager) addSubscriber(sub *mediaTrackSubscription, track t
 			prometheus.RecordSubscribePaceShadow(paceShadowDelays)
 		}
 		subTrack.OnSubscribeStreamStarted(sub.recordStreamStartLatency)
-		subTrack.OnClose(func(isExpectedToResume bool) {
+		// Install the close callback after both the subscribed track and publisher mark.
+		// OnClose also delivers an earlier close synchronously, so it must run
+		// after installation even when a permission recheck returns an error.
+		defer subTrack.OnClose(func(isExpectedToResume bool) {
 			m.handleSubscribedTrackClose(sub, isExpectedToResume)
 
 			if isSync {
@@ -932,15 +1004,19 @@ func (m *SubscriptionManager) addSubscriber(sub *mediaTrackSubscription, track t
 				m.lock.Unlock()
 			}
 		})
+		// install the track first: an already bound track runs the bind callback at once,
+		// and installing after it would clear the bound state and lose the success
+		sub.setSubscribedTrack(subTrack)
 		subTrack.AddOnBind(func(err error) {
 			if err != nil {
 				m.handleBindFailure(sub, err)
 				return
 			}
+			// a bind can land before subscribe returns, so it can be the first to see the new attempt
+			m.startAttemptAfterUserError(sub)
 			sub.setBound()
 			sub.maybeRecordSuccess(m.params.Participant.GetTelemetryListener())
 		})
-		sub.setSubscribedTrack(subTrack)
 
 		switch track.Kind() {
 		case livekit.TrackType_VIDEO:
@@ -951,18 +1027,16 @@ func (m *SubscriptionManager) addSubscriber(sub *mediaTrackSubscription, track t
 
 		// a canSubscribe revoke only removes recorded subscriptions, so one that landed while
 		// this subscribe was in flight missed it; now that it is recorded, check again
-		if !m.params.Participant.CanSubscribe() {
+		if m.isClosed() || !m.params.Participant.CanSubscribe() {
 			track.RemoveSubscriber(m.params.Participant.ID(), false)
 			return ErrNoSubscribePermission
 		}
 
 		// same for the publisher revoking this track's permission, which only removes
 		// subscribers already recorded on the track
-		if !isSync {
-			if res := m.params.TrackResolver(m.params.Participant, trackID); res.Track == track && !res.HasPermission {
-				track.RemoveSubscriber(m.params.Participant.ID(), false)
-				return ErrNoTrackPermission
-			}
+		if resolved := m.params.TrackResolver(m.params.Participant, trackID); !resolved.HasPermission || resolved.Track == nil {
+			track.RemoveSubscriber(m.params.Participant.ID(), false)
+			return ErrNoTrackPermission
 		}
 
 		if !isSync && subTrack.NeedsNegotiation() {
@@ -976,6 +1050,10 @@ func (m *SubscriptionManager) addSubscriber(sub *mediaTrackSubscription, track t
 			"subscribedAudioCount", m.subscribedAudioCount.Load(),
 			"subscribedVideoCount", m.subscribedVideoCount.Load(),
 		)
+	}
+
+	if !isSync {
+		m.markSubscribedTo(sub.getPublisherID(), sub.trackID)
 	}
 	return nil
 }
@@ -1055,9 +1133,9 @@ func (m *SubscriptionManager) handleSubscribedTrackClose(s *mediaTrackSubscripti
 	if subTrack == nil {
 		return
 	}
-	s.setSubscribedTrack(nil)
 	s.setChangedNotifier(nil)
 	s.setRemovedNotifier(nil)
+	s.setSubscribedTrack(nil)
 
 	var relieveFromLimits bool
 	switch subTrack.MediaTrack().Kind() {
@@ -1186,20 +1264,23 @@ func (m *SubscriptionManager) subscribeDataTrack(sub *dataTrackSubscription) err
 		sub.logger.Debugw("already subscribed to data track")
 	}
 	if err == nil && dataDownTrack != nil { // subTrack could be nil if already subscribed
-		dataDownTrack.OnClose(func() {
+		// Install the close callback after both the downtrack and publisher mark.
+		// OnClose also delivers an earlier close synchronously, so it must run
+		// after installation even when a permission recheck returns an error.
+		defer dataDownTrack.OnClose(func() {
 			m.handleDataDownTrackClose(sub)
 		})
 		sub.setDataDownTrack(dataDownTrack)
 
 		// a canSubscribe revoke only removes recorded subscriptions, so one that landed while
 		// this subscribe was in flight missed it; now that it is recorded, check again
-		if !m.params.Participant.CanSubscribe() {
+		if m.isClosed() || !m.params.Participant.CanSubscribe() {
 			dataTrack.RemoveSubscriber(m.params.Participant.ID())
 			return ErrNoSubscribePermission
 		}
 		// same for the publisher revoking this track's permission, which only removes
 		// subscribers already recorded on the track
-		if res := m.params.DataTrackResolver(m.params.Participant, trackID); res.DataTrack == dataTrack && !res.HasPermission {
+		if resolved := m.params.DataTrackResolver(m.params.Participant, trackID); !resolved.HasPermission || resolved.DataTrack == nil {
 			dataTrack.RemoveSubscriber(m.params.Participant.ID())
 			return ErrNoTrackPermission
 		}
@@ -1236,9 +1317,9 @@ func (m *SubscriptionManager) handleDataDownTrackClose(s *dataTrackSubscription)
 	if s.getDataDownTrack() == nil {
 		return
 	}
-	s.setDataDownTrack(nil)
 	s.setChangedNotifier(nil)
 	s.setRemovedNotifier(nil)
+	s.setDataDownTrack(nil)
 
 	m.unmarkSubscribedTo(s.getPublisherID(), s.trackID)
 	m.notifyDataTrackSubscriberHandles()
@@ -1415,13 +1496,10 @@ func (s *trackSubscription) setDesired(desired bool) bool {
 	}
 	s.desired = desired
 
-	// when no longer desired, we no longer care about change notifications
+	// Keep observers until teardown: an unsubscribe may be canceled before reconciliation.
 	if desired {
 		// reset attempts
 		s.numAttempts.Store(0)
-	} else {
-		s.setChangedNotifierLocked(nil)
-		s.setRemovedNotifierLocked(nil)
 	}
 	return true
 }
@@ -1443,6 +1521,12 @@ func (s *trackSubscription) recordAttempt(success bool) {
 	} else {
 		s.numAttempts.Store(0)
 	}
+}
+
+func (s *trackSubscription) restartAttemptTimers() {
+	t := time.Now()
+	s.subStartedAt.Store(&t)
+	s.subscribeAt.Store(&t)
 }
 
 func (s *trackSubscription) getNumAttempts() int32 {
@@ -1484,7 +1568,7 @@ func (s *trackSubscription) setChangedNotifierLocked(notifier types.ChangeNotifi
 	s.changedNotifier = notifier
 
 	if existing != nil {
-		go existing.RemoveObserver(string(s.subscriberID))
+		existing.RemoveObserver(string(s.subscriberID))
 	}
 	return true
 }
@@ -1504,9 +1588,29 @@ func (s *trackSubscription) setRemovedNotifierLocked(notifier types.ChangeNotifi
 	s.removedNotifier = notifier
 
 	if existing != nil {
-		go existing.RemoveObserver(string(s.subscriberID))
+		existing.RemoveObserver(string(s.subscriberID))
 	}
 	return true
+}
+
+// The full scan also selects attached, undesired tracks for unsubscribe.
+// Among trackless entries, skip a settings hold only if it has no observers.
+func (s *trackSubscription) needsCleanup() bool {
+	s.lock.RLock()
+	defer s.lock.RUnlock()
+	return !s.desired && (s.changedNotifier != nil || s.removedNotifier != nil || !s.isKeptLocked())
+}
+
+// Called with the manager lock held. A settings hold keeps the entry, not its observers.
+func (s *trackSubscription) cleanup(hasTrackLocked func() bool) bool {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if s.desired || hasTrackLocked() {
+		return false
+	}
+	s.setChangedNotifierLocked(nil)
+	s.setRemovedNotifierLocked(nil)
+	return !s.isKeptLocked()
 }
 
 func (s *trackSubscription) handleSourceTrackRemoved() {
@@ -1529,8 +1633,13 @@ type mediaTrackSubscription struct {
 	settings        *livekit.UpdateTrackSettings
 	subscribedTrack types.SubscribedTrack
 	eventSent       atomic.Bool
-	bound           bool
-	kind            atomic.Pointer[livekit.TrackType]
+	// set once the current attempt records a success or a failure, reset when a new attempt starts
+	outcomeRecorded atomic.Bool
+	// the recorded outcome is a user error, so a later successful subscribe starts a new attempt
+	outcomeUserError atomic.Bool
+	attemptLock      sync.Mutex
+	bound            bool
+	kind             atomic.Pointer[livekit.TrackType]
 
 	succRecordCounter atomic.Int32
 }
@@ -1585,6 +1694,7 @@ func (s *mediaTrackSubscription) getKind() (livekit.TrackType, bool) {
 
 func (s *mediaTrackSubscription) setSettings(settings *livekit.UpdateTrackSettings) {
 	s.lock.Lock()
+	settings = mergeSubscriberSettings(s.settings, settings)
 	s.settings = settings
 	subTrack := s.subscribedTrack
 	s.lock.Unlock()
@@ -1607,11 +1717,21 @@ func (s *mediaTrackSubscription) isBound() bool {
 }
 
 func (s *mediaTrackSubscription) maybeRecordError(tl types.ParticipantTelemetryListener, err error, isUserError bool) {
-	if s.eventSent.Swap(true) {
+	if s.outcomeRecorded.Swap(true) {
 		return
 	}
+	s.outcomeUserError.Store(isUserError)
+	s.eventSent.Store(true)
 
 	tl.OnTrackSubscribeFailed(s.subscriberID, s.trackID, err, isUserError)
+
+	// shortcut: an attempt that binds after its not-bound failure also records a stream start success; gate it if that shows up
+	if !isUserError {
+		if kind, ok := s.getKind(); ok {
+			prometheus.RecordPubSubOutcome("subscribe", kind, false, subscriptionTimeout)
+			prometheus.RecordPubSubOutcome("subscribe-stream-start", kind, false, subscriptionTimeout)
+		}
+	}
 }
 
 func (s *mediaTrackSubscription) maybeRecordSuccess(tl types.ParticipantTelemetryListener) {
@@ -1636,6 +1756,9 @@ func (s *mediaTrackSubscription) maybeRecordSuccess(tl types.ParticipantTelemetr
 		subscriber.Kind(),
 		int(s.succRecordCounter.Inc()),
 	)
+	if !s.outcomeRecorded.Swap(true) {
+		prometheus.RecordPubSubOutcome("subscribe", mediaTrack.Kind(), true, d)
+	}
 
 	eventSent := s.eventSent.Swap(true)
 
@@ -1666,6 +1789,7 @@ func (s *mediaTrackSubscription) recordStreamStartLatency(elapsed time.Duration)
 		subscriber.GetClientInfo().GetSdk(),
 		subscriber.Kind(),
 	)
+	prometheus.RecordPubSubOutcome("subscribe-stream-start", mediaTrack.Kind(), true, elapsed)
 }
 
 func (s *mediaTrackSubscription) isCanceled() bool {
@@ -1688,12 +1812,6 @@ func (s *mediaTrackSubscription) needsBind() bool {
 	s.lock.RLock()
 	defer s.lock.RUnlock()
 	return s.desired && s.subscribedTrack != nil && !s.bound
-}
-
-func (s *mediaTrackSubscription) needsCleanup() bool {
-	s.lock.RLock()
-	defer s.lock.RUnlock()
-	return !s.desired && s.subscribedTrack == nil && !s.isKeptLocked()
 }
 
 // -----------------------------------------------------------------
@@ -1729,12 +1847,6 @@ func (s *dataTrackSubscription) needsUnsubscribe() bool {
 	s.lock.RLock()
 	defer s.lock.RUnlock()
 	return !s.desired && s.dataDownTrack != nil
-}
-
-func (s *dataTrackSubscription) needsCleanup() bool {
-	s.lock.RLock()
-	defer s.lock.RUnlock()
-	return !s.desired && s.dataDownTrack == nil && !s.isKeptLocked()
 }
 
 func (s *dataTrackSubscription) setDataDownTrack(dataDownTrack types.DataDownTrack) {
