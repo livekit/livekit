@@ -183,6 +183,7 @@ var (
 // -------------------------------------------------------------------
 
 type DownTrackState struct {
+	SubscriberID                  livekit.ParticipantID
 	RTPStats                      *rtpstats.RTPStatsSender
 	DeltaStatsSenderSnapshotId    uint32
 	RTPStatsRTX                   *rtpstats.RTPStatsSender
@@ -193,6 +194,7 @@ type DownTrackState struct {
 }
 
 func (d DownTrackState) MarshalLogObject(e zapcore.ObjectEncoder) error {
+	e.AddString("SubscriberID", string(d.SubscriberID))
 	e.AddObject("RTPStats", d.RTPStats)
 	e.AddUint32("DeltaStatsSenderSnapshotId", d.DeltaStatsSenderSnapshotId)
 	e.AddObject("RTPStatsRTX", d.RTPStatsRTX)
@@ -201,6 +203,11 @@ func (d DownTrackState) MarshalLogObject(e zapcore.ObjectEncoder) error {
 	e.AddObject("PlayoutDelayControllerState", d.PlayoutDelayControllerState)
 	e.AddObject("FECState", d.FECState)
 	return nil
+}
+
+// statsAheadOfForwarder is true when a seed would make the forwarder restart below the sent sequence numbers.
+func (d DownTrackState) statsAheadOfForwarder() bool {
+	return d.RTPStats != nil && d.RTPStats.ExtHighestSequenceNumber() > d.ForwarderState.GetRtpMunger().GetExtLastSequenceNumber()
 }
 
 // -------------------------------------------------------------------
@@ -1646,6 +1653,7 @@ func (d *DownTrack) MaxLayer() buffer.VideoLayer {
 
 func (d *DownTrack) GetState() DownTrackState {
 	dts := DownTrackState{
+		SubscriberID:                  d.SubscriberID(),
 		RTPStats:                      d.rtpStats,
 		DeltaStatsSenderSnapshotId:    d.deltaStatsSenderSnapshotId,
 		RTPStatsRTX:                   d.rtpStatsRTX,
@@ -1657,16 +1665,34 @@ func (d *DownTrack) GetState() DownTrackState {
 	if d.playoutDelay != nil {
 		dts.PlayoutDelayControllerState = d.playoutDelay.GetState()
 	}
+	if dts.statsAheadOfForwarder() {
+		d.params.Logger.Warnw("sender stats ahead of forwarder state", nil, "state", dts)
+	}
 	return dts
 }
 
 func (d *DownTrack) SeedState(state DownTrackState) {
 	if d.writable.Load() {
+		if state.RTPStats != nil || state.ForwarderState != nil {
+			d.params.Logger.Warnw("not seeding writable downtrack", nil, "from", state.SubscriberID)
+		}
 		return
 	}
 
-	if state.RTPStats != nil || state.ForwarderState != nil {
-		d.params.Logger.Debugw("seeding downtrack state", "state", state)
+	if state.statsAheadOfForwarder() {
+		d.params.Logger.Warnw("seeding sender stats ahead of forwarder state", nil, "state", state)
+	} else if state.RTPStats != nil || state.ForwarderState != nil {
+		var extHighestSN uint64
+		if state.RTPStats != nil {
+			extHighestSN = state.RTPStats.ExtHighestSequenceNumber()
+		}
+		d.params.Logger.Infow(
+			"seeding downtrack state",
+			"from", state.SubscriberID,
+			"extHighestSN", extHighestSN,
+			"forwarderStarted", state.ForwarderState.GetStarted(),
+			"forwarderExtLastSN", state.ForwarderState.GetRtpMunger().GetExtLastSequenceNumber(),
+		)
 	}
 	if state.RTPStats != nil {
 		d.rtpStats.Seed(state.RTPStats)
