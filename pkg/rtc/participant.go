@@ -4459,7 +4459,7 @@ func (p *ParticipantImpl) IssueFullReconnect(reason types.ParticipantCloseReason
 		scr = types.SignallingCloseReasonFullReconnectSubscriptionError
 	case types.ParticipantCloseReasonDataChannelError:
 		scr = types.SignallingCloseReasonFullReconnectDataChannelError
-	case types.ParticipantCloseReasonNegotiateFailed:
+	case types.ParticipantCloseReasonNegotiateFailed, types.ParticipantCloseReasonMigrationSyncStateTimeout:
 		scr = types.SignallingCloseReasonFullReconnectNegotiateFailed
 	}
 	p.CloseSignalConnection(scr)
