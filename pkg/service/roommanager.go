@@ -95,6 +95,8 @@ type RoomManager struct {
 	bus               psrpc.MessageBus
 
 	rooms map[livekit.RoomName]*rtc.Room
+	// nameLocks serialize, per room name, registering a room with tearing down a closed one
+	nameLocks [roomNameLockShards]chan struct{}
 
 	roomServers                  utils.MultitonService[rpc.RoomTopic]
 	agentDispatchServers         utils.MultitonService[rpc.RoomTopic]
@@ -165,6 +167,10 @@ func NewLocalRoomManager(
 		},
 	}
 
+	for i := range r.nameLocks {
+		r.nameLocks[i] = make(chan struct{}, 1)
+	}
+
 	initialized := false
 	defer func() {
 		if !initialized {
@@ -227,8 +233,16 @@ func (r *RoomManager) GetRoom(_ context.Context, roomName livekit.RoomName) *rtc
 }
 
 // deleteRoom completely deletes all room information, including active sessions, room store, and routing info
-func (r *RoomManager) deleteRoom(ctx context.Context, room *rtc.Room, roomName livekit.RoomName) error {
+func (r *RoomManager) deleteRoom(ctx context.Context, room *rtc.Room, roomName livekit.RoomName) (err error) {
 	logger.Infow("deleting room state", "room", roomName)
+
+	// a create of the same name either registers its room before this teardown starts, and then finds
+	// this room closed and waits for it, or after it ends, and then allocates again
+	lockCtx, cancel := context.WithTimeout(context.Background(), closingRoomWait)
+	unlock, _ := r.lockRoomName(lockCtx, roomName)
+	cancel()
+	defer unlock()
+
 	// the closed room stays in r.rooms until its shared state is gone, so that a create for the same
 	// name waits for this teardown instead of racing it
 	defer func() {
@@ -237,10 +251,10 @@ func (r *RoomManager) deleteRoom(ctx context.Context, room *rtc.Room, roomName l
 			delete(r.rooms, roomName)
 		}
 		r.lock.Unlock()
-		room.MarkCleaned()
+		room.MarkCleaned(err)
 	}()
 
-	var err, err2 error
+	var err2 error
 	wg := sync.WaitGroup{}
 	wg.Add(2)
 	// clear routing information
@@ -677,33 +691,83 @@ func (r *RoomManager) StartSession(
 	return nil
 }
 
+const (
+	// how long a create waits for the teardown of a closed room of the same name
+	closingRoomWait    = 5 * time.Second
+	roomNameLockShards = 64
+)
+
+func (r *RoomManager) currentRoom(roomName livekit.RoomName) *rtc.Room {
+	r.lock.RLock()
+	defer r.lock.RUnlock()
+	return r.rooms[roomName]
+}
+
+// lockRoomName takes the lock of the shard roomName hashes to, and returns the func that releases it.
+// When ctx is done before the lock is free it returns a no-op release func, so that a teardown that
+// never ends cannot block creating the room for good. The lock is held by getOrCreateRoom from
+// allocating a room to registering it, and by deleteRoom while it removes the room's state, which keeps
+// a create from writing a room's store entry between a closed room's registration and the removal of
+// that room's own entry.
+func (r *RoomManager) lockRoomName(ctx context.Context, roomName livekit.RoomName) (unlock func(), acquired bool) {
+	hash := uint32(2166136261)
+	for i := 0; i < len(roomName); i++ {
+		hash = (hash ^ uint32(roomName[i])) * 16777619
+	}
+	lock := r.nameLocks[hash%roomNameLockShards]
+
+	select {
+	case lock <- struct{}{}:
+		var once sync.Once
+		return func() { once.Do(func() { <-lock }) }, true
+	case <-ctx.Done():
+		return func() {}, false
+	}
+}
+
 // create the actual room object, to be used on RTC node
 func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.CreateRoomRequest) (*rtc.Room, error) {
 	roomName := livekit.RoomName(createRoom.Name)
 
-	r.lock.RLock()
-	lastSeenRoom := r.rooms[roomName]
-	r.lock.RUnlock()
+	waitCtx, cancel := context.WithTimeout(ctx, closingRoomWait)
+	defer cancel()
 
-	if lastSeenRoom != nil {
-		if lastSeenRoom.Hold() {
-			return lastSeenRoom, nil
+	// a closed room that is still being torn down must not be replaced yet: its teardown removes the
+	// store entry by name, and would remove the entry of the room that replaces it. Wait for each such
+	// room, for closingRoomWait in all; after that carry on, as creating a room always did.
+	var stuck *rtc.Room
+	var unlock func()
+	for {
+		if room := r.currentRoom(roomName); room != nil && room != stuck {
+			if room.Hold() {
+				return room, nil
+			}
+			select {
+			case <-room.Cleaned():
+			case <-waitCtx.Done():
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				stuck = room
+			}
+			continue
 		}
-		// the room is closed and its state is being torn down; wait for that to finish so this create
-		// cannot have its store entry wiped by the teardown of the room it replaces
-		select {
-		case <-lastSeenRoom.Cleaned():
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(5 * time.Second):
+
+		unlock, _ = r.lockRoomName(waitCtx, roomName)
+		if err := ctx.Err(); err != nil {
+			unlock()
+			return nil, err
 		}
-		r.lock.RLock()
-		lastSeenRoom = r.rooms[roomName]
-		r.lock.RUnlock()
-		if lastSeenRoom != nil && lastSeenRoom.Hold() {
-			return lastSeenRoom, nil
+		if room := r.currentRoom(roomName); room != nil && room != stuck {
+			// a room was registered while this create waited for the lock
+			unlock()
+			continue
 		}
+		break
 	}
+	defer unlock()
+
+	lastSeenRoom := r.currentRoom(roomName)
 
 	// create new room, get details first
 	// createRoom is reassigned to the request with the room preset applied, so that a room
@@ -779,6 +843,7 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 	r.rooms[roomName] = newRoom
 
 	r.lock.Unlock()
+	unlock()
 
 	newRoom.Hold()
 
@@ -1013,6 +1078,16 @@ func (r *RoomManager) DeleteRoom(ctx context.Context, req *livekit.DeleteRoomReq
 	} else {
 		room.Logger().Infow("deleting room")
 		room.Close(types.RoomCloseReasonAPIDelete)
+		// Close returns at once when another caller is already closing the room, so wait for the
+		// teardown and report its result: the room is not deleted until its state is gone
+		select {
+		case <-room.Cleaned():
+			if err := room.CleanupError(); err != nil {
+				return nil, err
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	return &livekit.DeleteRoomResponse{}, nil
 }

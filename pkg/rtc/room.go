@@ -148,6 +148,7 @@ type Room struct {
 	// cleaned is closed once the room's state (store, routing, manager entry) has been torn down.
 	cleaned     chan struct{}
 	cleanedOnce sync.Once
+	cleanupErr  error
 
 	trailer []byte
 
@@ -855,8 +856,16 @@ func (r *Room) Close(reason types.RoomCloseReason) {
 // Cleaned returns a channel closed once the room's shared state has been torn down after Close.
 func (r *Room) Cleaned() <-chan struct{} { return r.cleaned }
 
-// MarkCleaned is called by the room manager once teardown has finished.
-func (r *Room) MarkCleaned() { r.cleanedOnce.Do(func() { close(r.cleaned) }) }
+// CleanupError returns the error of the teardown. It is only valid once Cleaned is closed.
+func (r *Room) CleanupError() error { return r.cleanupErr }
+
+// MarkCleaned is called by the room manager once teardown has finished, with its result.
+func (r *Room) MarkCleaned(err error) {
+	r.cleanedOnce.Do(func() {
+		r.cleanupErr = err
+		close(r.cleaned)
+	})
+}
 
 func (r *Room) OnClose(f func(types.RoomCloseReason)) {
 	r.onClose = f
