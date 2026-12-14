@@ -241,11 +241,6 @@ func (r *RoomManager) deleteRoom(ctx context.Context, room *rtc.Room, roomName l
 	unlock, _ := r.lockRoomName(context.Background(), roomName)
 	defer unlock()
 
-	// bound the store and routing calls, so that a store that does not answer cannot hold the lock, and
-	// with it the creation of every room of its shard, for good
-	ctx, cancel := context.WithTimeout(ctx, teardownTimeout)
-	defer cancel()
-
 	// the closed room stays in r.rooms until its shared state is gone, so that a create for the same
 	// name waits for this teardown instead of racing it
 	defer func() {
@@ -697,9 +692,6 @@ func (r *RoomManager) StartSession(
 // how long a create waits for the teardown of a closed room of the same name
 var closingRoomWait = 5 * time.Second
 
-// the longest a teardown holds its room name lock, to remove the room's store and routing state
-const teardownTimeout = 30 * time.Second
-
 const roomNameLockShards = 64
 
 func (r *RoomManager) currentRoom(roomName livekit.RoomName) *rtc.Room {
@@ -757,11 +749,16 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 
 		var err error
 		unlock, err = r.lockRoomName(waitCtx, roomName)
-		if err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, ctxErr
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			// the lock may have been granted to a request that is already canceled
+			if unlock != nil {
+				unlock()
 			}
-			// the shard is held by a teardown that is stuck, possibly of another room that hashes to it
+			return nil, ctxErr
+		}
+		if err != nil {
+			// the shard is held by a teardown that is still removing a room, possibly of another room that
+			// hashes to it
 			return nil, ErrRoomLockFailed
 		}
 		if r.currentRoom(roomName) != nil {
