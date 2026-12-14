@@ -387,7 +387,6 @@ func TestDataTrackDemand(t *testing.T) {
 				reported = append(reported, hasSubscribers)
 				lock.Unlock()
 			},
-			DemandOffDelay: -1,
 		},
 		&livekit.DataTrackInfo{
 			PubHandle: 1,
@@ -465,7 +464,7 @@ func newDemandRecordingDataTrack(t *testing.T, offDelay time.Duration) (*DataTra
 				reported = append(reported, hasSubscribers)
 				lock.Unlock()
 			},
-			DemandOffDelay: offDelay,
+			DynacastPauseDelay: offDelay,
 		},
 		&livekit.DataTrackInfo{PubHandle: 1, Sid: "DTR_test", Name: "test"},
 	)

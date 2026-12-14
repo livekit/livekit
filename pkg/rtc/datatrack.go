@@ -42,14 +42,11 @@ type DataTrackParams struct {
 	ParticipantIdentity livekit.ParticipantIdentity
 	BytesTrackStats     *BytesTrackStats
 	OnDemandChanged     func(hasSubscribers bool)
-	// DemandOffDelay is how long the track must have no subscribers before the publisher
-	// is told so. A subscriber that comes back within it, or moves to another node, does
-	// not stop the data. Defaults to DefaultDataTrackDemandOffDelay; negative means no delay.
-	DemandOffDelay time.Duration
+	// DynacastPauseDelay is how long the track must have no subscribers before the publisher
+	// is told so, as for video (VideoConfig.DynacastPauseDelay). A subscriber that comes back
+	// within it does not stop the data. Zero or negative means no delay.
+	DynacastPauseDelay time.Duration
 }
-
-// DefaultDataTrackDemandOffDelay is the default DataTrackParams.DemandOffDelay.
-const DefaultDataTrackDemandOffDelay = time.Second
 
 type subscribedDataTrack struct {
 	subscriber    types.LocalParticipant
@@ -257,11 +254,8 @@ func (d *DataTrack) updateDemandLocked() {
 	if !d.hasSubscribers || d.demandOffTimer != nil {
 		return
 	}
-	delay := d.params.DemandOffDelay
-	if delay == 0 {
-		delay = DefaultDataTrackDemandOffDelay
-	}
-	if delay < 0 {
+	delay := d.params.DynacastPauseDelay
+	if delay <= 0 {
 		d.reportDemandLocked(false)
 		return
 	}

@@ -1603,6 +1603,7 @@ func (p *ParticipantImpl) SetMigrateInfo(
 					p.params.Reporter,
 					p.bytesStatsGroup,
 				),
+				DynacastPauseDelay: p.params.VideoConfig.DynacastPauseDelay,
 				OnDemandChanged: func(hasSubscribers bool) {
 					p.onDataTrackDemandChange(dti.PubHandle, hasSubscribers)
 				},

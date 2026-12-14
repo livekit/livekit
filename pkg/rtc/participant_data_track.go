@@ -145,6 +145,7 @@ func (p *ParticipantImpl) HandlePublishDataTrackRequest(req *livekit.PublishData
 				p.params.Reporter,
 				p.bytesStatsGroup,
 			),
+			DynacastPauseDelay: p.params.VideoConfig.DynacastPauseDelay,
 			OnDemandChanged: func(hasSubscribers bool) {
 				p.onDataTrackDemandChange(dti.PubHandle, hasSubscribers)
 			},
