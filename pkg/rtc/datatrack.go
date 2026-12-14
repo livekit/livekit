@@ -61,13 +61,11 @@ type DataTrack struct {
 
 	logger logger.Logger
 
-	lock             sync.Mutex
-	dti              *livekit.DataTrackInfo
-	subscribedTracks map[livekit.ParticipantID]subscribedDataTrack
-	// subscriberNodes holds, for each other node in the room, whether it has subscribers.
-	// A node that has not reported yet counts as having subscribers.
-	subscriberNodes map[livekit.NodeID]bool
-	demandStarted   bool
+	lock                  sync.Mutex
+	dti                   *livekit.DataTrackInfo
+	subscribedTracks      map[livekit.ParticipantID]subscribedDataTrack
+	subscriberNodeEnables map[livekit.NodeID]struct{}
+	demandStarted         bool
 	// hasSubscribers is the demand last reported to the publisher
 	hasSubscribers bool
 	demandOffTimer *time.Timer
@@ -83,10 +81,10 @@ type DataTrack struct {
 
 func NewDataTrack(params DataTrackParams, dti *livekit.DataTrackInfo) *DataTrack {
 	d := &DataTrack{
-		params:           params,
-		dti:              dti,
-		subscribedTracks: make(map[livekit.ParticipantID]subscribedDataTrack),
-		subscriberNodes:  make(map[livekit.NodeID]bool),
+		params:                params,
+		dti:                   dti,
+		subscribedTracks:      make(map[livekit.ParticipantID]subscribedDataTrack),
+		subscriberNodeEnables: make(map[livekit.NodeID]struct{}),
 	}
 	d.logger = params.Logger.WithValues("name", d.Name(), "handle", dti.PubHandle)
 	d.notifyOpsQueue = utils.NewOpsQueue(utils.OpsQueueParams{
@@ -199,36 +197,15 @@ func (d *DataTrack) RemoveSubscriber(subID livekit.ParticipantID) {
 	}
 }
 
-// NotifySubscriptionNode records whether another node has subscribers to the track.
 func (d *DataTrack) NotifySubscriptionNode(nodeID livekit.NodeID, enabled bool) {
 	d.lock.Lock()
 	defer d.lock.Unlock()
 
-	d.subscriberNodes[nodeID] = enabled
-	d.updateDemandLocked()
-}
-
-// AddSubscriberNodes adds nodes that may have subscribers, i. e. that joined the room.
-// Until a node reports with NotifySubscriptionNode, it counts as having subscribers, so a
-// node that never reports, e. g. one running an older version, does not stop the data.
-func (d *DataTrack) AddSubscriberNodes(nodeIDs ...livekit.NodeID) {
-	d.lock.Lock()
-	defer d.lock.Unlock()
-
-	for _, nodeID := range nodeIDs {
-		if _, ok := d.subscriberNodes[nodeID]; !ok {
-			d.subscriberNodes[nodeID] = true
-		}
+	if !enabled {
+		delete(d.subscriberNodeEnables, nodeID)
+	} else {
+		d.subscriberNodeEnables[nodeID] = struct{}{}
 	}
-	d.updateDemandLocked()
-}
-
-// RemoveSubscriberNode forgets a node, i. e. one that left the room.
-func (d *DataTrack) RemoveSubscriberNode(nodeID livekit.NodeID) {
-	d.lock.Lock()
-	defer d.lock.Unlock()
-
-	delete(d.subscriberNodes, nodeID)
 	d.updateDemandLocked()
 }
 
@@ -236,7 +213,7 @@ func (d *DataTrack) ClearSubscriberNodes() {
 	d.lock.Lock()
 	defer d.lock.Unlock()
 
-	clear(d.subscriberNodes)
+	clear(d.subscriberNodeEnables)
 	d.updateDemandLocked()
 }
 
@@ -261,15 +238,7 @@ func (d *DataTrack) ResendDemand() {
 }
 
 func (d *DataTrack) wantsDataLocked() bool {
-	if len(d.subscribedTracks) != 0 {
-		return true
-	}
-	for _, hasSubscribers := range d.subscriberNodes {
-		if hasSubscribers {
-			return true
-		}
-	}
-	return false
+	return len(d.subscribedTracks) != 0 || len(d.subscriberNodeEnables) != 0
 }
 
 func (d *DataTrack) updateDemandLocked() {

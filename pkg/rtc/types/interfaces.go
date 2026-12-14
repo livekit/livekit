@@ -952,8 +952,6 @@ type DataTrack interface {
 	RevokeDisallowedSubscribers(allowedSubscriberIdentities []livekit.ParticipantIdentity) []livekit.ParticipantIdentity
 
 	NotifySubscriptionNode(nodeID livekit.NodeID, enabled bool)
-	AddSubscriberNodes(nodeIDs ...livekit.NodeID)
-	RemoveSubscriberNode(nodeID livekit.NodeID)
 	ClearSubscriberNodes()
 
 	AddDataDownTrack(sender DataTrackSender) error

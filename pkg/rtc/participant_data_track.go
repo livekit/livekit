@@ -165,7 +165,7 @@ func (p *ParticipantImpl) HandlePublishDataTrackRequest(req *livekit.PublishData
 	}
 
 	p.sendPublishDataTrackResponse(dti)
-	p.startDataTrackDemandUpdates(dt)
+	dt.StartDemandUpdates()
 
 	p.setIsPublisher(true)
 	p.dirty.Store(true)
