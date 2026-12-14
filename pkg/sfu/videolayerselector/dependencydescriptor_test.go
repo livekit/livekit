@@ -515,3 +515,384 @@ func TestFrameChainRepeatedPacketsShareExpectation(t *testing.T) {
 	require.Empty(t, chain.expectFrames)
 	require.Empty(t, decisions.onExpectEntityChanged)
 }
+
+func TestDependencyDescriptorSwitchUpInsideEndedTemporalUnit(t *testing.T) {
+	t.Run("switch up after the marker to a layer never sent waits for the next key frame", func(t *testing.T) {
+		stream := newKSVCStream(100, 90000)
+		ddSelector := NewDependencyDescriptor(logger.GetLogger())
+		ddSelector.SetTarget(buffer.VideoLayer{Spatial: 0, Temporal: 0})
+		ddSelector.SetRequestSpatial(0)
+
+		key := stream.keyFrame()
+		ret := ddSelector.Select(key[0], 0)
+		require.True(t, ret.IsSelected)
+		require.True(t, ret.IsResuming)
+		// the lowest layer is the highest forwarded layer, the temporal unit ends with it
+		require.True(t, ret.RTPMarker)
+
+		// target raised after the temporal unit's marker went out, before its higher layer arrived
+		ddSelector.SetTarget(buffer.VideoLayer{Spatial: 1, Temporal: 0})
+		ddSelector.SetRequestSpatial(1)
+
+		// the higher layer of the ended temporal unit is not forwarded, no switch
+		ret = ddSelector.Select(key[1], 0)
+		require.False(t, ret.IsSelected)
+		require.False(t, ret.IsSwitching)
+		require.Equal(t, buffer.VideoLayer{Spatial: 0, Temporal: 0}, ddSelector.GetCurrent())
+
+		// next temporal unit: the higher layer's chain is broken, stay on the current layer
+		delta := stream.deltaFrame()
+		ret = ddSelector.Select(delta[0], 0)
+		require.True(t, ret.IsSelected)
+		require.False(t, ret.IsSwitching)
+		require.True(t, ret.RTPMarker)
+		ret = ddSelector.Select(delta[1], 0)
+		require.False(t, ret.IsSelected)
+		require.Equal(t, buffer.VideoLayer{Spatial: 0, Temporal: 0}, ddSelector.GetCurrent())
+
+		// requested layer is not locked, so the key frame requester asks for a key frame
+		locked, layer := ddSelector.CheckSync()
+		require.False(t, locked)
+		require.Equal(t, int32(1), layer)
+
+		// next key frame: switch up at its lowest layer, before the marker
+		key = stream.keyFrame()
+		ret = ddSelector.Select(key[0], 0)
+		require.True(t, ret.IsSelected)
+		require.True(t, ret.IsSwitching)
+		require.False(t, ret.RTPMarker)
+		require.Equal(t, buffer.VideoLayer{Spatial: 1, Temporal: 0}, ddSelector.GetCurrent())
+		ret = ddSelector.Select(key[1], 0)
+		require.True(t, ret.IsSelected)
+		require.True(t, ret.RTPMarker)
+
+		locked, _ = ddSelector.CheckSync()
+		require.True(t, locked)
+
+		// and stays there, the lower layer's delta frames are not needed by the higher layer
+		delta = stream.deltaFrame()
+		ret = ddSelector.Select(delta[0], 0)
+		require.False(t, ret.IsSelected)
+		ret = ddSelector.Select(delta[1], 0)
+		require.True(t, ret.IsSelected)
+		require.True(t, ret.RTPMarker)
+	})
+
+	t.Run("switch up before the marker of the temporal unit is immediate", func(t *testing.T) {
+		stream := newKSVCStream(100, 90000)
+		ddSelector := NewDependencyDescriptor(logger.GetLogger())
+		ddSelector.SetTarget(buffer.VideoLayer{Spatial: 0, Temporal: 0})
+		ddSelector.SetRequestSpatial(0)
+
+		key := stream.keyFrame()
+		first, last := splitFrame(key[0])
+		ret := ddSelector.Select(first, 0)
+		require.True(t, ret.IsSelected)
+		require.False(t, ret.RTPMarker)
+
+		// target raised while the lowest layer of the key frame is still arriving
+		ddSelector.SetTarget(buffer.VideoLayer{Spatial: 1, Temporal: 0})
+		ddSelector.SetRequestSpatial(1)
+
+		ret = ddSelector.Select(last, 0)
+		require.True(t, ret.IsSelected)
+		require.True(t, ret.IsSwitching)
+		// the temporal unit does not end with the lowest layer any more
+		require.False(t, ret.RTPMarker)
+		require.Equal(t, buffer.VideoLayer{Spatial: 1, Temporal: 0}, ddSelector.GetCurrent())
+
+		ret = ddSelector.Select(key[1], 0)
+		require.True(t, ret.IsSelected)
+		require.True(t, ret.RTPMarker)
+	})
+
+	t.Run("late packet of a forwarded layer in an ended temporal unit does not switch", func(t *testing.T) {
+		stream := newKSVCStream(100, 90000)
+		ddSelector := NewDependencyDescriptor(logger.GetLogger())
+		ddSelector.SetTarget(buffer.VideoLayer{Spatial: 0, Temporal: 0})
+		ddSelector.SetRequestSpatial(0)
+
+		key := stream.keyFrame()
+		first, middle, last := splitFrameInThree(key[0])
+		require.True(t, ddSelector.Select(first, 0).IsSelected)
+		ret := ddSelector.Select(last, 0)
+		require.True(t, ret.IsSelected)
+		require.True(t, ret.RTPMarker)
+
+		ddSelector.SetTarget(buffer.VideoLayer{Spatial: 1, Temporal: 0})
+		ddSelector.SetRequestSpatial(1)
+
+		// out of order packet of the lowest layer, forwarded at the current layer
+		ret = ddSelector.Select(middle, 0)
+		require.True(t, ret.IsSelected)
+		require.False(t, ret.IsSwitching)
+		require.False(t, ret.RTPMarker)
+		require.Equal(t, buffer.VideoLayer{Spatial: 0, Temporal: 0}, ddSelector.GetCurrent())
+
+		ret = ddSelector.Select(key[1], 0)
+		require.False(t, ret.IsSelected)
+		require.Equal(t, buffer.VideoLayer{Spatial: 0, Temporal: 0}, ddSelector.GetCurrent())
+	})
+
+	t.Run("switch up after the marker to a layer sent before is immediate", func(t *testing.T) {
+		stream := newKSVCStream(100, 90000)
+		ddSelector := NewDependencyDescriptor(logger.GetLogger())
+		ddSelector.SetTarget(buffer.VideoLayer{Spatial: 1, Temporal: 0})
+		ddSelector.SetRequestSpatial(1)
+
+		// the subscriber is sent both layers
+		key := stream.keyFrame()
+		ret := ddSelector.Select(key[0], 0)
+		require.True(t, ret.IsSelected)
+		require.True(t, ret.IsResuming)
+		require.False(t, ret.RTPMarker)
+		ret = ddSelector.Select(key[1], 0)
+		require.True(t, ret.IsSelected)
+		require.True(t, ret.RTPMarker)
+
+		// then the lower layer only
+		ddSelector.SetTarget(buffer.VideoLayer{Spatial: 0, Temporal: 0})
+		ddSelector.SetRequestSpatial(0)
+		delta := stream.deltaFrame()
+		ret = ddSelector.Select(delta[0], 0)
+		require.True(t, ret.IsSelected)
+		require.True(t, ret.IsSwitching)
+		require.True(t, ret.RTPMarker)
+		ret = ddSelector.Select(delta[1], 0)
+		require.False(t, ret.IsSelected)
+		require.Equal(t, buffer.VideoLayer{Spatial: 0, Temporal: 0}, ddSelector.GetCurrent())
+
+		// target raised after the marker of a temporal unit whose higher layer refers to its lower layer
+		key = stream.keyFrame()
+		ret = ddSelector.Select(key[0], 0)
+		require.True(t, ret.IsSelected)
+		require.True(t, ret.RTPMarker)
+		ddSelector.SetTarget(buffer.VideoLayer{Spatial: 1, Temporal: 0})
+		ddSelector.SetRequestSpatial(1)
+
+		// the receiver has decoded the higher layer before: switch, as without the hold
+		ret = ddSelector.Select(key[1], 0)
+		require.True(t, ret.IsSelected)
+		require.True(t, ret.IsSwitching)
+		require.True(t, ret.RTPMarker)
+		require.Equal(t, buffer.VideoLayer{Spatial: 1, Temporal: 0}, ddSelector.GetCurrent())
+	})
+
+	t.Run("a rolled back first frame of a layer does not count as sent", func(t *testing.T) {
+		stream := newKSVCStream(100, 90000)
+		ddSelector := NewDependencyDescriptor(logger.GetLogger())
+		ddSelector.SetTarget(buffer.VideoLayer{Spatial: 0, Temporal: 0})
+		ddSelector.SetRequestSpatial(0)
+
+		key := stream.keyFrame()
+		require.True(t, ddSelector.Select(key[0], 0).IsSelected)
+		require.False(t, ddSelector.Select(key[1], 0).IsSelected)
+		require.True(t, ddSelector.forwardedSpatial.has(0))
+		require.False(t, ddSelector.forwardedSpatial.has(1))
+
+		ddSelector.SetTarget(buffer.VideoLayer{Spatial: 1, Temporal: 0})
+		ddSelector.SetRequestSpatial(1)
+		key = stream.keyFrame()
+		require.True(t, ddSelector.Select(key[0], 0).IsSwitching)
+		ret := ddSelector.Select(key[1], 0)
+		require.True(t, ret.IsSelected)
+		require.True(t, ddSelector.forwardedSpatial.has(1))
+		ddSelector.Rollback()
+		require.False(t, ddSelector.forwardedSpatial.has(1))
+		require.True(t, ddSelector.forwardedSpatial.has(0))
+	})
+}
+
+func TestForwardedSpatial(t *testing.T) {
+	f := newForwardedSpatial()
+	require.False(t, f.has(0))
+
+	f.update(0)
+	require.True(t, f.has(0))
+	require.False(t, f.has(1))
+
+	// rollback of the update of the last Select
+	f.updatedByLast = false
+	f.update(1)
+	require.True(t, f.has(1))
+	f.rollback()
+	require.False(t, f.has(1))
+	require.True(t, f.has(0))
+
+	// a lower layer does not update, nothing to roll back
+	f.updatedByLast = false
+	f.update(0)
+	f.rollback()
+	require.True(t, f.has(0))
+}
+
+func TestEndedTemporalUnit(t *testing.T) {
+	var e endedTemporalUnit
+	require.False(t, e.has(0))
+
+	e.update(3000)
+	require.True(t, e.has(3000))
+	require.False(t, e.has(6000))
+
+	// rollback of the update of the last Select
+	e.update(6000)
+	e.rollback()
+	require.True(t, e.has(3000))
+	require.False(t, e.has(6000))
+
+	// nothing to roll back if the last Select did not update
+	e.updatedByLast = false
+	e.rollback()
+	require.True(t, e.has(3000))
+}
+
+// ksvcStream generates a two spatial layer K-SVC stream (like L2T1_KEY): the temporal unit of a key frame has the
+// key frame on spatial layer 0 and a frame on spatial layer 1 predicted from it, every other temporal unit has one
+// frame per spatial layer predicted only from the previous frame of the same layer. Each frame is one packet, the
+// RTP marker is on the last packet of the highest layer.
+type ksvcStream struct {
+	decodeTargets []buffer.DependencyDescriptorDecodeTarget
+	structure     *dd.FrameDependencyStructure
+	activeBitmask uint32
+
+	frameNumber    uint16
+	sequenceNumber uint16
+	extTimestamp   uint64
+	keyFrameNum    uint64
+	lastFrame      [2]uint16
+}
+
+func newKSVCStream(startFrameNumber uint16, startTimestamp uint64) *ksvcStream {
+	s := &ksvcStream{
+		// sorted from high to low
+		decodeTargets: []buffer.DependencyDescriptorDecodeTarget{
+			{Target: 1, Layer: buffer.VideoLayer{Spatial: 1, Temporal: 0}},
+			{Target: 0, Layer: buffer.VideoLayer{Spatial: 0, Temporal: 0}},
+		},
+		activeBitmask: 0b11,
+		frameNumber:   startFrameNumber,
+		extTimestamp:  startTimestamp,
+	}
+	dtis := []dd.DecodeTargetIndication{dd.DecodeTargetSwitch, dd.DecodeTargetSwitch}
+	s.structure = &dd.FrameDependencyStructure{
+		NumDecodeTargets:             2,
+		NumChains:                    2,
+		DecodeTargetProtectedByChain: []int{0, 1},
+		Templates: []*dd.FrameDependencyTemplate{
+			{SpatialId: 0, TemporalId: 0, ChainDiffs: []int{0, 0}, DecodeTargetIndications: dtis},
+			{SpatialId: 1, TemporalId: 0, ChainDiffs: []int{0, 0}, DecodeTargetIndications: dtis},
+		},
+	}
+	return s
+}
+
+func (s *ksvcStream) frame(fd *dd.FrameDependencyTemplate, isKeyFrame bool, marker bool) *buffer.ExtPacket {
+	descriptor := &dd.DependencyDescriptor{
+		FirstPacketInFrame: true,
+		LastPacketInFrame:  true,
+		FrameNumber:        s.frameNumber,
+		FrameDependencies:  fd,
+	}
+	ext := &buffer.ExtDependencyDescriptor{
+		Descriptor:     descriptor,
+		DecodeTargets:  s.decodeTargets,
+		Integrity:      true,
+		ExtFrameNum:    uint64(s.frameNumber),
+		ExtKeyFrameNum: s.keyFrameNum,
+	}
+	if isKeyFrame {
+		activeBitmask := s.activeBitmask
+		descriptor.AttachedStructure = s.structure
+		descriptor.ActiveDecodeTargetsBitmask = &activeBitmask
+		ext.StructureUpdated = true
+		ext.ActiveDecodeTargetsUpdated = true
+	}
+	pkt := &buffer.ExtPacket{
+		VideoLayer:           buffer.VideoLayer{Spatial: int32(fd.SpatialId), Temporal: int32(fd.TemporalId)},
+		IsKeyFrame:           isKeyFrame,
+		ExtSequenceNumber:    uint64(s.sequenceNumber),
+		ExtTimestamp:         s.extTimestamp,
+		DependencyDescriptor: ext,
+		Packet: &rtp.Packet{
+			Header: rtp.Header{
+				SSRC:           1234,
+				Marker:         marker,
+				SequenceNumber: s.sequenceNumber,
+				Timestamp:      uint32(s.extTimestamp),
+			},
+		},
+	}
+	s.lastFrame[fd.SpatialId] = s.frameNumber
+	s.frameNumber++
+	s.sequenceNumber += 3
+	return pkt
+}
+
+// keyFrame returns the two frames of a key frame's temporal unit
+func (s *ksvcStream) keyFrame() []*buffer.ExtPacket {
+	s.keyFrameNum = uint64(s.frameNumber)
+	key := s.frame(&dd.FrameDependencyTemplate{
+		SpatialId:               0,
+		DecodeTargetIndications: []dd.DecodeTargetIndication{dd.DecodeTargetSwitch, dd.DecodeTargetSwitch},
+		ChainDiffs:              []int{0, 0},
+	}, true, false)
+	upper := s.frame(&dd.FrameDependencyTemplate{
+		SpatialId:               1,
+		DecodeTargetIndications: []dd.DecodeTargetIndication{dd.DecodeTargetNotPresent, dd.DecodeTargetSwitch},
+		FrameDiffs:              []int{1},
+		ChainDiffs:              []int{1, 1},
+	}, false, true)
+	s.extTimestamp += 3000
+	return []*buffer.ExtPacket{key, upper}
+}
+
+// deltaFrame returns the two frames of a temporal unit after the key frame
+func (s *ksvcStream) deltaFrame() []*buffer.ExtPacket {
+	lower := s.frame(&dd.FrameDependencyTemplate{
+		SpatialId:               0,
+		DecodeTargetIndications: []dd.DecodeTargetIndication{dd.DecodeTargetRequired, dd.DecodeTargetNotPresent},
+		FrameDiffs:              []int{int(s.frameNumber - s.lastFrame[0])},
+		ChainDiffs:              []int{int(s.frameNumber - s.lastFrame[0]), int(s.frameNumber - s.lastFrame[1])},
+	}, false, false)
+	upper := s.frame(&dd.FrameDependencyTemplate{
+		SpatialId:               1,
+		DecodeTargetIndications: []dd.DecodeTargetIndication{dd.DecodeTargetNotPresent, dd.DecodeTargetRequired},
+		FrameDiffs:              []int{int(s.frameNumber - s.lastFrame[1])},
+		ChainDiffs:              []int{int(s.frameNumber - s.lastFrame[0]), int(s.frameNumber - s.lastFrame[1])},
+	}, false, true)
+	s.extTimestamp += 3000
+	return []*buffer.ExtPacket{lower, upper}
+}
+
+// framePacket returns a packet of the frame of pkt, at a sequence number offset from it
+func framePacket(pkt *buffer.ExtPacket, snOffset int, first bool, last bool) *buffer.ExtPacket {
+	descriptor := *pkt.DependencyDescriptor.Descriptor
+	descriptor.FirstPacketInFrame = first
+	descriptor.LastPacketInFrame = last
+	if !first {
+		descriptor.AttachedStructure = nil
+		descriptor.ActiveDecodeTargetsBitmask = nil
+	}
+	ext := *pkt.DependencyDescriptor
+	ext.Descriptor = &descriptor
+	if !first {
+		ext.StructureUpdated = false
+		ext.ActiveDecodeTargetsUpdated = false
+	}
+	header := pkt.Packet.Header
+	header.SequenceNumber = uint16(int(header.SequenceNumber) + snOffset)
+	header.Marker = pkt.Packet.Header.Marker && last
+	clone := *pkt
+	clone.ExtSequenceNumber = uint64(int(pkt.ExtSequenceNumber) + snOffset)
+	clone.DependencyDescriptor = &ext
+	clone.Packet = &rtp.Packet{Header: header}
+	return &clone
+}
+
+func splitFrame(pkt *buffer.ExtPacket) (*buffer.ExtPacket, *buffer.ExtPacket) {
+	return framePacket(pkt, 0, true, false), framePacket(pkt, 1, false, true)
+}
+
+func splitFrameInThree(pkt *buffer.ExtPacket) (*buffer.ExtPacket, *buffer.ExtPacket, *buffer.ExtPacket) {
+	return framePacket(pkt, 0, true, false), framePacket(pkt, 1, false, false), framePacket(pkt, 2, false, true)
+}

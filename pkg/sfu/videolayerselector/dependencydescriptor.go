@@ -51,21 +51,90 @@ type DependencyDescriptor struct {
 	ddClone dede.DependencyDescriptor
 
 	restartGeneration int
+
+	// the temporal unit (RTP time stamp) whose end, the RTP marker, has been forwarded last;
+	// a receiver assembles and decodes a temporal unit when it sees the marker, so frames of a
+	// higher spatial layer of that unit can no longer be decoded
+	endedTemporalUnit endedTemporalUnit
+
+	// the highest spatial layer this subscriber has been sent a frame of
+	forwardedSpatial forwardedSpatial
+}
+
+// forwardedSpatial is the highest spatial layer forwarded since the selector started (or the stream restarted).
+type forwardedSpatial struct {
+	spatial int32
+
+	// to undo the update of the last Select on Rollback
+	previousSpatial int32
+	updatedByLast   bool
+}
+
+func newForwardedSpatial() forwardedSpatial {
+	return forwardedSpatial{spatial: buffer.InvalidLayerSpatial}
+}
+
+func (f *forwardedSpatial) update(spatial int32) {
+	if spatial > f.spatial {
+		f.previousSpatial = f.spatial
+		f.spatial = spatial
+		f.updatedByLast = true
+	}
+}
+
+func (f *forwardedSpatial) rollback() {
+	if f.updatedByLast {
+		f.spatial = f.previousSpatial
+		f.updatedByLast = false
+	}
+}
+
+func (f *forwardedSpatial) has(spatial int32) bool {
+	return spatial <= f.spatial
+}
+
+type endedTemporalUnit struct {
+	valid bool
+	extTS uint64
+
+	// to undo the update of the last Select on Rollback
+	previousValid bool
+	previousExtTS uint64
+	updatedByLast bool
+}
+
+func (e *endedTemporalUnit) update(extTS uint64) {
+	e.previousValid, e.previousExtTS = e.valid, e.extTS
+	e.valid, e.extTS = true, extTS
+	e.updatedByLast = true
+}
+
+func (e *endedTemporalUnit) rollback() {
+	if e.updatedByLast {
+		e.valid, e.extTS = e.previousValid, e.previousExtTS
+		e.updatedByLast = false
+	}
+}
+
+func (e *endedTemporalUnit) has(extTS uint64) bool {
+	return e.valid && e.extTS == extTS
 }
 
 func NewDependencyDescriptor(logger logger.Logger) *DependencyDescriptor {
 	return &DependencyDescriptor{
-		Base:      NewBase(logger),
-		decisions: NewSelectorDecisionCache(decisionCacheMaxElements, decisionCacheNackEntries),
-		fnWrapper: FrameNumberWrapper{logger: logger},
+		Base:             NewBase(logger),
+		decisions:        NewSelectorDecisionCache(decisionCacheMaxElements, decisionCacheNackEntries),
+		fnWrapper:        FrameNumberWrapper{logger: logger},
+		forwardedSpatial: newForwardedSpatial(),
 	}
 }
 
 func NewDependencyDescriptorFromOther(vls VideoLayerSelector) *DependencyDescriptor {
 	return &DependencyDescriptor{
-		Base:      vls.getBase(),
-		decisions: NewSelectorDecisionCache(256, 80),
-		fnWrapper: FrameNumberWrapper{logger: vls.getLogger()},
+		Base:             vls.getBase(),
+		decisions:        NewSelectorDecisionCache(256, 80),
+		fnWrapper:        FrameNumberWrapper{logger: vls.getLogger()},
+		forwardedSpatial: newForwardedSpatial(),
 	}
 }
 
@@ -74,6 +143,9 @@ func (d *DependencyDescriptor) IsOvershootOkay() bool {
 }
 
 func (d *DependencyDescriptor) Select(extPkt *buffer.ExtPacket, _layer int32) (result VideoLayerSelectorResult) {
+	d.endedTemporalUnit.updatedByLast = false
+	d.forwardedSpatial.updatedByLast = false
+
 	// a packet is always relevant for the svc codec
 	if d.currentLayer.IsValid() {
 		result.IsRelevant = true
@@ -282,6 +354,44 @@ func (d *DependencyDescriptor) Select(extPkt *buffer.ExtPacket, _layer int32) (r
 		return
 	}
 
+	// Never switch up, inside a temporal unit whose RTP marker has already been forwarded, to a
+	// spatial layer this subscriber has not been sent before. The marker went out on the last packet
+	// of the current (lower) spatial layer, so the receiver has assembled and decoded that temporal
+	// unit without the higher layer, and the higher layer's frame arrives on its own. This happens
+	// when the target is raised between the spatial layers of a temporal unit, for example by the
+	// stream allocator as soon as a publisher that sent one spatial layer sends a higher one again.
+	//
+	// A receiver that has decoded the higher layer before decodes the late frame, so the switch goes
+	// ahead there. One that has only had lower layers may not: Chrome, decoding VP9 in hardware, moves
+	// such a stream to its software decoder on the frame after the late one, which is not a key frame,
+	// and the picture freezes until the receiver asks for a key frame itself, about 3 s later. Hold
+	// the switch for it: drop the higher layer's frame, which breaks its chain, so the switch waits
+	// for the next decodable switch point, and the key frame requester asks for one as the requested
+	// layer is not locked. A packet of a frame at or below the current layer, arriving out of order,
+	// is forwarded at the current layer.
+	if d.currentLayer.IsValid() &&
+		highestDecodeTarget.Layer.Spatial > d.currentLayer.Spatial &&
+		d.endedTemporalUnit.has(extPkt.ExtTimestamp) {
+		if incomingLayer.Spatial > d.currentLayer.Spatial && !d.forwardedSpatial.has(incomingLayer.Spatial) {
+			d.logger.Debugw(
+				"hold switch up, temporal unit already ended",
+				"highestDecodeTarget", highestDecodeTarget,
+				"current", d.currentLayer,
+				"incoming", incomingLayer,
+				"fn", dd.FrameNumber,
+				"efn", extFrameNum,
+				"sn", extPkt.Packet.SequenceNumber,
+				"ts", extPkt.Packet.Timestamp,
+				"isKeyFrame", extPkt.IsKeyFrame,
+			)
+			d.decisions.AddDropped(extFrameNum)
+			return
+		}
+		if incomingLayer.Spatial <= d.currentLayer.Spatial {
+			highestDecodeTarget.Layer = d.currentLayer
+		}
+	}
+
 	if d.currentLayer != highestDecodeTarget.Layer {
 		result.IsSwitching = true
 		if !d.currentLayer.IsValid() {
@@ -379,12 +489,18 @@ func (d *DependencyDescriptor) Select(extPkt *buffer.ExtPacket, _layer int32) (r
 		d.decisions.AddForwarded(extFrameNum)
 	}
 	result.RTPMarker = extPkt.Packet.Header.Marker || (dd.LastPacketInFrame && d.currentLayer.Spatial == int32(fd.SpatialId))
+	if result.RTPMarker {
+		d.endedTemporalUnit.update(extPkt.ExtTimestamp)
+	}
+	d.forwardedSpatial.update(incomingLayer.Spatial)
 	result.IsSelected = true
 	return
 }
 
 func (d *DependencyDescriptor) Rollback() {
 	d.activeDecodeTargetsBitmask = d.previousActiveDecodeTargetsBitmask
+	d.endedTemporalUnit.rollback()
+	d.forwardedSpatial.rollback()
 
 	d.Base.Rollback()
 }
@@ -464,6 +580,8 @@ func (d *DependencyDescriptor) CheckSync() (locked bool, layer int32) {
 
 func (d *DependencyDescriptor) restart(generation int) {
 	d.restartGeneration = generation
+	d.endedTemporalUnit = endedTemporalUnit{}
+	d.forwardedSpatial = newForwardedSpatial()
 	d.invalidateKeyFrame()
 	d.decisions = NewSelectorDecisionCache(decisionCacheMaxElements, decisionCacheNackEntries)
 }
