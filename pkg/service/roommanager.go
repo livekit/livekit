@@ -241,6 +241,11 @@ func (r *RoomManager) deleteRoom(ctx context.Context, room *rtc.Room, roomName l
 	unlock, _ := r.lockRoomName(context.Background(), roomName)
 	defer unlock()
 
+	// bound the store and routing calls, so that a store that does not answer cannot hold the lock, and
+	// with it the creation of every room of its shard, for good
+	ctx, cancel := context.WithTimeout(ctx, teardownTimeout)
+	defer cancel()
+
 	// the closed room stays in r.rooms until its shared state is gone, so that a create for the same
 	// name waits for this teardown instead of racing it
 	defer func() {
@@ -692,6 +697,9 @@ func (r *RoomManager) StartSession(
 // how long a create waits for the teardown of a closed room of the same name
 var closingRoomWait = 5 * time.Second
 
+// the longest a teardown holds its room name lock, to remove the room's store and routing state
+const teardownTimeout = 30 * time.Second
+
 const roomNameLockShards = 64
 
 func (r *RoomManager) currentRoom(roomName livekit.RoomName) *rtc.Room {
@@ -701,7 +709,7 @@ func (r *RoomManager) currentRoom(roomName livekit.RoomName) *rtc.Room {
 }
 
 // lockRoomName takes the lock of the shard roomName hashes to, and returns the func that releases it.
-// Callers queue for the lock in the order they asked for it. getOrCreateRoom holds it from allocating
+// Callers queue for the lock in the order they asked for it, and give up when ctx is done. getOrCreateRoom holds it from allocating
 // a room to registering it, and deleteRoom while it removes the room's state, which keeps a create from
 // writing a room's store entry before a teardown that is queued or running removes it by name.
 func (r *RoomManager) lockRoomName(ctx context.Context, roomName livekit.RoomName) (unlock func(), err error) {
@@ -748,9 +756,13 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 		}
 
 		var err error
-		unlock, err = r.lockRoomName(ctx, roomName)
+		unlock, err = r.lockRoomName(waitCtx, roomName)
 		if err != nil {
-			return nil, err
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			// the shard is held by a teardown that is stuck, possibly of another room that hashes to it
+			return nil, ErrRoomLockFailed
 		}
 		if r.currentRoom(roomName) != nil {
 			// a room was registered while this create waited for the lock
