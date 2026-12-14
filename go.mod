@@ -184,3 +184,5 @@ tool (
 replace github.com/pion/webrtc/v4 => github.com/livekit/webrtc-pion/v4 v4.2.25-warp.5
 
 replace github.com/pion/ice/v4 => github.com/livekit/ice/v4 v4.4.8-warp.5
+
+replace github.com/livekit/protocol => github.com/Darshak03/protocol v1.51.1-0.20261210131424-09fb3ab53d1f
