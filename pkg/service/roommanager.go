@@ -227,11 +227,18 @@ func (r *RoomManager) GetRoom(_ context.Context, roomName livekit.RoomName) *rtc
 }
 
 // deleteRoom completely deletes all room information, including active sessions, room store, and routing info
-func (r *RoomManager) deleteRoom(ctx context.Context, roomName livekit.RoomName) error {
+func (r *RoomManager) deleteRoom(ctx context.Context, room *rtc.Room, roomName livekit.RoomName) error {
 	logger.Infow("deleting room state", "room", roomName)
-	r.lock.Lock()
-	delete(r.rooms, roomName)
-	r.lock.Unlock()
+	// the closed room stays in r.rooms until its shared state is gone, so that a create for the same
+	// name waits for this teardown instead of racing it
+	defer func() {
+		r.lock.Lock()
+		if r.rooms[roomName] == room {
+			delete(r.rooms, roomName)
+		}
+		r.lock.Unlock()
+		room.MarkCleaned()
+	}()
 
 	var err, err2 error
 	wg := sync.WaitGroup{}
@@ -678,8 +685,24 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 	lastSeenRoom := r.rooms[roomName]
 	r.lock.RUnlock()
 
-	if lastSeenRoom != nil && lastSeenRoom.Hold() {
-		return lastSeenRoom, nil
+	if lastSeenRoom != nil {
+		if lastSeenRoom.Hold() {
+			return lastSeenRoom, nil
+		}
+		// the room is closed and its state is being torn down; wait for that to finish so this create
+		// cannot have its store entry wiped by the teardown of the room it replaces
+		select {
+		case <-lastSeenRoom.Cleaned():
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(5 * time.Second):
+		}
+		r.lock.RLock()
+		lastSeenRoom = r.rooms[roomName]
+		r.lock.RUnlock()
+		if lastSeenRoom != nil && lastSeenRoom.Hold() {
+			return lastSeenRoom, nil
+		}
 	}
 
 	// create new room, get details first
@@ -732,7 +755,7 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 		r.telemetry.RoomEnded(ctx, roomInfo, reason.ToProto())
 		prometheus.RoomEnded(time.Unix(roomInfo.CreationTime, 0))
 		prometheus.RoomIncludedEnded(roomName)
-		if err := r.deleteRoom(ctx, roomName); err != nil {
+		if err := r.deleteRoom(ctx, newRoom, roomName); err != nil {
 			newRoom.Logger().Errorw("could not delete room", err)
 		}
 
