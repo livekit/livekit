@@ -51,6 +51,9 @@ type DependencyDescriptor struct {
 	ddClone dede.DependencyDescriptor
 
 	restartGeneration int
+
+	// highest RTP timestamp of a temporal unit whose marker was forwarded
+	markerExtTS uint64
 }
 
 func NewDependencyDescriptor(logger logger.Logger) *DependencyDescriptor {
@@ -282,6 +285,12 @@ func (d *DependencyDescriptor) Select(extPkt *buffer.ExtPacket, _layer int32) (r
 		return
 	}
 
+	if d.currentLayer.IsValid() && incomingLayer.Spatial > d.currentLayer.Spatial && extPkt.ExtTimestamp <= d.markerExtTS {
+		// the marker of this temporal unit is out, switch at the next key frame
+		d.decisions.AddDropped(extFrameNum)
+		return
+	}
+
 	if d.currentLayer != highestDecodeTarget.Layer {
 		result.IsSwitching = true
 		if !d.currentLayer.IsValid() {
@@ -379,6 +388,9 @@ func (d *DependencyDescriptor) Select(extPkt *buffer.ExtPacket, _layer int32) (r
 		d.decisions.AddForwarded(extFrameNum)
 	}
 	result.RTPMarker = extPkt.Packet.Header.Marker || (dd.LastPacketInFrame && d.currentLayer.Spatial == int32(fd.SpatialId))
+	if result.RTPMarker && extPkt.ExtTimestamp > d.markerExtTS {
+		d.markerExtTS = extPkt.ExtTimestamp
+	}
 	result.IsSelected = true
 	return
 }
@@ -464,6 +476,7 @@ func (d *DependencyDescriptor) CheckSync() (locked bool, layer int32) {
 
 func (d *DependencyDescriptor) restart(generation int) {
 	d.restartGeneration = generation
+	d.markerExtTS = 0
 	d.invalidateKeyFrame()
 	d.decisions = NewSelectorDecisionCache(decisionCacheMaxElements, decisionCacheNackEntries)
 }
