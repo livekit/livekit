@@ -38,6 +38,7 @@ var (
 	ErrParticipantNotFound              = psrpc.NewErrorf(psrpc.NotFound, "participant does not exist")
 	ErrInvalidRevokeTokenTs             = psrpc.NewErrorf(psrpc.InvalidArgument, "revoke_token_ts must be within 60 seconds of current time")
 	ErrRoomNotFound                     = psrpc.NewErrorf(psrpc.NotFound, "requested room does not exist")
+	ErrRoomClosing                      = psrpc.NewErrorf(psrpc.Unavailable, "room is closing, try again")
 	ErrRoomLockFailed                   = psrpc.NewErrorf(psrpc.Internal, "could not lock room")
 	ErrRoomUnlockFailed                 = psrpc.NewErrorf(psrpc.Internal, "could not unlock room, lock token does not match")
 	ErrRemoteUnmuteNoteEnabled          = psrpc.NewErrorf(psrpc.FailedPrecondition, "remote unmute not enabled")

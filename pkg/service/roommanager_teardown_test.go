@@ -44,6 +44,8 @@ type teardownStore struct {
 
 	deleteDelay time.Duration
 	deleteErr   error
+	// deleteBlock, if set, holds every DeleteRoom until it is closed
+	deleteBlock chan struct{}
 
 	deleting           atomic.Int32
 	storedDuringDelete atomic.Int32
@@ -53,6 +55,9 @@ func (s *teardownStore) DeleteRoom(ctx context.Context, roomName livekit.RoomNam
 	s.deleting.Add(1)
 	defer s.deleting.Add(-1)
 
+	if s.deleteBlock != nil {
+		<-s.deleteBlock
+	}
 	time.Sleep(s.deleteDelay)
 	if s.deleteErr != nil {
 		return s.deleteErr
@@ -166,4 +171,36 @@ func TestCreateRoomRacesDeleteRoom(t *testing.T) {
 		require.True(t, exists, "room %s: CreateRoom answered OK, but the room is not in the store", name)
 	}
 	require.Zero(t, store.storedDuringDelete.Load(), "a room was written while the delete of its predecessor was in flight")
+}
+
+// TestCreateRoomFailsWhileTeardownIsStuck checks that a create does not replace a closed room whose
+// teardown has not finished, and works once it has.
+func TestCreateRoomFailsWhileTeardownIsStuck(t *testing.T) {
+	defer service.SetClosingRoomWait(20 * time.Millisecond)()
+
+	store := &teardownStore{LocalStore: service.NewLocalStore(), deleteBlock: make(chan struct{})}
+	rm := newTeardownRoomManager(t, store)
+	ctx := context.Background()
+
+	_, err := rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: "room-a"})
+	require.NoError(t, err)
+
+	deleted := make(chan error, 1)
+	go func() {
+		_, err := rm.DeleteRoom(ctx, &livekit.DeleteRoomRequest{Room: "room-a"})
+		deleted <- err
+	}()
+	require.Eventually(t, func() bool { return store.deleting.Load() > 0 }, 5*time.Second, time.Millisecond)
+
+	_, err = rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: "room-a"})
+	require.ErrorIs(t, err, service.ErrRoomClosing)
+
+	close(store.deleteBlock)
+	require.NoError(t, <-deleted)
+
+	_, err = rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: "room-a"})
+	require.NoError(t, err)
+	exists, err := store.RoomExists(ctx, "room-a")
+	require.NoError(t, err)
+	require.True(t, exists)
 }

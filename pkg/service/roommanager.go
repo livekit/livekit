@@ -238,9 +238,7 @@ func (r *RoomManager) deleteRoom(ctx context.Context, room *rtc.Room, roomName l
 
 	// a create of the same name either registers its room before this teardown starts, and then finds
 	// this room closed and waits for it, or after it ends, and then allocates again
-	lockCtx, cancel := context.WithTimeout(context.Background(), closingRoomWait)
-	unlock, _ := r.lockRoomName(lockCtx, roomName)
-	cancel()
+	unlock, _ := r.lockRoomName(context.Background(), roomName)
 	defer unlock()
 
 	// the closed room stays in r.rooms until its shared state is gone, so that a create for the same
@@ -691,11 +689,10 @@ func (r *RoomManager) StartSession(
 	return nil
 }
 
-const (
-	// how long a create waits for the teardown of a closed room of the same name
-	closingRoomWait    = 5 * time.Second
-	roomNameLockShards = 64
-)
+// how long a create waits for the teardown of a closed room of the same name
+var closingRoomWait = 5 * time.Second
+
+const roomNameLockShards = 64
 
 func (r *RoomManager) currentRoom(roomName livekit.RoomName) *rtc.Room {
 	r.lock.RLock()
@@ -704,12 +701,10 @@ func (r *RoomManager) currentRoom(roomName livekit.RoomName) *rtc.Room {
 }
 
 // lockRoomName takes the lock of the shard roomName hashes to, and returns the func that releases it.
-// When ctx is done before the lock is free it returns a no-op release func, so that a teardown that
-// never ends cannot block creating the room for good. The lock is held by getOrCreateRoom from
-// allocating a room to registering it, and by deleteRoom while it removes the room's state, which keeps
-// a create from writing a room's store entry between a closed room's registration and the removal of
-// that room's own entry.
-func (r *RoomManager) lockRoomName(ctx context.Context, roomName livekit.RoomName) (unlock func(), acquired bool) {
+// Callers queue for the lock in the order they asked for it. getOrCreateRoom holds it from allocating
+// a room to registering it, and deleteRoom while it removes the room's state, which keeps a create from
+// writing a room's store entry before a teardown that is queued or running removes it by name.
+func (r *RoomManager) lockRoomName(ctx context.Context, roomName livekit.RoomName) (unlock func(), err error) {
 	hash := uint32(2166136261)
 	for i := 0; i < len(roomName); i++ {
 		hash = (hash ^ uint32(roomName[i])) * 16777619
@@ -719,9 +714,9 @@ func (r *RoomManager) lockRoomName(ctx context.Context, roomName livekit.RoomNam
 	select {
 	case lock <- struct{}{}:
 		var once sync.Once
-		return func() { once.Do(func() { <-lock }) }, true
+		return func() { once.Do(func() { <-lock }) }, nil
 	case <-ctx.Done():
-		return func() {}, false
+		return nil, ctx.Err()
 	}
 }
 
@@ -734,11 +729,10 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 
 	// a closed room that is still being torn down must not be replaced yet: its teardown removes the
 	// store entry by name, and would remove the entry of the room that replaces it. Wait for each such
-	// room, for closingRoomWait in all; after that carry on, as creating a room always did.
-	var stuck *rtc.Room
+	// room, for closingRoomWait in all, and fail with ErrRoomClosing after that rather than race it.
 	var unlock func()
 	for {
-		if room := r.currentRoom(roomName); room != nil && room != stuck {
+		if room := r.currentRoom(roomName); room != nil {
 			if room.Hold() {
 				return room, nil
 			}
@@ -748,17 +742,17 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
-				stuck = room
+				return nil, ErrRoomClosing
 			}
 			continue
 		}
 
-		unlock, _ = r.lockRoomName(waitCtx, roomName)
-		if err := ctx.Err(); err != nil {
-			unlock()
+		var err error
+		unlock, err = r.lockRoomName(ctx, roomName)
+		if err != nil {
 			return nil, err
 		}
-		if room := r.currentRoom(roomName); room != nil && room != stuck {
+		if r.currentRoom(roomName) != nil {
 			// a room was registered while this create waited for the lock
 			unlock()
 			continue
