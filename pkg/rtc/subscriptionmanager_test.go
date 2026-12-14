@@ -1412,6 +1412,13 @@ func TestSubscribeRevokedInFlight(t *testing.T) {
 		require.Equal(t, sm.params.Participant.ID(), resolver.dataTrack.RemoveSubscriberArgsForCall(0))
 		require.Empty(t, sm.GetSubscribedParticipants())
 
+		// OnClose is installed after RemoveSubscriber returns
+		require.Eventually(t, func() bool {
+			ddtLock.Lock()
+			defer ddtLock.Unlock()
+			return ddt != nil && ddt.OnCloseCallCount() == 1
+		}, subSettleTimeout, subCheckInterval, "the close callback should be installed")
+
 		// the real RemoveSubscriber closes the data down track; the reconcile that follows
 		// records the denial, tells the client and keeps waiting without adding it again
 		ddtLock.Lock()

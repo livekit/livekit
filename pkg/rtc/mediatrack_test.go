@@ -16,6 +16,8 @@ package rtc
 
 import (
 	"fmt"
+	"io"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,14 +26,19 @@ import (
 
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/sfu"
+	sfutestutils "github.com/livekit/livekit-server/pkg/sfu/testutils"
+	"github.com/livekit/livekit-server/pkg/testutils/vnettest"
 	"github.com/livekit/mediatransportutil/pkg/codec"
 	"github.com/livekit/protocol/codecs"
 	"github.com/livekit/protocol/codecs/mime"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
+	"github.com/livekit/protocol/observability/roomobs"
 
 	"github.com/livekit/livekit-server/pkg/routing/routingfakes"
 	"github.com/livekit/livekit-server/pkg/rtc/types/typesfakes"
+	"github.com/livekit/livekit-server/pkg/sfu/buffer"
+	"github.com/livekit/livekit-server/pkg/sfu/pacer"
 	"github.com/livekit/livekit-server/pkg/sfu/sfufakes"
 )
 
@@ -655,4 +662,249 @@ func TestConcurrentMediaSubscriberDoesNotCreateDuplicateDownTrack(t *testing.T) 
 	require.Equal(t, 1, subscriber.AddTransceiverFromTrackLocalCallCount())
 	st.DownTrack().CloseWithFlush(false, true)
 	require.Empty(t, subscriptions.GetAllSubscribers())
+}
+
+type resumeCachedDownTrack struct {
+	tr    *webrtc.RTPTransceiver
+	state sfu.DownTrackState
+}
+
+// resumeSubscriber is a subscriber with real pion peer connections and the participant's down track cache.
+type resumeSubscriber struct {
+	sub    *typesfakes.FakeLocalParticipant
+	sender *webrtc.PeerConnection
+	client *webrtc.PeerConnection
+
+	mu    sync.Mutex
+	cache map[livekit.TrackID]resumeCachedDownTrack
+	sns   []uint16
+}
+
+func newResumeSubscriber(t *testing.T) *resumeSubscriber {
+	h := vnettest.NewHosts(t)
+	factory := buffer.NewFactoryOfBufferFactory(500, 500).CreateBufferFactory()
+	r := &resumeSubscriber{
+		sub:    NewMockParticipant("sub", types.CurrentProtocol, false, false, &types.NullLocalParticipantListener{}),
+		sender: vnettest.NewPeerConnection(t, vnettest.PCConfig{Net: h.OfferNet, BufferFactory: factory.GetOrNew}),
+		client: vnettest.NewPeerConnection(t, vnettest.PCConfig{Net: h.AnswerNet}),
+		cache:  map[livekit.TrackID]resumeCachedDownTrack{},
+	}
+	r.client.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		go func() {
+			for {
+				pkt, _, err := track.ReadRTP()
+				if err != nil {
+					return
+				}
+				r.mu.Lock()
+				r.sns = append(r.sns, pkt.SequenceNumber)
+				r.mu.Unlock()
+			}
+		}()
+	})
+
+	sub := r.sub
+	sub.GetLoggerReturns(logger.GetLogger())
+	sub.GetTelemetryListenerReturns(&typesfakes.FakeParticipantTelemetryListener{})
+	sub.GetReporterReturns(roomobs.NewNoopParticipantSessionReporter())
+	sub.GetBufferFactoryReturns(factory)
+	sub.GetPacerReturns(pacer.NewPassThrough(logger.GetLogger(), nil))
+	sub.SupportsTransceiverReuseReturns(true)
+	sub.AddTrackLocalCalls(func(tl webrtc.TrackLocal, _ types.AddTrackParams) (*webrtc.RTPSender, *webrtc.RTPTransceiver, error) {
+		tr, err := r.sender.AddTransceiverFromTrack(tl, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
+		if err != nil {
+			return nil, nil, err
+		}
+		return tr.Sender(), tr, nil
+	})
+	sub.CacheDownTrackCalls(func(id livekit.TrackID, tr *webrtc.RTPTransceiver, state sfu.DownTrackState) {
+		r.mu.Lock()
+		r.cache[id] = resumeCachedDownTrack{tr, state}
+		r.mu.Unlock()
+	})
+	sub.GetCachedDownTrackCalls(func(id livekit.TrackID) (*webrtc.RTPTransceiver, sfu.DownTrackState) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		c := r.cache[id]
+		return c.tr, c.state
+	})
+	sub.UncacheDownTrackCalls(func(tr *webrtc.RTPTransceiver) {
+		r.mu.Lock()
+		for id, c := range r.cache {
+			if c.tr == tr {
+				delete(r.cache, id)
+			}
+		}
+		r.mu.Unlock()
+	})
+	return r
+}
+
+func (r *resumeSubscriber) cached(id livekit.TrackID) (resumeCachedDownTrack, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c, ok := r.cache[id]
+	return c, ok
+}
+
+func (r *resumeSubscriber) received() []uint16 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]uint16{}, r.sns...)
+}
+
+func newResumeOpusReceiver(trackID livekit.TrackID) *sfufakes.FakeTrackReceiver {
+	rcv := &sfufakes.FakeTrackReceiver{}
+	rcv.TrackIDReturns(trackID)
+	rcv.StreamIDReturns("stream")
+	rcv.CodecReturns(codecs.OpusCodecParameters)
+	rcv.MimeReturns(mime.MimeTypeOpus)
+	rcv.VideoLayerModeReturns(livekit.VideoLayer_MODE_UNUSED)
+	rcv.TrackInfoReturns(&livekit.TrackInfo{})
+	rcv.CodecStateReturns(sfu.ReceiverCodecStateNormal)
+	rcv.GetPrimaryReceiverForRedReturns(rcv)
+	rcv.GetRedReceiverReturns(rcv)
+	rcv.ReadRTPReturns(0, io.EOF)
+	rcv.AddOnReadyCalls(func(f func()) { f() })
+	return rcv
+}
+
+func newResumeWrappedReceiver(trackID livekit.TrackID, r sfu.TrackReceiver) *WrappedReceiver {
+	return NewWrappedReceiver(WrappedReceiverParams{
+		Receivers:      []*simulcastReceiver{{TrackReceiver: r}},
+		TrackID:        trackID,
+		StreamId:       "stream",
+		UpstreamCodecs: []webrtc.RTPCodecParameters{codecs.OpusCodecParameters},
+		Logger:         logger.GetLogger(),
+		DisableRed:     true,
+	})
+}
+
+// newSource is one publication of the track: same track ID, its own MediaTrack, like a relay track
+// replaced by a migrated local one.
+func newResumeSource(trackID livekit.TrackID) *MediaTrackSubscriptions {
+	mt := NewMockTrack(livekit.TrackType_AUDIO, "mic")
+	mt.IDReturns(trackID)
+	return NewMediaTrackSubscriptions(MediaTrackSubscriptionsParams{
+		MediaTrack:     mt,
+		ReceiverConfig: ReceiverConfig{PacketBufferSizeAudio: 500},
+		Logger:         logger.GetLogger(),
+	})
+}
+
+func writeResumeOpus(t *testing.T, dt *sfu.DownTrack, ssrc uint32, sn uint16, ts uint32, n int) {
+	for i := range n {
+		ep, err := sfutestutils.GetTestExtPacket(&sfutestutils.TestExtPacketParams{
+			SequenceNumber: sn + uint16(i),
+			Timestamp:      ts + uint32(i*960),
+			SSRC:           ssrc,
+			PayloadType:    111,
+			PayloadSize:    40,
+		})
+		require.NoError(t, err)
+		dt.WriteRTP(ep, 0)
+	}
+}
+
+// waitWritable connects after bind, SetConnected takes the bind lock so the down track is writable when it returns.
+func waitResumeWritable(t *testing.T, st types.SubscribedTrack) *sfu.DownTrack {
+	require.Eventually(t, st.IsBound, 10*time.Second, 10*time.Millisecond, "down track did not bind")
+	st.DownTrack().SetConnected()
+	return st.DownTrack()
+}
+
+// startForwarding subscribes on the first source and forwards from a raw start far from the resumed one.
+func startResumeForwarding(t *testing.T, r *resumeSubscriber, trackID livekit.TrackID) (*MediaTrackSubscriptions, *sfu.DownTrack) {
+	src := newResumeSource(trackID)
+	st, err := src.AddSubscriber(r.sub, newResumeWrappedReceiver(trackID, newResumeOpusReceiver(trackID)))
+	require.NoError(t, err)
+	vnettest.SignalPair(t, r.sender, r.client)
+	dt := waitResumeWritable(t, st)
+	writeResumeOpus(t, dt, 0x1111, 40000, 1000, 20)
+	require.Eventually(t, func() bool { return len(r.received()) >= 20 }, 10*time.Second, 10*time.Millisecond)
+	require.True(t, dt.GetState().ForwarderState.GetStarted())
+	return src, dt
+}
+
+func requireResumeSeededConsistently(t *testing.T, state sfu.DownTrackState) {
+	t.Helper()
+	if state.RTPStats != nil && state.RTPStats.ExtHighestSequenceNumber() != 0 {
+		require.True(t, state.ForwarderState.GetStarted(), "cached stats without a started forwarder state")
+	}
+}
+
+// A subscription that resumes on a cached transceiver, from a new source of the same track ID, continues the sequence numbers.
+func TestMediaTrackSubscriptionsResumeSeedsDownTrack(t *testing.T) {
+	// Plain resume: the old down track closes with resume, a new source subscribes on the cached transceiver.
+	t.Run("plain", func(t *testing.T) {
+		r := newResumeSubscriber(t)
+		trackID := livekit.TrackID("TR_resume")
+		srcA, _ := startResumeForwarding(t, r, trackID)
+
+		require.NoError(t, srcA.RemoveSubscriber(r.sub.ID(), true))
+		c, ok := r.cached(trackID)
+		require.True(t, ok)
+		requireResumeSeededConsistently(t, c.state)
+
+		srcB := newResumeSource(trackID)
+		st, err := srcB.AddSubscriber(r.sub, newResumeWrappedReceiver(trackID, newResumeOpusReceiver(trackID)))
+		require.NoError(t, err)
+		dt := waitResumeWritable(t, st)
+		require.True(t, dt.GetState().ForwarderState.GetStarted(), "resumed forwarder not seeded")
+		writeResumeOpus(t, dt, 0x2222, 12855, 5000, 20)
+		require.Eventually(t, func() bool { return len(r.received()) >= 40 }, 10*time.Second, 10*time.Millisecond)
+		sns := r.received()
+		require.Equal(t, sns[19]+1, sns[20], "sequence numbers restarted on resume")
+	})
+
+	// Migration in: the new source has no receiver yet, so its bind waits for the upgrade.
+	t.Run("pending receiver", func(t *testing.T) {
+		r := newResumeSubscriber(t)
+		trackID := livekit.TrackID("TR_resume")
+		srcA, _ := startResumeForwarding(t, r, trackID)
+		require.NoError(t, srcA.RemoveSubscriber(r.sub.ID(), true))
+
+		dummy := NewDummyReceiver(&livekit.TrackInfo{Sid: string(trackID)}, "stream", codecs.OpusCodecParameters, nil)
+		srcB := newResumeSource(trackID)
+		st, err := srcB.AddSubscriber(r.sub, newResumeWrappedReceiver(trackID, dummy))
+		require.NoError(t, err)
+		time.Sleep(100 * time.Millisecond)
+		require.False(t, st.IsBound())
+
+		dummy.Upgrade(newResumeOpusReceiver(trackID))
+		dt := waitResumeWritable(t, st)
+		require.True(t, dt.GetState().ForwarderState.GetStarted(), "resumed forwarder not seeded")
+	})
+
+	// The pending down track closes with resume before its receiver is ready, then a third source subscribes.
+	t.Run("pending receiver closed before bind", func(t *testing.T) {
+		r := newResumeSubscriber(t)
+		trackID := livekit.TrackID("TR_resume")
+		srcA, _ := startResumeForwarding(t, r, trackID)
+		require.NoError(t, srcA.RemoveSubscriber(r.sub.ID(), true))
+		handed, ok := r.cached(trackID)
+		require.True(t, ok)
+
+		dummy := NewDummyReceiver(&livekit.TrackInfo{Sid: string(trackID)}, "stream", codecs.OpusCodecParameters, nil)
+		srcB := newResumeSource(trackID)
+		_, err := srcB.AddSubscriber(r.sub, newResumeWrappedReceiver(trackID, dummy))
+		require.NoError(t, err)
+		require.NoError(t, srcB.RemoveSubscriber(r.sub.ID(), true))
+
+		c, ok := r.cached(trackID)
+		require.True(t, ok)
+		requireResumeSeededConsistently(t, c.state)
+		// the whole handed state passes through, codec munger state included
+		require.Same(t, handed.state.ForwarderState, c.state.ForwarderState)
+
+		srcC := newResumeSource(trackID)
+		st, err := srcC.AddSubscriber(r.sub, newResumeWrappedReceiver(trackID, newResumeOpusReceiver(trackID)))
+		require.NoError(t, err)
+		dt := waitResumeWritable(t, st)
+		writeResumeOpus(t, dt, 0x3333, 12855, 5000, 20)
+		// a restart below the last sent sequence number is dropped by the subscriber's SRTP replay window
+		require.Eventually(t, func() bool { return len(r.received()) >= 40 }, 5*time.Second, 10*time.Millisecond, "resumed packets not received")
+		sns := r.received()
+		require.Equal(t, sns[19]+1, sns[20], "sequence numbers restarted on resume")
+	})
 }

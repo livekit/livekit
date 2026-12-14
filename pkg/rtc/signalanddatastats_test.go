@@ -15,6 +15,7 @@
 package rtc
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/rtc/types/typesfakes"
+	"github.com/livekit/livekit-server/pkg/telemetry/telemetryfakes"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/observability/roomobs"
 )
@@ -92,7 +94,7 @@ func TestBytesTrackStatsReportsPublishedDataTrack(t *testing.T) {
 	s.AddBytes(1200, false)
 	s.AddBytes(300, false)
 	s.AddFrame(false)
-	s.report()
+	s.Report()
 
 	require.Len(t, reporter.txs, 1)
 	tx := reporter.txs[0]
@@ -110,7 +112,7 @@ func TestBytesTrackStatsReportsSubscribedDataTrack(t *testing.T) {
 
 	s.AddBytes(100, true)
 	s.AddFrame(true)
-	s.report()
+	s.Report()
 
 	require.Len(t, reporter.txs, 1)
 	tx := reporter.txs[0]
@@ -126,7 +128,7 @@ func TestBytesTrackStatsReportsSignalWithoutTrackDetails(t *testing.T) {
 
 	s.AddBytes(100, true)
 	s.AddBytes(200, false)
-	s.report()
+	s.Report()
 
 	require.Len(t, reporter.txs, 2)
 	for _, tx := range reporter.txs {
@@ -143,7 +145,7 @@ func TestBytesTrackStatsReportsSignalWithoutTrackDetails(t *testing.T) {
 func TestBytesTrackStatsReportsNothingWithoutTraffic(t *testing.T) {
 	s, reporter := newTestBytesTrackStats("DTR_test", "depth_stats")
 
-	s.report()
+	s.Report()
 
 	require.Empty(t, reporter.txs)
 }
@@ -153,11 +155,59 @@ func TestBytesTrackStatsReportsEmptyMessages(t *testing.T) {
 
 	s.AddBytes(0, false)
 	s.AddBytes(0, true)
-	s.report()
+	s.Report()
 
 	require.Len(t, reporter.txs, 2)
 	require.EqualValues(t, 1, reporter.txs[0].recvPackets)
 	require.Zero(t, reporter.txs[0].recvBytes)
 	require.EqualValues(t, 1, reporter.txs[1].sendPackets)
 	require.Zero(t, reporter.txs[1].sendBytes)
+}
+
+func TestBytesTrackStatsStopReportsOnceAndLeavesGroup(t *testing.T) {
+	group := types.NewStatsReporterGroup(time.Hour)
+	defer group.Stop()
+
+	s, reporter := newTestBytesTrackStats("DTR_test", "depth_stats")
+	s.group = group
+	group.Add(s)
+
+	s.AddBytes(100, true)
+	s.Stop()
+	s.Stop()
+
+	require.Len(t, reporter.txs, 1)
+	require.EqualValues(t, 100, reporter.txs[0].sendBytes)
+}
+
+func TestBytesSignalStatsStopBeforeJoinDoesNotReport(t *testing.T) {
+	ts := &telemetryfakes.FakeTelemetryService{}
+	ts.RoomProjectReporterReturns(roomobs.NewNoopProjectReporter())
+	s := NewBytesSignalStats(context.Background(), ts)
+
+	s.AddBytes(100, true)
+	s.Stop()
+
+	require.Zero(t, ts.TrackStatsCallCount())
+}
+
+func TestBytesTrackStatsStopDuringTicksReportsAllBytes(t *testing.T) {
+	group := types.NewStatsReporterGroup(time.Millisecond)
+	defer group.Stop()
+
+	s, reporter := newTestBytesTrackStats("DTR_test", "depth_stats")
+	s.group = group
+	group.Add(s)
+
+	for range 50 {
+		s.AddBytes(10, true)
+		time.Sleep(100 * time.Microsecond)
+	}
+	s.Stop()
+
+	var sent uint32
+	for _, tx := range reporter.txs {
+		sent += tx.sendBytes
+	}
+	require.EqualValues(t, 500, sent)
 }

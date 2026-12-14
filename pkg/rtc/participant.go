@@ -340,6 +340,7 @@ type ParticipantImpl struct {
 	updateLock  utils.Mutex
 
 	dataChannelStats *BytesTrackStats
+	bytesStatsGroup  *types.StatsReporterGroup
 
 	reliableDataInfo reliableDataInfo
 
@@ -441,6 +442,7 @@ func NewParticipant(params ParticipantParams) (*ParticipantImpl, error) {
 	p.version.Store(params.InitialVersion)
 	p.timedVersion.Update(params.VersionGenerator.Next())
 
+	p.bytesStatsGroup = types.NewStatsReporterGroup(BytesTrackStatsReportInterval)
 	p.dataChannelStats = NewBytesTrackStats(
 		p.params.Country,
 		BytesTrackIDForParticipantID(BytesTrackTypeData, p.ID()),
@@ -450,6 +452,7 @@ func NewParticipant(params ParticipantParams) (*ParticipantImpl, error) {
 		params.Grants.GetKindDetails(),
 		p.GetTelemetryListener,
 		params.Reporter,
+		p.bytesStatsGroup,
 	)
 	p.reliableDataInfo.lastPubReliableSeq.Store(params.LastPubReliableSeq)
 
@@ -575,6 +578,10 @@ func (p *ParticipantImpl) GetLoggerResolver() logger.DeferredFieldResolver {
 
 func (p *ParticipantImpl) GetReporter() roomobs.ParticipantSessionReporter {
 	return p.params.Reporter
+}
+
+func (p *ParticipantImpl) GetStatsReporterGroup() *types.StatsReporterGroup {
+	return p.bytesStatsGroup
 }
 
 func (p *ParticipantImpl) GetReporterResolver() roomobs.ParticipantReporterResolver {
@@ -1597,6 +1604,7 @@ func (p *ParticipantImpl) SetMigrateInfo(
 					p.KindDetails(),
 					p.GetTelemetryListener,
 					p.params.Reporter,
+					p.bytesStatsGroup,
 				),
 				OnDemandChanged: func(hasSubscribers bool) {
 					p.onDataTrackDemandChange(dti.PubHandle, hasSubscribers)
@@ -1768,6 +1776,7 @@ func (p *ParticipantImpl) Close(sendLeave bool, reason types.ParticipantCloseRea
 	}()
 
 	p.dataChannelStats.Stop()
+	p.bytesStatsGroup.Stop()
 	return nil
 }
 
