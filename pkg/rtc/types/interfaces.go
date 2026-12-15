@@ -957,6 +957,7 @@ type DataTrack interface {
 
 	NotifySubscriptionNode(nodeID livekit.NodeID, enabled bool)
 	ClearSubscriberNodes()
+	ResendDemand()
 
 	AddDataDownTrack(sender DataTrackSender) error
 	DeleteDataDownTrack(subscriberID livekit.ParticipantID)

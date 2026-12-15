@@ -136,6 +136,10 @@ type FakeDataTrack struct {
 	removeSubscriberArgsForCall []struct {
 		arg1 livekit.ParticipantID
 	}
+	ResendDemandStub        func()
+	resendDemandMutex       sync.RWMutex
+	resendDemandArgsForCall []struct {
+	}
 	RevokeDisallowedSubscribersStub        func([]livekit.ParticipantIdentity) []livekit.ParticipantIdentity
 	revokeDisallowedSubscribersMutex       sync.RWMutex
 	revokeDisallowedSubscribersArgsForCall []struct {
@@ -847,6 +851,30 @@ func (fake *FakeDataTrack) RemoveSubscriberArgsForCall(i int) livekit.Participan
 	defer fake.removeSubscriberMutex.RUnlock()
 	argsForCall := fake.removeSubscriberArgsForCall[i]
 	return argsForCall.arg1
+}
+
+func (fake *FakeDataTrack) ResendDemand() {
+	fake.resendDemandMutex.Lock()
+	fake.resendDemandArgsForCall = append(fake.resendDemandArgsForCall, struct {
+	}{})
+	stub := fake.ResendDemandStub
+	fake.recordInvocation("ResendDemand", []interface{}{})
+	fake.resendDemandMutex.Unlock()
+	if stub != nil {
+		fake.ResendDemandStub()
+	}
+}
+
+func (fake *FakeDataTrack) ResendDemandCallCount() int {
+	fake.resendDemandMutex.RLock()
+	defer fake.resendDemandMutex.RUnlock()
+	return len(fake.resendDemandArgsForCall)
+}
+
+func (fake *FakeDataTrack) ResendDemandCalls(stub func()) {
+	fake.resendDemandMutex.Lock()
+	defer fake.resendDemandMutex.Unlock()
+	fake.ResendDemandStub = stub
 }
 
 func (fake *FakeDataTrack) RevokeDisallowedSubscribers(arg1 []livekit.ParticipantIdentity) []livekit.ParticipantIdentity {

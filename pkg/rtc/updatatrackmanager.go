@@ -21,6 +21,7 @@ import (
 
 	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
+	"github.com/livekit/livekit-server/pkg/utils"
 	"github.com/livekit/protocol/datatrack"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
@@ -35,6 +36,8 @@ type UpDataTrackManagerParams struct {
 type UpDataTrackManager struct {
 	params UpDataTrackManagerParams
 
+	demandNotifyQueue *utils.OpsQueue
+
 	lock       sync.RWMutex
 	dataTracks map[uint16]types.DataTrack
 	closed     bool
@@ -44,6 +47,12 @@ func NewUpDataTrackManager(params UpDataTrackManagerParams) *UpDataTrackManager 
 	return &UpDataTrackManager{
 		params:     params,
 		dataTracks: make(map[uint16]types.DataTrack),
+		demandNotifyQueue: utils.NewOpsQueue(utils.OpsQueueParams{
+			Name:        "data-track-demand-notify",
+			MinSize:     4,
+			FlushOnStop: true,
+			Logger:      params.Logger,
+		}),
 	}
 }
 
@@ -65,6 +74,7 @@ func (u *UpDataTrackManager) Close() {
 
 		u.params.Participant.GetParticipantListener().OnDataTrackUnpublished(u.params.Participant, t)
 	}
+	u.demandNotifyQueue.Stop()
 }
 
 func (u *UpDataTrackManager) AddPublishedDataTrack(dt types.DataTrack) livekit.RequestResponse_Reason {
@@ -158,4 +168,18 @@ func (u *UpDataTrackManager) ToProto() []*livekit.DataTrackInfo {
 	}
 
 	return dataTrackInfos
+}
+
+// DemandNotifyQueue is shared by the published data tracks to notify demand changes.
+// It starts on first use.
+func (u *UpDataTrackManager) DemandNotifyQueue() *utils.OpsQueue {
+	u.demandNotifyQueue.Start()
+	return u.demandNotifyQueue
+}
+
+// ResendDataTrackDemand repeats each published data track's last reported demand.
+func (u *UpDataTrackManager) ResendDataTrackDemand() {
+	for _, dt := range u.GetPublishedDataTracks() {
+		dt.ResendDemand()
+	}
 }

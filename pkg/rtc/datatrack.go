@@ -42,9 +42,8 @@ type DataTrackParams struct {
 	ParticipantIdentity livekit.ParticipantIdentity
 	BytesTrackStats     *BytesTrackStats
 	OnDemandChanged     func(hasSubscribers bool)
-	// DynacastPauseDelay is how long the track must have no subscribers before the publisher
-	// is told so, as for video (VideoConfig.DynacastPauseDelay). A subscriber that comes back
-	// within it does not stop the data. Zero or negative means no delay.
+	// runs OnDemandChanged, shared by the participant's data tracks
+	DemandNotifyQueue  *utils.OpsQueue
 	DynacastPauseDelay time.Duration
 }
 
@@ -63,11 +62,8 @@ type DataTrack struct {
 	subscribedTracks      map[livekit.ParticipantID]subscribedDataTrack
 	subscriberNodeEnables map[livekit.NodeID]struct{}
 	demandStarted         bool
-	// hasSubscribers is the demand last reported to the publisher
-	hasSubscribers bool
-	demandOffTimer *time.Timer
-
-	notifyOpsQueue *utils.OpsQueue
+	hasSubscribers        bool // last reported to the publisher
+	demandOffTimer        *time.Timer
 
 	downTrackSpreader *sfuutils.DownTrackSpreader[types.DataTrackSender]
 
@@ -84,13 +80,6 @@ func NewDataTrack(params DataTrackParams, dti *livekit.DataTrackInfo) *DataTrack
 		subscriberNodeEnables: make(map[livekit.NodeID]struct{}),
 	}
 	d.logger = params.Logger.WithValues("name", d.Name(), "handle", dti.PubHandle)
-	d.notifyOpsQueue = utils.NewOpsQueue(utils.OpsQueueParams{
-		Name:        "data-track-demand-notify",
-		MinSize:     4,
-		FlushOnStop: true,
-		Logger:      d.logger,
-	})
-	d.notifyOpsQueue.Start()
 	d.downTrackSpreader = sfuutils.NewDownTrackSpreader[types.DataTrackSender](sfuutils.DownTrackSpreaderParams{
 		Threshold: 20,
 		Logger:    d.logger,
@@ -106,7 +95,6 @@ func (d *DataTrack) Close() {
 	d.lock.Lock()
 	d.stopDemandOffTimerLocked()
 	d.lock.Unlock()
-	d.notifyOpsQueue.Stop()
 
 	d.stats.Close()
 	if d.params.BytesTrackStats != nil {
@@ -222,8 +210,7 @@ func (d *DataTrack) StartDemandUpdates() {
 	d.reportDemandLocked(d.wantsDataLocked())
 }
 
-// ResendDemand sends the publisher the demand last reported again, for a signal
-// connection that may have dropped it, i. e. after a resume or a migration.
+// ResendDemand repeats the last reported demand, which may have been dropped while the signal connection was down.
 func (d *DataTrack) ResendDemand() {
 	d.lock.Lock()
 	defer d.lock.Unlock()
@@ -285,10 +272,14 @@ func (d *DataTrack) stopDemandOffTimerLocked() {
 func (d *DataTrack) reportDemandLocked(hasSubscribers bool) {
 	d.hasSubscribers = hasSubscribers
 	d.logger.Debugw("reporting data track demand", "hasSubscribers", hasSubscribers)
-	if d.params.OnDemandChanged != nil {
-		d.notifyOpsQueue.Enqueue(func() {
-			d.params.OnDemandChanged(hasSubscribers)
-		})
+	if d.params.OnDemandChanged == nil {
+		return
+	}
+	notify := func() { d.params.OnDemandChanged(hasSubscribers) }
+	if d.params.DemandNotifyQueue != nil {
+		d.params.DemandNotifyQueue.Enqueue(notify)
+	} else {
+		notify()
 	}
 }
 

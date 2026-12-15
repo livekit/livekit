@@ -1603,6 +1603,7 @@ func (p *ParticipantImpl) SetMigrateInfo(
 					p.params.Reporter,
 					p.bytesStatsGroup,
 				),
+				DemandNotifyQueue:  p.UpDataTrackManager.DemandNotifyQueue(),
 				DynacastPauseDelay: p.params.VideoConfig.DynacastPauseDelay,
 				OnDemandChanged: func(hasSubscribers bool) {
 					p.onDataTrackDemandChange(dti.PubHandle, hasSubscribers)
@@ -4976,9 +4977,6 @@ func (p *ParticipantImpl) MoveToRoom(params types.MoveToRoomParams) {
 		for _, sub := range track.GetAllSubscribers() {
 			track.RemoveSubscriber(sub)
 		}
-
-		// clear the subscriber node demand as the remote notify
-		// from source room would not reach the moving out participant.
 		track.ClearSubscriberNodes()
 	}
 
