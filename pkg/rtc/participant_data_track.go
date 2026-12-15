@@ -145,6 +145,11 @@ func (p *ParticipantImpl) HandlePublishDataTrackRequest(req *livekit.PublishData
 				p.params.Reporter,
 				p.bytesStatsGroup,
 			),
+			DemandNotifyQueue:  p.UpDataTrackManager.DemandNotifyQueue(),
+			DynacastPauseDelay: p.params.VideoConfig.DynacastPauseDelay,
+			OnDemandChanged: func(hasSubscribers bool) {
+				p.onDataTrackDemandChange(dti.PubHandle, hasSubscribers)
+			},
 		},
 		dti,
 	)
@@ -162,6 +167,7 @@ func (p *ParticipantImpl) HandlePublishDataTrackRequest(req *livekit.PublishData
 	}
 
 	p.sendPublishDataTrackResponse(dti)
+	dt.StartDemandUpdates()
 
 	p.setIsPublisher(true)
 	p.dirty.Store(true)

@@ -17,12 +17,14 @@ package rtc
 import (
 	"errors"
 	"sync"
+	"time"
 
 	"github.com/frostbyte73/core"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	sfuutils "github.com/livekit/livekit-server/pkg/sfu/utils"
+	"github.com/livekit/livekit-server/pkg/utils"
 	"github.com/livekit/protocol/datatrack"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
@@ -39,6 +41,10 @@ type DataTrackParams struct {
 	ParticipantID       func() livekit.ParticipantID
 	ParticipantIdentity livekit.ParticipantIdentity
 	BytesTrackStats     *BytesTrackStats
+	OnDemandChanged     func(hasSubscribers bool)
+	// runs OnDemandChanged, shared by the participant's data tracks
+	DemandNotifyQueue  *utils.OpsQueue
+	DynacastPauseDelay time.Duration
 }
 
 type subscribedDataTrack struct {
@@ -51,9 +57,13 @@ type DataTrack struct {
 
 	logger logger.Logger
 
-	lock             sync.Mutex
-	dti              *livekit.DataTrackInfo
-	subscribedTracks map[livekit.ParticipantID]subscribedDataTrack
+	lock                  sync.Mutex
+	dti                   *livekit.DataTrackInfo
+	subscribedTracks      map[livekit.ParticipantID]subscribedDataTrack
+	subscriberNodeEnables map[livekit.NodeID]struct{}
+	demandStarted         bool
+	hasSubscribers        bool // last reported to the publisher
+	demandOffTimer        *time.Timer
 
 	downTrackSpreader *sfuutils.DownTrackSpreader[types.DataTrackSender]
 
@@ -64,9 +74,10 @@ type DataTrack struct {
 
 func NewDataTrack(params DataTrackParams, dti *livekit.DataTrackInfo) *DataTrack {
 	d := &DataTrack{
-		params:           params,
-		dti:              dti,
-		subscribedTracks: make(map[livekit.ParticipantID]subscribedDataTrack),
+		params:                params,
+		dti:                   dti,
+		subscribedTracks:      make(map[livekit.ParticipantID]subscribedDataTrack),
+		subscriberNodeEnables: make(map[livekit.NodeID]struct{}),
 	}
 	d.logger = params.Logger.WithValues("name", d.Name(), "handle", dti.PubHandle)
 	d.downTrackSpreader = sfuutils.NewDownTrackSpreader[types.DataTrackSender](sfuutils.DownTrackSpreaderParams{
@@ -81,6 +92,9 @@ func NewDataTrack(params DataTrackParams, dti *livekit.DataTrackInfo) *DataTrack
 func (d *DataTrack) Close() {
 	d.logger.Infow("closing data track")
 	d.closed.Break()
+	d.lock.Lock()
+	d.stopDemandOffTimerLocked()
+	d.lock.Unlock()
 
 	d.stats.Close()
 	if d.params.BytesTrackStats != nil {
@@ -152,6 +166,7 @@ func (d *DataTrack) AddSubscriber(sub types.LocalParticipant) (types.DataDownTra
 		subscriber:    sub,
 		dataDownTrack: dataDownTrack,
 	}
+	d.updateDemandLocked()
 	return dataDownTrack, nil
 }
 
@@ -159,10 +174,112 @@ func (d *DataTrack) RemoveSubscriber(subID livekit.ParticipantID) {
 	d.lock.Lock()
 	subscribedTrack, ok := d.subscribedTracks[subID]
 	delete(d.subscribedTracks, subID)
+	d.updateDemandLocked()
 	d.lock.Unlock()
 
 	if ok {
 		subscribedTrack.dataDownTrack.Close()
+	}
+}
+
+func (d *DataTrack) NotifySubscriptionNode(nodeID livekit.NodeID, enabled bool) {
+	d.lock.Lock()
+	defer d.lock.Unlock()
+
+	if !enabled {
+		delete(d.subscriberNodeEnables, nodeID)
+	} else {
+		d.subscriberNodeEnables[nodeID] = struct{}{}
+	}
+	d.updateDemandLocked()
+}
+
+func (d *DataTrack) ClearSubscriberNodes() {
+	d.lock.Lock()
+	defer d.lock.Unlock()
+
+	clear(d.subscriberNodeEnables)
+	d.updateDemandLocked()
+}
+
+func (d *DataTrack) StartDemandUpdates() {
+	d.lock.Lock()
+	defer d.lock.Unlock()
+
+	d.demandStarted = true
+	d.reportDemandLocked(d.wantsDataLocked())
+}
+
+// ResendDemand repeats the last reported demand, which may have been dropped while the signal connection was down.
+func (d *DataTrack) ResendDemand() {
+	d.lock.Lock()
+	defer d.lock.Unlock()
+
+	if !d.demandStarted {
+		return
+	}
+	d.reportDemandLocked(d.hasSubscribers)
+}
+
+func (d *DataTrack) wantsDataLocked() bool {
+	return len(d.subscribedTracks) != 0 || len(d.subscriberNodeEnables) != 0
+}
+
+func (d *DataTrack) updateDemandLocked() {
+	if !d.demandStarted {
+		return
+	}
+
+	if d.wantsDataLocked() {
+		d.stopDemandOffTimerLocked()
+		if !d.hasSubscribers {
+			d.reportDemandLocked(true)
+		}
+		return
+	}
+
+	if !d.hasSubscribers || d.demandOffTimer != nil {
+		return
+	}
+	delay := d.params.DynacastPauseDelay
+	if delay <= 0 {
+		d.reportDemandLocked(false)
+		return
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		d.lock.Lock()
+		defer d.lock.Unlock()
+
+		if d.demandOffTimer != timer {
+			return
+		}
+		d.demandOffTimer = nil
+		if !d.wantsDataLocked() && !d.closed.IsBroken() {
+			d.reportDemandLocked(false)
+		}
+	})
+	d.demandOffTimer = timer
+}
+
+func (d *DataTrack) stopDemandOffTimerLocked() {
+	if d.demandOffTimer != nil {
+		d.demandOffTimer.Stop()
+		d.demandOffTimer = nil
+	}
+}
+
+func (d *DataTrack) reportDemandLocked(hasSubscribers bool) {
+	d.hasSubscribers = hasSubscribers
+	d.logger.Debugw("reporting data track demand", "hasSubscribers", hasSubscribers)
+	if d.params.OnDemandChanged == nil {
+		return
+	}
+	notify := func() { d.params.OnDemandChanged(hasSubscribers) }
+	if d.params.DemandNotifyQueue != nil {
+		d.params.DemandNotifyQueue.Enqueue(notify)
+	} else {
+		notify()
 	}
 }
 
@@ -172,6 +289,17 @@ func (d *DataTrack) IsSubscriber(subID livekit.ParticipantID) bool {
 
 	_, ok := d.subscribedTracks[subID]
 	return ok
+}
+
+func (d *DataTrack) GetAllSubscribers() []livekit.ParticipantID {
+	d.lock.Lock()
+	defer d.lock.Unlock()
+
+	subs := make([]livekit.ParticipantID, 0, len(d.subscribedTracks))
+	for id := range d.subscribedTracks {
+		subs = append(subs, id)
+	}
+	return subs
 }
 
 func (d *DataTrack) RevokeDisallowedSubscribers(allowedSubscriberIdentities []livekit.ParticipantIdentity) []livekit.ParticipantIdentity {
