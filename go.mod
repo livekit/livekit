@@ -22,7 +22,7 @@ require (
 	github.com/jxskiss/base62 v1.1.0
 	github.com/livekit/mageutil v0.0.0-20250511045019-0f1ff63f7731
 	github.com/livekit/mediatransportutil v0.0.0-20261116220501-6af81419a977
-	github.com/livekit/protocol v1.56.1-0.20261215041214-0955c7c8bc31
+	github.com/livekit/protocol v1.56.1-0.20261215130202-2bea41ffbc4a
 	github.com/livekit/psrpc v0.8.3-0.20261130174834-3a5e18b97e27
 	github.com/mackerelio/go-osstat v0.2.8
 	github.com/magefile/mage v1.17.2
