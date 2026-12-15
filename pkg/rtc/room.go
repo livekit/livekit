@@ -1904,15 +1904,15 @@ func (r *Room) launchRoomAgents(ads []*agentDispatch) {
 
 		go func() {
 			inc := r.agentClient.LaunchJob(context.Background(), &agent.JobRequest{
-				JobType:        livekit.JobType_JT_ROOM,
-				Room:           r.ToProto(),
-				Metadata:       ad.Metadata,
-				AgentName:      ad.AgentName,
-				DispatchId:     ad.Id,
-				Deployment:     ad.Deployment,
-				Attributes:     ad.Attributes,
-				ThreadId:       ad.ThreadId,
-				SessionChannel: ad.SessionChannel,
+				JobType:              livekit.JobType_JT_ROOM,
+				Room:                 r.ToProto(),
+				Metadata:             ad.Metadata,
+				AgentName:            ad.AgentName,
+				DispatchId:           ad.Id,
+				Deployment:           ad.Deployment,
+				Attributes:           ad.Attributes,
+				ThreadId:             ad.ThreadId,
+				ThreadSessionChannel: ad.ThreadSessionChannel,
 			})
 			r.handleNewJobs(ad.AgentDispatch, inc)
 			done()
@@ -1930,16 +1930,16 @@ func (r *Room) launchTargetAgents(ads []*agentDispatch, p types.Participant, job
 
 		go func() {
 			inc := r.agentClient.LaunchJob(context.Background(), &agent.JobRequest{
-				JobType:        jobType,
-				Room:           r.ToProto(),
-				Participant:    p.ToProto(),
-				Metadata:       ad.Metadata,
-				AgentName:      ad.AgentName,
-				DispatchId:     ad.Id,
-				Deployment:     ad.Deployment,
-				Attributes:     ad.Attributes,
-				ThreadId:       ad.ThreadId,
-				SessionChannel: ad.SessionChannel,
+				JobType:              jobType,
+				Room:                 r.ToProto(),
+				Participant:          p.ToProto(),
+				Metadata:             ad.Metadata,
+				AgentName:            ad.AgentName,
+				DispatchId:           ad.Id,
+				Deployment:           ad.Deployment,
+				Attributes:           ad.Attributes,
+				ThreadId:             ad.ThreadId,
+				ThreadSessionChannel: ad.ThreadSessionChannel,
 			})
 			r.handleNewJobs(ad.AgentDispatch, inc)
 			done()
@@ -2075,15 +2075,15 @@ func (r *Room) createAgentDispatchFromRoomDispatch(rad *livekit.RoomAgentDispatc
 		return nil, err
 	}
 	return r.createAgentDispatch(&livekit.AgentDispatch{
-		Id:             guid.New(guid.AgentDispatchPrefix),
-		AgentName:      rad.GetAgentName(),
-		Metadata:       rad.GetMetadata(),
-		Room:           r.protoRoom.Name,
-		RestartPolicy:  rad.GetRestartPolicy(),
-		Deployment:     rad.GetDeployment(),
-		Attributes:     rad.GetAttributes(),
-		ThreadId:       rad.GetThreadId(),
-		SessionChannel: rad.GetSessionChannel(),
+		Id:                   guid.New(guid.AgentDispatchPrefix),
+		AgentName:            rad.GetAgentName(),
+		Metadata:             rad.GetMetadata(),
+		Room:                 r.protoRoom.Name,
+		RestartPolicy:        rad.GetRestartPolicy(),
+		Deployment:           rad.GetDeployment(),
+		Attributes:           rad.GetAttributes(),
+		ThreadId:             rad.GetThreadId(),
+		ThreadSessionChannel: rad.GetThreadSessionChannel(),
 	})
 }
 

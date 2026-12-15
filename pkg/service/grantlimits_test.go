@@ -119,11 +119,11 @@ func ConnectLimitCases() []ConnectLimitCase {
 			Err: ErrInvalidAgentThreadID,
 		},
 		{
-			Name: "room config agent invalid session channel",
+			Name: "room config agent invalid thread session channel",
 			Grant: grantWith(func(g *auth.ClaimGrants) {
-				g.RoomConfig = &auth.RoomConfiguration{Agents: []*livekit.RoomAgentDispatch{{SessionChannel: "sms\n"}}}
+				g.RoomConfig = &auth.RoomConfiguration{Agents: []*livekit.RoomAgentDispatch{{ThreadSessionChannel: livekit.ThreadSessionChannel(99)}}}
 			}),
-			Err: ErrInvalidAgentSessionChannel,
+			Err: ErrInvalidThreadSessionChannel,
 		},
 		{
 			Name:  "lk attributes exceeds",

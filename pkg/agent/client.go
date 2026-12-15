@@ -60,13 +60,13 @@ type JobRequest struct {
 	JobType    livekit.JobType
 	Room       *livekit.Room
 	// only set for participant jobs
-	Participant    *livekit.ParticipantInfo
-	Metadata       string
-	AgentName      string
-	Deployment     string
-	Attributes     map[string]string
-	ThreadId       string
-	SessionChannel string
+	Participant          *livekit.ParticipantInfo
+	Metadata             string
+	AgentName            string
+	Deployment           string
+	Attributes           map[string]string
+	ThreadId             string
+	ThreadSessionChannel livekit.ThreadSessionChannel
 }
 
 type agentClient struct {
@@ -165,20 +165,20 @@ func (c *agentClient) LaunchJob(ctx context.Context, desc *JobRequest) *serverut
 			defer wg.Done()
 			// The cached agent parameters do not provide the exact combination of available job type/agent name/namespace, so some of the JobRequest RPC may not trigger any worker
 			job := &livekit.Job{
-				Id:              utils.NewGuid(utils.AgentJobPrefix),
-				DispatchId:      desc.DispatchId,
-				Type:            desc.JobType,
-				Room:            desc.Room,
-				Participant:     desc.Participant,
-				Namespace:       curNs,
-				AgentName:       desc.AgentName,
-				Metadata:        desc.Metadata,
-				EnableRecording: c.config.EnableUserDataRecording,
-				EnableRedaction: c.config.EnableUserDataRedaction,
-				Deployment:      desc.Deployment,
-				Attributes:      desc.Attributes,
-				ThreadId:        desc.ThreadId,
-				SessionChannel:  desc.SessionChannel,
+				Id:                   utils.NewGuid(utils.AgentJobPrefix),
+				DispatchId:           desc.DispatchId,
+				Type:                 desc.JobType,
+				Room:                 desc.Room,
+				Participant:          desc.Participant,
+				Namespace:            curNs,
+				AgentName:            desc.AgentName,
+				Metadata:             desc.Metadata,
+				EnableRecording:      c.config.EnableUserDataRecording,
+				EnableRedaction:      c.config.EnableUserDataRedaction,
+				Deployment:           desc.Deployment,
+				Attributes:           desc.Attributes,
+				ThreadId:             desc.ThreadId,
+				ThreadSessionChannel: desc.ThreadSessionChannel,
 			}
 			resp, err := c.client.JobRequest(context.Background(), topic, jobTypeTopic, job)
 			if err != nil {
