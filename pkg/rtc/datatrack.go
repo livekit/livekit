@@ -210,11 +210,11 @@ func (d *DataTrack) StartDemandUpdates() {
 	d.reportDemandLocked(d.wantsDataLocked())
 }
 
-// StartDemandUpdatesAfterMigration starts demand updates for a track whose publisher has just
+// StartDemandUpdatesDeferred starts deferred demand updates for a track. Used for cases like whose publisher
 // migrated to this node. The nodes that subscribed to it on the previous node report their demand
 // again once they see the publisher here. Until one does, or until wait passes, the publisher is
 // told the track has subscribers, so it does not stop sending in between.
-func (d *DataTrack) StartDemandUpdatesAfterMigration(wait time.Duration) {
+func (d *DataTrack) StartDemandUpdatesDeferred(wait time.Duration) {
 	d.lock.Lock()
 	defer d.lock.Unlock()
 

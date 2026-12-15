@@ -1616,7 +1616,7 @@ func (p *ParticipantImpl) SetMigrateInfo(
 			dti,
 		)
 		p.UpDataTrackManager.AddPublishedDataTrack(dt)
-		dt.StartDemandUpdatesAfterMigration(dataTrackMigrationDemandWait)
+		dt.StartDemandUpdatesDeferred(dataTrackMigrationDemandWait)
 	}
 
 	if len(mediaTracks) != 0 || len(dataTracks) != 0 {
