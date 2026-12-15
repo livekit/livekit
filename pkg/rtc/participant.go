@@ -83,6 +83,10 @@ const (
 	migrationWaitDuration              = 3 * time.Second
 	migrationWaitContinuousMsgDuration = 2 * time.Second
 
+	// how long a migrated data track is kept on while the subscriber nodes report again,
+	// as long as video waits for its first quality update
+	dataTrackMigrationDemandWait = 10 * time.Second
+
 	cMaxPendingTracks       = 20
 	cMaxPendingQueuedTracks = 3
 	cMaxReleasedTracks      = 32
@@ -1612,7 +1616,7 @@ func (p *ParticipantImpl) SetMigrateInfo(
 			dti,
 		)
 		p.UpDataTrackManager.AddPublishedDataTrack(dt)
-		dt.StartDemandUpdates()
+		dt.StartDemandUpdatesAfterMigration(dataTrackMigrationDemandWait)
 	}
 
 	if len(mediaTracks) != 0 || len(dataTracks) != 0 {

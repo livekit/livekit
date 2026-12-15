@@ -509,6 +509,56 @@ func TestDataTrackDemandOffDelay(t *testing.T) {
 	require.GreaterOrEqual(t, time.Since(start), offDelay)
 }
 
+// After a migration, the publisher keeps sending until the subscriber nodes report again,
+// and stops only if none does within the wait.
+func TestDataTrackDemandAfterMigration(t *testing.T) {
+	const wait = 200 * time.Millisecond
+
+	t.Run("a subscriber node reports within the wait", func(t *testing.T) {
+		dt, reported := newDemandRecordingDataTrack(t, 0)
+		dt.StartDemandUpdatesAfterMigration(wait)
+		require.Eventually(t, func() bool { return slices.Equal([]bool{true}, reported()) }, time.Second, 5*time.Millisecond)
+
+		dt.NotifySubscriptionNode("nodeB", true)
+		time.Sleep(wait * 3 / 2)
+		require.Equal(t, []bool{true}, reported())
+
+		// later changes follow the normal rules
+		dt.NotifySubscriptionNode("nodeB", false)
+		require.Eventually(t, func() bool { return slices.Equal([]bool{true, false}, reported()) }, time.Second, 5*time.Millisecond)
+	})
+
+	t.Run("no subscriber node reports", func(t *testing.T) {
+		dt, reported := newDemandRecordingDataTrack(t, 0)
+		start := time.Now()
+		dt.StartDemandUpdatesAfterMigration(wait)
+		require.Eventually(t, func() bool { return slices.Equal([]bool{true, false}, reported()) }, time.Second, 5*time.Millisecond)
+		require.GreaterOrEqual(t, time.Since(start), wait)
+	})
+
+	t.Run("a node that reports no subscribers does not cut the wait short", func(t *testing.T) {
+		dt, reported := newDemandRecordingDataTrack(t, 0)
+		dt.StartDemandUpdatesAfterMigration(wait)
+		dt.NotifySubscriptionNode("nodeB", false)
+		time.Sleep(wait / 2)
+		require.Equal(t, []bool{true}, reported())
+
+		// another node, slower to report, still finds the track on
+		dt.NotifySubscriptionNode("nodeC", true)
+		time.Sleep(wait)
+		require.Equal(t, []bool{true}, reported())
+	})
+
+	t.Run("already has a local subscriber", func(t *testing.T) {
+		dt, reported := newDemandRecordingDataTrack(t, 0)
+		_, err := dt.AddSubscriber(newTestDataTrackSubscriber("subID", "sub", false))
+		require.NoError(t, err)
+		dt.StartDemandUpdatesAfterMigration(wait)
+		time.Sleep(wait * 3 / 2)
+		require.Equal(t, []bool{true}, reported())
+	})
+}
+
 func TestDataTrackResendDemand(t *testing.T) {
 	dt, reported := newDemandRecordingDataTrack(t, time.Hour)
 
