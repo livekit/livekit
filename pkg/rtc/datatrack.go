@@ -210,6 +210,21 @@ func (d *DataTrack) StartDemandUpdates() {
 	d.reportDemandLocked(d.wantsDataLocked())
 }
 
+// StartDemandUpdatesAfterMigration starts demand updates for a track whose publisher has just
+// migrated to this node. The nodes that subscribed to it on the previous node report their demand
+// again once they see the publisher here. Until one does, or until wait passes, the publisher is
+// told the track has subscribers, so it does not stop sending in between.
+func (d *DataTrack) StartDemandUpdatesAfterMigration(wait time.Duration) {
+	d.lock.Lock()
+	defer d.lock.Unlock()
+
+	d.demandStarted = true
+	d.reportDemandLocked(true)
+	if !d.wantsDataLocked() {
+		d.startDemandOffTimerLocked(max(wait, d.params.DynacastPauseDelay))
+	}
+}
+
 // ResendDemand repeats the last reported demand, which may have been dropped while the signal connection was down.
 func (d *DataTrack) ResendDemand() {
 	d.lock.Lock()
@@ -246,6 +261,14 @@ func (d *DataTrack) updateDemandLocked() {
 		d.reportDemandLocked(false)
 		return
 	}
+	d.startDemandOffTimerLocked(delay)
+}
+
+// startDemandOffTimerLocked tells the publisher the track has no subscribers once delay passes,
+// unless it gets one before then.
+func (d *DataTrack) startDemandOffTimerLocked(delay time.Duration) {
+	d.stopDemandOffTimerLocked()
+
 	var timer *time.Timer
 	timer = time.AfterFunc(delay, func() {
 		d.lock.Lock()
