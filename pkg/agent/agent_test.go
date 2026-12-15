@@ -211,17 +211,20 @@ func TestAgent(t *testing.T) {
 		threadID := guid.New(guid.AgentThreadPrefix)
 		var launched []*livekit.Job
 		client.LaunchJob(context.Background(), &agent.JobRequest{
-			JobType:   livekit.JobType_JT_ROOM,
-			Room:      &livekit.Room{},
-			AgentName: testAgentName,
-			ThreadId:  threadID,
+			JobType:       livekit.JobType_JT_ROOM,
+			Room:          &livekit.Room{},
+			AgentName:     testAgentName,
+			ThreadId:      threadID,
+			ThreadChannel: "sms",
 		}).ForEach(func(job *livekit.Job) { launched = append(launched, job) })
 		require.Len(t, launched, 1)
 		require.Equal(t, threadID, launched[0].ThreadId)
+		require.Equal(t, "sms", launched[0].ThreadChannel)
 
 		jobs := worker.Jobs()
 		require.Len(t, jobs, 1)
 		require.Equal(t, threadID, jobs[0].ThreadId)
+		require.Equal(t, "sms", jobs[0].ThreadChannel)
 	})
 
 	t.Run("dispatch burst does not wait for the CheckEnabled timeout", func(t *testing.T) {

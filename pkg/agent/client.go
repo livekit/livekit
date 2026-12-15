@@ -60,12 +60,13 @@ type JobRequest struct {
 	JobType    livekit.JobType
 	Room       *livekit.Room
 	// only set for participant jobs
-	Participant *livekit.ParticipantInfo
-	Metadata    string
-	AgentName   string
-	Deployment  string
-	Attributes  map[string]string
-	ThreadId    string
+	Participant   *livekit.ParticipantInfo
+	Metadata      string
+	AgentName     string
+	Deployment    string
+	Attributes    map[string]string
+	ThreadId      string
+	ThreadChannel string
 }
 
 type agentClient struct {
@@ -177,6 +178,7 @@ func (c *agentClient) LaunchJob(ctx context.Context, desc *JobRequest) *serverut
 				Deployment:      desc.Deployment,
 				Attributes:      desc.Attributes,
 				ThreadId:        desc.ThreadId,
+				ThreadChannel:   desc.ThreadChannel,
 			}
 			resp, err := c.client.JobRequest(context.Background(), topic, jobTypeTopic, job)
 			if err != nil {

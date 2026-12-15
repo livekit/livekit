@@ -87,16 +87,18 @@ func TestAgentDispatchThreadID(t *testing.T) {
 		threadID := guid.New(guid.AgentThreadPrefix)
 		client := &recordingAgentClient{}
 		rm := newRoomWithAgentClient(t, &livekit.RoomInternal{
-			AgentDispatches: []*livekit.RoomAgentDispatch{{AgentName: "front-desk", ThreadId: threadID}},
+			AgentDispatches: []*livekit.RoomAgentDispatch{{AgentName: "front-desk", ThreadId: threadID, ThreadChannel: "voice"}},
 		}, client)
 
 		dispatches, err := rm.GetAgentDispatches("")
 		require.NoError(t, err)
 		require.Len(t, dispatches, 1)
 		require.Equal(t, threadID, dispatches[0].ThreadId)
+		require.Equal(t, "voice", dispatches[0].ThreadChannel)
 
 		require.Eventually(t, func() bool { return client.requestFor("front-desk") != nil }, time.Second, 10*time.Millisecond)
 		require.Equal(t, threadID, client.requestFor("front-desk").ThreadId)
+		require.Equal(t, "voice", client.requestFor("front-desk").ThreadChannel)
 	})
 
 	t.Run("an added dispatch launches its job on the dispatch's thread", func(t *testing.T) {
@@ -104,10 +106,11 @@ func TestAgentDispatchThreadID(t *testing.T) {
 		client := &recordingAgentClient{}
 		rm := newRoomWithAgentClient(t, nil, client)
 
-		_, err := rm.AddAgentDispatch(&livekit.AgentDispatch{Id: "AD_added", AgentName: "back-office", ThreadId: threadID})
+		_, err := rm.AddAgentDispatch(&livekit.AgentDispatch{Id: "AD_added", AgentName: "back-office", ThreadId: threadID, ThreadChannel: "email"})
 		require.NoError(t, err)
 
 		require.Eventually(t, func() bool { return client.requestFor("back-office") != nil }, time.Second, 10*time.Millisecond)
 		require.Equal(t, threadID, client.requestFor("back-office").ThreadId)
+		require.Equal(t, "email", client.requestFor("back-office").ThreadChannel)
 	})
 }
