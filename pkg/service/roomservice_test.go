@@ -294,9 +294,9 @@ func TestCreateRoomAgentThreadID(t *testing.T) {
 	require.Equal(t, threadID, req.Agents[0].ThreadId)
 }
 
-var invalidThreadChannels = []string{"sm s", "voice\n", strings.Repeat("a", agent.MaxThreadChannelLength+1)}
+var invalidSessionChannels = []string{"sm s", "phone\n", strings.Repeat("a", agent.MaxSessionChannelLength+1)}
 
-func TestAgentDispatchThreadChannel(t *testing.T) {
+func TestAgentDispatchSessionChannel(t *testing.T) {
 	ctx := service.WithGrants(context.Background(), &auth.ClaimGrants{
 		Video: &auth.VideoGrant{Room: "testroom", RoomAdmin: true},
 	}, "")
@@ -311,49 +311,49 @@ func TestAgentDispatchThreadChannel(t *testing.T) {
 		&routingfakes.FakeRouter{},
 	)
 
-	for _, channel := range invalidThreadChannels {
+	for _, channel := range invalidSessionChannels {
 		_, err := svc.CreateDispatch(ctx, &livekit.CreateAgentDispatchRequest{
-			Room:          "testroom",
-			AgentName:     "front-desk",
-			ThreadChannel: channel,
+			Room:           "testroom",
+			AgentName:      "front-desk",
+			SessionChannel: channel,
 		})
-		requireTwirpInvalidArgument(t, err, "thread_channel")
+		requireTwirpInvalidArgument(t, err, "session_channel")
 	}
 	require.Zero(t, dispatchClient.CreateDispatchCallCount())
 
 	_, err := svc.CreateDispatch(ctx, &livekit.CreateAgentDispatchRequest{
-		Room:          "testroom",
-		AgentName:     "front-desk",
-		ThreadId:      guid.New(guid.AgentThreadPrefix),
-		ThreadChannel: "sms",
+		Room:           "testroom",
+		AgentName:      "front-desk",
+		ThreadId:       guid.New(guid.AgentThreadPrefix),
+		SessionChannel: "sms",
 	})
 	require.NoError(t, err)
 	require.Equal(t, 1, dispatchClient.CreateDispatchCallCount())
 	_, _, dispatch, _ := dispatchClient.CreateDispatchArgsForCall(0)
-	require.Equal(t, "sms", dispatch.ThreadChannel)
+	require.Equal(t, "sms", dispatch.SessionChannel)
 }
 
-func TestCreateRoomAgentThreadChannel(t *testing.T) {
+func TestCreateRoomAgentSessionChannel(t *testing.T) {
 	ctx := service.WithGrants(context.Background(), &auth.ClaimGrants{Video: &auth.VideoGrant{RoomCreate: true}}, "")
 	svc := newTestRoomService(config.LimitConfig{})
 
-	for _, channel := range invalidThreadChannels {
+	for _, channel := range invalidSessionChannels {
 		_, err := svc.CreateRoom(ctx, &livekit.CreateRoomRequest{
 			Name:   "testroom",
-			Agents: []*livekit.RoomAgentDispatch{{AgentName: "front-desk", ThreadChannel: channel}},
+			Agents: []*livekit.RoomAgentDispatch{{AgentName: "front-desk", SessionChannel: channel}},
 		})
-		requireTwirpInvalidArgument(t, err, "thread_channel")
+		requireTwirpInvalidArgument(t, err, "session_channel")
 	}
 	require.Zero(t, svc.router.CreateRoomCallCount())
 
 	_, err := svc.CreateRoom(ctx, &livekit.CreateRoomRequest{
 		Name:   "testroom",
-		Agents: []*livekit.RoomAgentDispatch{{AgentName: "front-desk", ThreadId: guid.New(guid.AgentThreadPrefix), ThreadChannel: "voice"}},
+		Agents: []*livekit.RoomAgentDispatch{{AgentName: "front-desk", ThreadId: guid.New(guid.AgentThreadPrefix), SessionChannel: "phone"}},
 	})
 	require.NoError(t, err)
 	require.Equal(t, 1, svc.router.CreateRoomCallCount())
 	_, req := svc.router.CreateRoomArgsForCall(0)
-	require.Equal(t, "voice", req.Agents[0].ThreadChannel)
+	require.Equal(t, "phone", req.Agents[0].SessionChannel)
 }
 
 func newTestAgentDispatchService(limitConf config.LimitConfig) *service.AgentDispatchService {

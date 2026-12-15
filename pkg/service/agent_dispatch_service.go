@@ -85,8 +85,8 @@ func (ag *AgentDispatchService) CreateDispatch(ctx context.Context, req *livekit
 	if err := agent.ValidateThreadID(req.GetThreadId()); err != nil {
 		return nil, twirp.InvalidArgumentError("thread_id", err.Error())
 	}
-	if err := agent.ValidateThreadChannel(req.GetThreadChannel()); err != nil {
-		return nil, twirp.InvalidArgumentError("thread_channel", err.Error())
+	if err := agent.ValidateSessionChannel(req.GetSessionChannel()); err != nil {
+		return nil, twirp.InvalidArgumentError("session_channel", err.Error())
 	}
 
 	if ag.roomAllocator.AutoCreateEnabled(ctx) {
@@ -102,15 +102,15 @@ func (ag *AgentDispatchService) CreateDispatch(ctx context.Context, req *livekit
 	}
 
 	dispatch := &livekit.AgentDispatch{
-		Id:            DeterministicID(guid.AgentDispatchPrefix, RequestID(ctx)),
-		AgentName:     req.AgentName,
-		Room:          req.Room,
-		Metadata:      req.Metadata,
-		RestartPolicy: req.RestartPolicy,
-		Deployment:    req.Deployment,
-		Attributes:    req.Attributes,
-		ThreadId:      req.ThreadId,
-		ThreadChannel: req.ThreadChannel,
+		Id:             DeterministicID(guid.AgentDispatchPrefix, RequestID(ctx)),
+		AgentName:      req.AgentName,
+		Room:           req.Room,
+		Metadata:       req.Metadata,
+		RestartPolicy:  req.RestartPolicy,
+		Deployment:     req.Deployment,
+		Attributes:     req.Attributes,
+		ThreadId:       req.ThreadId,
+		SessionChannel: req.SessionChannel,
 	}
 	return ag.agentDispatchClient.CreateDispatch(ctx, ag.topicFormatter.RoomTopic(ctx, livekit.RoomName(req.Room)), dispatch)
 }

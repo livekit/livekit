@@ -116,8 +116,8 @@ func (s *RoomService) CreateRoom(ctx context.Context, req *livekit.CreateRoomReq
 		if err := agent.ValidateThreadID(ad.GetThreadId()); err != nil {
 			return nil, twirp.InvalidArgumentError("thread_id", err.Error())
 		}
-		if err := agent.ValidateThreadChannel(ad.GetThreadChannel()); err != nil {
-			return nil, twirp.InvalidArgumentError("thread_channel", err.Error())
+		if err := agent.ValidateSessionChannel(ad.GetSessionChannel()); err != nil {
+			return nil, twirp.InvalidArgumentError("session_channel", err.Error())
 		}
 	}
 
