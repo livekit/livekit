@@ -419,7 +419,7 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 		connectionTimeout := time.Duration(3+attempt) * time.Second
 		ctx := utils.ContextWithAttempt(r.Context(), attempt)
 		cr, initialResponse, err = s.startConnection(ctx, roomName, pi, connectionTimeout)
-		if err == nil || errors.Is(err, context.Canceled) {
+		if err == nil || errors.Is(err, context.Canceled) || isJoinRejection(err) {
 			break
 		}
 	}
@@ -820,6 +820,12 @@ func readInitialResponse(source routing.MessageSource, timeout time.Duration) (*
 			return nil, errors.New("timed out while waiting for signal response")
 		case msg := <-source.ReadChan():
 			if msg == nil {
+				// a media node that refused the join (room full, ...) reports why
+				if es, ok := source.(interface{ CloseError() error }); ok {
+					if err := es.CloseError(); err != nil {
+						return nil, err
+					}
+				}
 				return nil, errors.New("connection closed by media")
 			}
 			res, ok := msg.(*livekit.SignalResponse)
@@ -828,5 +834,23 @@ func readInitialResponse(source routing.MessageSource, timeout time.Duration) (*
 			}
 			return res, nil
 		}
+	}
+}
+
+// isJoinRejection reports whether the media node refused the join for a reason
+// a retry on another node will not change, such as a full room. Retrying it only
+// adds latency and, on a node that has not loaded the room yet, can get around
+// the refusal.
+func isJoinRejection(err error) bool {
+	var psrpcErr psrpc.Error
+	if !errors.As(err, &psrpcErr) {
+		return false
+	}
+	switch psrpcErr.Code() {
+	case psrpc.ResourceExhausted, psrpc.PermissionDenied:
+		return true
+	default:
+		// e.g. Aborted (room closed) can succeed on a retry
+		return false
 	}
 }
