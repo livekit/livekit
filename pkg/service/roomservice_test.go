@@ -292,7 +292,7 @@ func TestCreateRoomAgentThreadID(t *testing.T) {
 	require.Equal(t, threadID, req.Agents[0].ThreadId)
 }
 
-var invalidThreadSessionChannels = []livekit.ThreadSessionChannel{-1, livekit.ThreadSessionChannel_TSC_EMAIL + 1}
+var invalidThreadSessionChannels = []livekit.ThreadSessionChannel{-1, livekit.ThreadSessionChannel(len(livekit.ThreadSessionChannel_name))}
 
 func TestAgentDispatchThreadSessionChannel(t *testing.T) {
 	ctx := service.WithGrants(context.Background(), &auth.ClaimGrants{
