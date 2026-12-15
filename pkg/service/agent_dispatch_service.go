@@ -85,6 +85,9 @@ func (ag *AgentDispatchService) CreateDispatch(ctx context.Context, req *livekit
 	if err := agent.ValidateThreadID(req.GetThreadId()); err != nil {
 		return nil, twirp.InvalidArgumentError("thread_id", err.Error())
 	}
+	if err := agent.ValidateThreadChannel(req.GetThreadChannel()); err != nil {
+		return nil, twirp.InvalidArgumentError("thread_channel", err.Error())
+	}
 
 	if ag.roomAllocator.AutoCreateEnabled(ctx) {
 		err := ag.roomAllocator.SelectRoomNode(ctx, livekit.RoomName(req.Room), "")
@@ -107,6 +110,7 @@ func (ag *AgentDispatchService) CreateDispatch(ctx context.Context, req *livekit
 		Deployment:    req.Deployment,
 		Attributes:    req.Attributes,
 		ThreadId:      req.ThreadId,
+		ThreadChannel: req.ThreadChannel,
 	}
 	return ag.agentDispatchClient.CreateDispatch(ctx, ag.topicFormatter.RoomTopic(ctx, livekit.RoomName(req.Room)), dispatch)
 }

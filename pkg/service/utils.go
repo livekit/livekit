@@ -521,6 +521,9 @@ func checkTokenRoomConfigLimits(limitConfig config.LimitConfig, roomConfig *live
 		if err := agent.ValidateThreadID(ad.GetThreadId()); err != nil {
 			return fmt.Errorf("%w: %w", ErrInvalidAgentThreadID, err)
 		}
+		if err := agent.ValidateThreadChannel(ad.GetThreadChannel()); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidAgentThreadChannel, err)
+		}
 	}
 	return nil
 }
