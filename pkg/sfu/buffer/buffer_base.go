@@ -202,7 +202,9 @@ type BufferBase struct {
 	fecPayloadType uint8
 	fecSSRC        uint32
 	fecDecoder     *flexfec.Decoder
-	fecPktBuf      []byte
+	// extensions the publisher writes after it generates FEC
+	fecMutableExtIDs []uint8
+	fecPktBuf        []byte
 
 	snRangeMap *utils.RangeMap[uint64, uint64]
 
@@ -386,6 +388,9 @@ func (b *BufferBase) BindLocked(rtpParameters webrtc.RTPParameters, codec webrtc
 
 		case act.AbsCaptureTimeURI:
 			b.absCaptureTimeExtID = uint8(ext.ID)
+
+		case sdp.ABSSendTimeURI, sdp.TransportCCURI:
+			b.fecMutableExtIDs = append(b.fecMutableExtIDs, uint8(ext.ID))
 		}
 	}
 
@@ -1061,6 +1066,7 @@ func (b *BufferBase) maybeCreateFECDecoderLocked() {
 	}
 
 	b.fecDecoder = flexfec.NewDecoder(b.fecSSRC, b.SSRC(), b.getFECMediaPacketLocked, b.logger)
+	b.fecDecoder.SetMutableExtensionIDs(b.fecMutableExtIDs...)
 	b.logger.Debugw("flexfec decoder created", "fecSSRC", b.fecSSRC, "mediaSSRC", b.SSRC())
 }
 

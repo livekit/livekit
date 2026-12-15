@@ -33,6 +33,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/pion/rtp"
@@ -106,6 +107,7 @@ type Decoder struct {
 	fecSSRC            uint32
 	protectedSSRC      uint32
 	mediaPacketLookup  MediaPacketLookup
+	mutableExtIDs      []uint8
 	mediaPacketBuf     [maxMediaPacketSize]byte
 	newestMediaSeq     uint16
 	mediaPacketsSeen   int
@@ -126,6 +128,16 @@ func NewDecoder(
 		protectedSSRC:     protectedSSRC,
 		mediaPacketLookup: mediaPacketLookup,
 	}
+}
+
+// SetMutableExtensionIDs sets the header extensions that the sender writes
+// after it generates FEC (abs-send-time, transport-wide sequence number).
+// libwebrtc protects them as zeros and its receiver zeroes them before
+// recovery, so the decoder does the same. Otherwise the recovered packet gets
+// wrong bytes when the header layouts in a group differ, for example when one
+// packet has two-byte extension headers.
+func (d *Decoder) SetMutableExtensionIDs(ids ...uint8) {
+	d.mutableExtIDs = ids
 }
 
 func (d *Decoder) Stats() DecoderStats {
@@ -321,7 +333,58 @@ func (d *Decoder) getMediaPacket(
 		return 0, errMediaPacketNotFound
 	}
 
-	return d.mediaPacketLookup(sequenceNumber, dst)
+	n, err := d.mediaPacketLookup(sequenceNumber, dst)
+	if err == nil {
+		zeroExtensions(dst[:n], d.mutableExtIDs)
+	}
+	return n, err
+}
+
+// zeroExtensions clears the values of the given RFC 8285 header extensions in
+// a raw RTP packet. A malformed extension block is left as it is.
+func zeroExtensions(raw []byte, ids []uint8) {
+	if len(ids) == 0 || len(raw) < 12 || raw[0]&0x10 == 0 {
+		return
+	}
+	offset := 12 + 4*int(raw[0]&0x0f)
+	if len(raw) < offset+4 {
+		return
+	}
+	profile := binary.BigEndian.Uint16(raw[offset:])
+	end := offset + 4 + 4*int(binary.BigEndian.Uint16(raw[offset+2:]))
+	if end > len(raw) {
+		return
+	}
+	ext := raw[offset+4 : end]
+	for i := 0; i < len(ext); {
+		if ext[i] == 0 { // padding
+			i++
+			continue
+		}
+		var id uint8
+		var headerSize, size int
+		switch {
+		case profile == rtp.ExtensionProfileOneByte:
+			id, headerSize, size = ext[i]>>4, 1, int(ext[i]&0x0f)+1
+			if id == 15 { // reserved, stops parsing
+				return
+			}
+		case profile&0xfff0 == rtp.ExtensionProfileTwoByte:
+			if i+1 >= len(ext) {
+				return
+			}
+			id, headerSize, size = ext[i], 2, int(ext[i+1])
+		default:
+			return
+		}
+		if i+headerSize+size > len(ext) {
+			return
+		}
+		if slices.Contains(ids, id) {
+			clear(ext[i+headerSize : i+headerSize+size])
+		}
+		i += headerSize + size
+	}
 }
 
 func (d *Decoder) removeFECPacketAt(index int) {
