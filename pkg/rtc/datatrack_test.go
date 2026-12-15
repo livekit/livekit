@@ -516,7 +516,7 @@ func TestDataTrackDemandAfterMigration(t *testing.T) {
 
 	t.Run("a subscriber node reports within the wait", func(t *testing.T) {
 		dt, reported := newDemandRecordingDataTrack(t, 0)
-		dt.StartDemandUpdatesAfterMigration(wait)
+		dt.StartDemandUpdatesDeferred(wait)
 		require.Eventually(t, func() bool { return slices.Equal([]bool{true}, reported()) }, time.Second, 5*time.Millisecond)
 
 		dt.NotifySubscriptionNode("nodeB", true)
@@ -531,14 +531,14 @@ func TestDataTrackDemandAfterMigration(t *testing.T) {
 	t.Run("no subscriber node reports", func(t *testing.T) {
 		dt, reported := newDemandRecordingDataTrack(t, 0)
 		start := time.Now()
-		dt.StartDemandUpdatesAfterMigration(wait)
+		dt.StartDemandUpdatesDeferred(wait)
 		require.Eventually(t, func() bool { return slices.Equal([]bool{true, false}, reported()) }, time.Second, 5*time.Millisecond)
 		require.GreaterOrEqual(t, time.Since(start), wait)
 	})
 
 	t.Run("a node that reports no subscribers does not cut the wait short", func(t *testing.T) {
 		dt, reported := newDemandRecordingDataTrack(t, 0)
-		dt.StartDemandUpdatesAfterMigration(wait)
+		dt.StartDemandUpdatesDeferred(wait)
 		dt.NotifySubscriptionNode("nodeB", false)
 		time.Sleep(wait / 2)
 		require.Equal(t, []bool{true}, reported())
@@ -553,7 +553,7 @@ func TestDataTrackDemandAfterMigration(t *testing.T) {
 		dt, reported := newDemandRecordingDataTrack(t, 0)
 		_, err := dt.AddSubscriber(newTestDataTrackSubscriber("subID", "sub", false))
 		require.NoError(t, err)
-		dt.StartDemandUpdatesAfterMigration(wait)
+		dt.StartDemandUpdatesDeferred(wait)
 		time.Sleep(wait * 3 / 2)
 		require.Equal(t, []bool{true}, reported())
 	})
