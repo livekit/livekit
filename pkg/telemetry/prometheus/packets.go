@@ -421,6 +421,12 @@ func IncrementParticipantJoinValidationFail(validationFail uint32) {
 	}
 }
 
+func IncrementParticipantJoinValidationServerFail(validationServerFail uint32) {
+	if validationServerFail > 0 {
+		promParticipantJoin.WithLabelValues("signal_validation_server_failed", "", "").Add(float64(validationServerFail))
+	}
+}
+
 func IncrementParticipantJoinUpgradeFail(upgradeFail uint32) {
 	if upgradeFail > 0 {
 		promParticipantJoin.WithLabelValues("signal_upgrade_failed", "", "").Add(float64(upgradeFail))
