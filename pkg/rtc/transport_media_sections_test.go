@@ -417,3 +417,60 @@ func TestSuppressCodecMismatchedSender(t *testing.T) {
 		})
 	}
 }
+
+// Single peer connection mode with no published audio: subscribing to a stereo
+// track must not append sprop-stereo=1 to its answer section while unused
+// placeholders omit it, whether the track is added before or after the first offer.
+func TestMediaSectionsSubscribedStereoAudioKeepsUniformAnswerFmtp(t *testing.T) {
+	for _, addBeforeFirstOffer := range []bool{true, false} {
+		name := "after_first_offer"
+		if addBeforeFirstOffer {
+			name = "before_first_offer"
+		}
+		t.Run(name, func(t *testing.T) {
+			codecs := []*livekit.Codec{{Mime: mime.MimeTypeOpus.String()}}
+			h := newMediaSectionsHarnessWithClient(t, codecs, firefoxMediaEngine(t))
+
+			addStereo := func() {
+				track, err := webrtc.NewTrackLocalStaticRTP(
+					webrtc.RTPCodecCapability{MimeType: mime.MimeTypeOpus.String(), ClockRate: 48000, Channels: 2},
+					"a1", "a1",
+				)
+				require.NoError(t, err)
+				_, _, err = h.server.AddTrack(track, types.AddTrackParams{Stereo: true}, codecs, RTCPFeedbackConfig{})
+				require.NoError(t, err)
+			}
+
+			if addBeforeFirstOffer {
+				addStereo()
+			}
+			for range 2 {
+				_, err := h.client.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{
+					Direction: webrtc.RTPTransceiverDirectionRecvonly,
+				})
+				require.NoError(t, err)
+			}
+			h.negotiate(nil)
+			if !addBeforeFirstOffer {
+				addStereo()
+				h.negotiate(nil)
+			}
+
+			h.mu.Lock()
+			answerSDP := h.answer.SDP
+			h.mu.Unlock()
+
+			var parsed sdp.SessionDescription
+			require.NoError(t, parsed.Unmarshal([]byte(answerSDP)))
+			var fmtps []string
+			for _, m := range parsed.MediaDescriptions {
+				if m.MediaName.Media == "audio" {
+					fmtp, _ := m.Attribute("fmtp")
+					fmtps = append(fmtps, fmtp)
+				}
+			}
+			require.Len(t, fmtps, 2)
+			require.Equal(t, fmtps[0], fmtps[1], "subscribed stereo section and unused placeholder must share one Opus fmtp")
+		})
+	}
+}
