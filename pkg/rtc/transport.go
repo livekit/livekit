@@ -1078,12 +1078,16 @@ func (t *PCTransport) queueOrConfigureSender(
 		// this subscription does not permit downstream FEC generation.
 		keepFlexFEC = true
 	}
+	// sprop-stereo=1 is only read by dual-PC clients answering a server offer;
+	// single-PC clients already offer stereo=1 on every audio section, and
+	// setting sprop-stereo=1 on one sendonly section causes a bundled payload
+	// type collision when no audio track is published.
 	params := configureSenderParams{
 		transceiver:              transceiver,
 		enabledCodecs:            enabledCodecs,
 		rtcpFeedbackConfig:       rtcpFeedbackConfig,
 		filterOutH264HighProfile: !t.params.IsOfferer,
-		enableAudioStereo:        enableAudioStereo,
+		enableAudioStereo:        enableAudioStereo && t.params.IsOfferer,
 		enableAudioNACK:          enableAudioNACK,
 		enableFlexFEC:            keepFlexFEC,
 	}
