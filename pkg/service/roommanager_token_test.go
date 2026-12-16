@@ -193,3 +193,25 @@ func TestResumeUnsupportedPreferenceKeepsJoin(t *testing.T) {
 	cp := resumeCandidateProtocol(r.supportedCandidateProtocol(livekit.CandidateProtocol_TCP), livekit.CandidateProtocol_TLS)
 	require.Equal(t, livekit.ICECandidateType_ICT_TLS, r.getIceConfig("room", p, cp).PreferenceSubscriber)
 }
+
+func TestIceServersForParticipantIPv6TURNServer(t *testing.T) {
+	conf := &config.Config{}
+	conf.RTC.TURNServers = []config.TURNServer{
+		{Host: "2001:db8::1", Port: 3478, Protocol: "udp"},
+		{Host: "[2001:db8::2]", Port: 3478, Protocol: "tcp"},
+		{Host: "turn.example.com", Port: 443, Protocol: "tls"},
+	}
+	r := &RoomManager{config: conf}
+	p := &typesfakes.FakeLocalParticipant{}
+	p.IDReturns("PA_test")
+
+	var urls []string
+	for _, s := range r.iceServersForParticipant("key", "room", p, false) {
+		urls = append(urls, s.Urls...)
+	}
+	require.Equal(t, []string{
+		"turn:[2001:db8::1]:3478?transport=udp",
+		"turn:[2001:db8::2]:3478?transport=tcp",
+		"turns:turn.example.com:443?transport=tcp",
+	}, urls)
+}
