@@ -392,7 +392,8 @@ func (p *ParticipantImpl) configurePublisherAnswer(answer webrtc.SessionDescript
 	// the audio sections the client does not send on, sendonly or inactive in the answer, take theirs
 	// too. Otherwise libwebrtc reports a bundled payload type collision on the answer, and rejects it
 	// where that check is enforced. A client decodes with the parameters of its own offer, so this
-	// changes nothing it receives.
+	// changes nothing it receives, including when overwriting sprop-stereo=1 on a sendonly section
+	// (only read from dual-PC subscriber offers).
 	if fmtps := slices.Compact(published); opusPTErr == nil && len(fmtps) == 1 {
 		for _, m := range parsedAnswer.MediaDescriptions {
 			_, sendonly := m.Attribute(sdp.AttrKeySendOnly)
