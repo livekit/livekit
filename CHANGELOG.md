@@ -2,6 +2,30 @@
 
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.14.1] - 2026-12-16
+
+### Added
+
+- Carry agent dispatch thread_session_channel to jobs (#5358)
+- Dynacast support for data tracks (#4656)
+
+### Changed
+
+- Rename function to deferred as migration is a use case (#5360)
+- Count server errors in join validation as their own failure state (#5354)
+- fix(deps): update livekit deps (#5352)
+- chore(deps): update module github.com/mfridman/tparse to v0.20.0 (#5353)
+- rtc: add a close reason for a migration that gets no sync state (#5348)
+- Report data track stats from one goroutine per participant (#5347)
+- renovate: never propose pion/rtp v2 (#5346)
+
+### Fixed
+
+- Keep a migrated data track sending until its subscriber nodes report (#5359)
+- sfu: zero mutable header extensions before FlexFEC recovery (#5306)
+- Hold a spatial switch up after the temporal unit's RTP marker (#5349)
+- Seed a reused down track when it takes the transceiver (#5350)
+
 ## [1.14.0] - 2026-12-10
 
 NOTE: This is a minor version update. It fixes security issues and adds limits on untrusted input (#5335). Some of the changes can break existing clients or tokens, so please read the Upgrade notes below before you upgrade. We recommend that deployments on v1.13.11 or earlier upgrade.
