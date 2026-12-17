@@ -243,7 +243,7 @@ rtc:
 
 # expose /debug/pprof (and /debug/goroutine, /debug/rooms) on a dedicated port,
 # separate from the public signalling port. only enabled when port is set.
-# debug_handler_port:
+# debug_handler:
 #   port: 7070
 
 # API key / secret pairs.
