@@ -320,6 +320,43 @@ func (s *RedisStore) StoreParticipant(_ context.Context, roomName livekit.RoomNa
 	return s.rc.HSet(s.ctx, key, participant.Identity, data).Err()
 }
 
+var repairParticipantScript = redis.NewScript(`
+if redis.call("hget", KEYS[1], ARGV[1]) == ARGV[2] then
+	redis.call("hset", KEYS[1], ARGV[1], ARGV[3])
+	return 1
+end
+return 0
+`)
+
+func (s *RedisStore) RepairParticipant(_ context.Context, roomName livekit.RoomName, observed, participant *livekit.ParticipantInfo) error {
+	key := RoomParticipantsPrefix + string(roomName)
+	data, err := proto.Marshal(participant)
+	if err != nil {
+		return err
+	}
+	if observed == nil {
+		return s.rc.HSetNX(s.ctx, key, participant.Identity, data).Err()
+	}
+
+	// Compare the value observed by the scan, then use the exact bytes we read for the
+	// atomic comparison. Re-encoding the same protobuf need not produce identical bytes.
+	raw, err := s.rc.HGet(s.ctx, key, participant.Identity).Result()
+	if err == redis.Nil {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var current livekit.ParticipantInfo
+	if err := proto.Unmarshal([]byte(raw), &current); err != nil {
+		return err
+	}
+	if !proto.Equal(&current, observed) {
+		return nil
+	}
+	return repairParticipantScript.Run(s.ctx, s.rc, []string{key}, participant.Identity, raw, data).Err()
+}
+
 func (s *RedisStore) LoadParticipant(_ context.Context, roomName livekit.RoomName, identity livekit.ParticipantIdentity) (*livekit.ParticipantInfo, error) {
 	key := RoomParticipantsPrefix + string(roomName)
 	data, err := s.rc.HGet(s.ctx, key, string(identity)).Result()
@@ -361,10 +398,46 @@ func (s *RedisStore) ListParticipants(_ context.Context, roomName livekit.RoomNa
 	return participants, nil
 }
 
-func (s *RedisStore) DeleteParticipant(_ context.Context, roomName livekit.RoomName, identity livekit.ParticipantIdentity) error {
+// deleteIfUnchangedScript deletes a hash field (ARGV[1]) only while it holds the given value
+// (ARGV[2]), and returns 1 when it deleted the field.
+var deleteIfUnchangedScript = redis.NewScript(`
+if redis.call("hget", KEYS[1], ARGV[1]) == ARGV[2] then
+	return redis.call("hdel", KEYS[1], ARGV[1])
+end
+return 0
+`)
+
+func (s *RedisStore) DeleteParticipant(_ context.Context, roomName livekit.RoomName, identity livekit.ParticipantIdentity, sid livekit.ParticipantID) error {
 	key := RoomParticipantsPrefix + string(roomName)
 
-	return s.rc.HDel(s.ctx, key, string(identity)).Err()
+	// The entry is deleted only while it holds the value read here, compared and deleted in one
+	// script on the participant's own field, so other participants' writes and deletes never
+	// make it fail. Only a write of the same identity between the read and the delete does,
+	// and the read is then made again.
+	for range 10 {
+		data, err := s.rc.HGet(s.ctx, key, string(identity)).Result()
+		if err == redis.Nil {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		pi := livekit.ParticipantInfo{}
+		if err := proto.Unmarshal([]byte(data), &pi); err != nil {
+			return err
+		}
+		if pi.Sid != string(sid) {
+			// a newer session of the identity
+			return nil
+		}
+		deleted, err := deleteIfUnchangedScript.Run(s.ctx, s.rc, []string{key}, string(identity), data).Int()
+		if err != nil {
+			return err
+		}
+		if deleted == 1 {
+			return nil
+		}
+	}
+	return errors.New("could not delete participant: its entry kept changing")
 }
 
 func (s *RedisStore) StoreEgress(_ context.Context, info *livekit.EgressInfo) error {

@@ -99,8 +99,16 @@ func setupMultiNodeTest(name string) (*service.LivekitServer, *service.LivekitSe
 
 func setupMultiNodeTestWithConfig(name string, configUpdater func(*config.Config)) (*service.LivekitServer, *service.LivekitServer, func()) {
 	logger.Infow("----------------STARTING TEST----------------", "test", name)
-	s1 := createMultiNodeServer(guid.New(nodeID1), defaultServerPort, configUpdater)
-	s2 := createMultiNodeServer(guid.New(nodeID2), secondServerPort, configUpdater)
+	// the teardown flushes the Redis the servers used, which a configUpdater may have changed
+	var redisAddress string
+	updater := func(c *config.Config) {
+		if configUpdater != nil {
+			configUpdater(c)
+		}
+		redisAddress = c.Redis.Address
+	}
+	s1 := createMultiNodeServer(guid.New(nodeID1), defaultServerPort, updater)
+	s2 := createMultiNodeServer(guid.New(nodeID2), secondServerPort, updater)
 	go s1.Start()
 	go s2.Start()
 
@@ -110,7 +118,9 @@ func setupMultiNodeTestWithConfig(name string, configUpdater func(*config.Config
 	return s1, s2, func() {
 		s1.Stop(true)
 		s2.Stop(true)
-		redisClient().FlushAll(context.Background())
+		rc := redis.NewClient(&redis.Options{Addr: redisAddress})
+		rc.FlushAll(context.Background())
+		_ = rc.Close()
 		logger.Infow("----------------FINISHING TEST----------------", "test", name)
 	}
 }

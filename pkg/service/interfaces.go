@@ -38,7 +38,12 @@ type ObjectStore interface {
 	StoreRoom(ctx context.Context, room *livekit.Room, internal *livekit.RoomInternal) error
 
 	StoreParticipant(ctx context.Context, roomName livekit.RoomName, participant *livekit.ParticipantInfo) error
-	DeleteParticipant(ctx context.Context, roomName livekit.RoomName, identity livekit.ParticipantIdentity) error
+	// RepairParticipant stores participant only if its entry still matches observed. A nil
+	// observation requires an absent entry. A concurrent update wins without an error.
+	RepairParticipant(ctx context.Context, roomName livekit.RoomName, observed, participant *livekit.ParticipantInfo) error
+	// DeleteParticipant deletes the participant's entry while it is still the session sid, so a
+	// session leaving never deletes a newer session of the same identity, on this node or another.
+	DeleteParticipant(ctx context.Context, roomName livekit.RoomName, identity livekit.ParticipantIdentity, sid livekit.ParticipantID) error
 }
 
 //counterfeiter:generate . ServiceStore

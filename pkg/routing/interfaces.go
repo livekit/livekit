@@ -134,7 +134,24 @@ type Router interface {
 
 	GetNodeForRoom(ctx context.Context, roomName livekit.RoomName) (*livekit.Node, error)
 	SetNodeForRoom(ctx context.Context, roomName livekit.RoomName, nodeId livekit.NodeID) error
+	// CompareAndSetNodeForRoom records nodeId for a room whose record is absent or names expected,
+	// and returns the node the record names after.
+	CompareAndSetNodeForRoom(ctx context.Context, roomName livekit.RoomName, expected livekit.NodeID, nodeId livekit.NodeID) (livekit.NodeID, error)
+	// ClearRoomState removes the room's node record when it names this node. When the record
+	// names another node, it is left as it is and ErrRoomNotOnThisNode is returned.
 	ClearRoomState(ctx context.Context, roomName livekit.RoomName) error
+	// ReassertRoomNode records this node for a room it runs, unless the room already has a
+	// record, and returns the node the record names and whether this call recorded it.
+	ReassertRoomNode(ctx context.Context, roomName livekit.RoomName) (livekit.NodeID, bool, error)
+	// TakeOverRoomNode records this node for a room whose record names fromNode, and returns the
+	// node the record names after.
+	TakeOverRoomNode(ctx context.Context, roomName livekit.RoomName, fromNode livekit.NodeID) (livekit.NodeID, error)
+	// ConfirmRoomNode records, for ttl, that this node runs the room its record names it for.
+	ConfirmRoomNode(ctx context.Context, roomName livekit.RoomName, ttl time.Duration) error
+	// ReleaseRoomNode removes this node's confirmation for a room it no longer runs.
+	ReleaseRoomNode(ctx context.Context, roomName livekit.RoomName) error
+	// IsRoomNodeConfirmed reports whether nodeID has confirmed running the room.
+	IsRoomNodeConfirmed(ctx context.Context, roomName livekit.RoomName, nodeID livekit.NodeID) (bool, error)
 
 	GetRegion() string
 
