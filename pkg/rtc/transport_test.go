@@ -1839,3 +1839,34 @@ func TestDataChannelBufferLimitFailsConnection(t *testing.T) {
 	require.ErrorIs(t, tr.sendDataMessage(writer, make([]byte, limits.MaxDataChannelBufferedAmount+1)), ErrDataChannelBufferFull)
 	require.Eventually(t, func() bool { return handler.OnNegotiationFailedCallCount() == 1 }, time.Second, time.Millisecond)
 }
+
+func TestSignalStateCheckTimerDataRace(t *testing.T) {
+	handler := &transportfakes.FakeHandler{}
+	tr, err := NewPCTransport(TransportParams{Config: &WebRTCConfig{}, Handler: handler})
+	require.NoError(t, err)
+	defer tr.Close()
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		<-start
+		for range 200 {
+			tr.setupSignalStateCheckTimer()
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		<-start
+		for range 200 {
+			tr.clearSignalStateCheckTimer()
+		}
+	}()
+
+	close(start)
+	wg.Wait()
+	tr.clearSignalStateCheckTimer()
+}
