@@ -1935,3 +1935,66 @@ func TestSingleNodeDataBlobDisabled(t *testing.T) {
 		})
 	}
 }
+
+// reliable data sent to a participant while its data channel is still opening should arrive once
+// it opens, however long that takes, not only if it opens within the room's data message cache TTL
+func TestReliableDataSentBeforeDataChannelOpenIsDelivered(t *testing.T) {
+	_, finish := setupSingleNodeTest("TestReliableDataSentBeforeDataChannelOpenIsDelivered")
+	defer finish()
+
+	// the subscriber peer connection carries the data channels on this path, it does not
+	// connect until the client handles the server's offer
+	testRTCServicePath := testRTCServicePathv0
+
+	pub := createRTCClient("pub", defaultServerPort, testRTCServicePath, nil)
+	waitUntilConnected(t, pub)
+	defer pub.Stop()
+
+	// held until the data has been sent and has had time to age out of the room's cache
+	releaseOffer := make(chan struct{})
+	sub := createRTCClient("sub", defaultServerPort, testRTCServicePath, &testclient.Options{
+		AutoSubscribe: true,
+		SignalResponseInterceptor: func(msg *livekit.SignalResponse, next testclient.SignalResponseHandler) error {
+			if _, ok := msg.Message.(*livekit.SignalResponse_Offer); ok {
+				go func() {
+					<-releaseOffer
+					_ = next(msg)
+				}()
+				return nil
+			}
+			return next(msg)
+		},
+	})
+	defer sub.Stop()
+
+	var received atomic.Value
+	sub.SetOnDataReceived(func(data []byte, sid string) {
+		received.Store(string(data))
+	})
+
+	testutils.WithTimeout(t, func() string {
+		if len(pub.RemoteParticipants()) != 1 {
+			return "pub did not see sub join"
+		}
+		return ""
+	})
+
+	require.NoError(t, pub.PublishDataPacket(&livekit.DataPacket{
+		Sequence:              1,
+		DestinationIdentities: []string{"sub"},
+		Value: &livekit.DataPacket_User{
+			User: &livekit.UserPacket{Payload: []byte("first")},
+		},
+	}, livekit.DataPacket_RELIABLE))
+
+	time.Sleep(5 * time.Second)
+	close(releaseOffer)
+
+	require.NoError(t, sub.WaitUntilConnected(10*time.Second))
+	testutils.WithTimeout(t, func() string {
+		if got, _ := received.Load().(string); got != "first" {
+			return fmt.Sprintf("sub did not receive the data sent before its data channel opened, got %q", got)
+		}
+		return ""
+	}, 5*time.Second)
+}

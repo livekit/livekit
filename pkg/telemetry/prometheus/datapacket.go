@@ -29,6 +29,8 @@ var (
 
 	promDataPacketStreamDestCount *prometheus.HistogramVec
 	promDataPacketStreamSize      *prometheus.HistogramVec
+
+	promDataPacketDroppedWhileJoining *prometheus.CounterVec
 )
 
 func initDataPacketStats(nodeID string, nodeType livekit.NodeType) {
@@ -47,8 +49,23 @@ func initDataPacketStats(nodeID string, nodeType livekit.NodeType) {
 		Buckets:     []float64{128, 512, 2048, 8192, 32768, 131072, 524288, 2097152, 8388608, 33554432},
 	}, promDataPacketStreamLabels)
 
+	promDataPacketDroppedWhileJoining = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace:   livekitNamespace,
+		Subsystem:   "datapacket",
+		Name:        "dropped_while_joining",
+		Help:        "reliable data messages for a participant whose data channel was not yet open that were not delivered, by reason",
+		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
+	}, []string{"reason"})
+
 	prometheus.MustRegister(promDataPacketStreamDestCount)
 	prometheus.MustRegister(promDataPacketStreamSize)
+	prometheus.MustRegister(promDataPacketDroppedWhileJoining)
+}
+
+func RecordDataPacketDroppedWhileJoining(reason string, n int) {
+	if promDataPacketDroppedWhileJoining != nil {
+		promDataPacketDroppedWhileJoining.WithLabelValues(reason).Add(float64(n))
+	}
 }
 
 func RecordDataPacketStream(h *livekit.DataStream_Header, destCount int) {

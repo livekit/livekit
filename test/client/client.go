@@ -1100,6 +1100,21 @@ func (c *RTCClient) PublishData(data []byte, kind livekit.DataPacket_Kind) error
 	return c.publisher.SendDataMessage(kind, dpData)
 }
 
+// PublishDataPacket sends a data packet as given, for example with a reliable sequence number as
+// the SDKs set it.
+func (c *RTCClient) PublishDataPacket(dp *livekit.DataPacket, kind livekit.DataPacket_Kind) error {
+	if err := c.ensurePublisherConnected(); err != nil {
+		return err
+	}
+
+	dpData, err := proto.Marshal(dp)
+	if err != nil {
+		return err
+	}
+
+	return c.publisher.SendDataMessage(kind, dpData)
+}
+
 func (c *RTCClient) PublishDataUnlabeled(data []byte) error {
 	if err := c.ensurePublisherConnected(); err != nil {
 		return err

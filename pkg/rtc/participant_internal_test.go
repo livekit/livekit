@@ -1587,24 +1587,68 @@ func newParticipantForTest(identity livekit.ParticipantIdentity) *ParticipantImp
 	return newParticipantForTestWithOpts(identity, nil)
 }
 
-func TestUnsequencedReliableDataBufferedWhileJoining(t *testing.T) {
-	// unsequenced reliable data, i. e. room service SendData, arriving before the
-	// reliable data channel is writable should be held and replayed, not dropped
-	t.Run("buffers and replays", func(t *testing.T) {
+func TestReliableDataBufferedWhileJoining(t *testing.T) {
+	// reliable data arriving before the reliable data channel is writable should be held and
+	// replayed, not dropped, whether or not the room's data message cache still has it
+	t.Run("buffers and replays unsequenced", func(t *testing.T) {
 		p := newParticipantForTest("test")
 		require.False(t, p.reliableDataInfo.canWriteReliable)
 
 		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("one"), "", 0))
 		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("two"), "", 0))
 
-		require.Equal(t, [][]byte{[]byte("one"), []byte("two")}, p.reliableDataInfo.joiningUnsequencedMessages)
+		require.Equal(t, []joiningReliableMessage{{data: []byte("one")}, {data: []byte("two")}}, p.reliableDataInfo.joiningMessages)
 		require.Equal(t, 6, p.reliableDataInfo.joiningUnsequencedBytes)
+		require.Zero(t, p.reliableDataInfo.joiningBytes)
 
 		p.replayJoiningReliableMessages()
 
 		require.True(t, p.reliableDataInfo.canWriteReliable)
-		require.Empty(t, p.reliableDataInfo.joiningUnsequencedMessages)
+		require.Empty(t, p.reliableDataInfo.joiningMessages)
 		require.Zero(t, p.reliableDataInfo.joiningUnsequencedBytes)
+	})
+
+	t.Run("buffers sequenced in arrival order", func(t *testing.T) {
+		p := newParticipantForTest("test")
+
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a1"), "PA_a", 1))
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("u"), "", 0))
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("b7"), "PA_b", 7))
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a2"), "PA_a", 2))
+
+		require.Equal(t, []joiningReliableMessage{
+			{data: []byte("a1"), sender: "PA_a", seq: 1},
+			{data: []byte("u")},
+			{data: []byte("b7"), sender: "PA_b", seq: 7},
+			{data: []byte("a2"), sender: "PA_a", seq: 2},
+		}, p.reliableDataInfo.joiningMessages)
+
+		// the room's cache has aged these out
+		p.replayJoiningReliableMessages()
+
+		require.Empty(t, p.reliableDataInfo.joiningMessages)
+		require.Equal(t, map[livekit.ParticipantID]uint32{"PA_a": 2, "PA_b": 7}, p.reliableDataInfo.joiningMessageLastWrittenSeqs)
+		// already written by the replay, so not written again
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a2"), "PA_a", 2))
+	})
+
+	t.Run("cache fills in only ahead of the first held message", func(t *testing.T) {
+		p := newParticipantForTest("test")
+		helper := p.params.ParticipantHelper.(*typesfakes.FakeLocalParticipantHelper)
+		helper.GetCachedReliableDataMessageReturns([]*types.DataMessageCache{
+			{SenderID: "PA_a", Seq: 3, Data: []byte("a3")},
+			{SenderID: "PA_a", Seq: 4, Data: []byte("a4")},
+			{SenderID: "PA_a", Seq: 5, Data: []byte("a5")},
+		})
+		// a migration's backlog starts at 3
+		p.reliableDataInfo.joiningMessageFirstSeqs["PA_a"] = 3
+
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a5"), "PA_a", 5))
+		p.replayJoiningReliableMessages()
+
+		require.Equal(t, 1, helper.GetCachedReliableDataMessageCallCount())
+		require.Equal(t, map[livekit.ParticipantID]uint32{"PA_a": 3}, helper.GetCachedReliableDataMessageArgsForCall(0))
+		require.Equal(t, uint32(5), p.reliableDataInfo.joiningMessageLastWrittenSeqs["PA_a"])
 	})
 
 	t.Run("does not buffer once writable", func(t *testing.T) {
@@ -1613,25 +1657,203 @@ func TestUnsequencedReliableDataBufferedWhileJoining(t *testing.T) {
 
 		// no data channel in test, so the write through fails rather than getting buffered
 		require.Error(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("one"), "", 0))
-		require.Empty(t, p.reliableDataInfo.joiningUnsequencedMessages)
+		require.Error(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("two"), "PA_a", 1))
+		require.Empty(t, p.reliableDataInfo.joiningMessages)
 	})
 
-	t.Run("bounded buffer", func(t *testing.T) {
+	t.Run("bounded buffers", func(t *testing.T) {
 		p := newParticipantForTest("test")
+		budget := newJoiningDataBudget(cMaxJoiningReliableNodeBytes)
+		p.reliableDataInfo.joiningBudget = budget
+		p.reliableDataInfo.joiningUnsequencedBudget = newJoiningDataBudget(cMaxJoiningReliableNodeBytes)
 
-		data := make([]byte, cMaxJoiningUnsequencedReliableBytes)
-		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, data, "", 0))
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, make([]byte, cMaxJoiningReliableBytes), "PA_b", 1))
+		require.Error(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("overflow"), "PA_a", 1))
+		// unsequenced data has its own allowance, apart from the sequenced overflow
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, make([]byte, cMaxJoiningUnsequencedReliableBytes), "", 0))
 		require.Error(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("overflow"), "", 0))
 
-		require.Len(t, p.reliableDataInfo.joiningUnsequencedMessages, 1)
-		require.Equal(t, 1, p.reliableDataInfo.joiningUnsequencedDropped)
+		require.Len(t, p.reliableDataInfo.joiningMessages, 2)
+		// lost, nothing else has it
+		require.Equal(t, 1, budget.droppedCount(joiningDropReasonParticipantLimit))
+		// what the bound dropped can still come from the cache
+		require.Equal(t, uint32(1), p.reliableDataInfo.joiningMessageFirstSeqs["PA_a"])
+		require.Equal(t, joiningRefusedSeqs{joiningSeqRange{first: 1, last: 1, count: 1}, []uint32{1}}, *p.reliableDataInfo.joiningRefusedSeqs["PA_a"])
 	})
 
 	t.Run("lossy is not buffered", func(t *testing.T) {
 		p := newParticipantForTest("test")
 
 		require.Error(t, p.SendDataMessage(livekit.DataPacket_LOSSY, []byte("one"), "", 0))
-		require.Empty(t, p.reliableDataInfo.joiningUnsequencedMessages)
+		require.Empty(t, p.reliableDataInfo.joiningMessages)
+	})
+
+	t.Run("replay writes each message once in order", func(t *testing.T) {
+		p := newParticipantForTest("test")
+		helper := p.params.ParticipantHelper.(*typesfakes.FakeLocalParticipantHelper)
+		// a3 and a4 are a migration's backlog, a6 reached the cache while the replay ran
+		helper.GetCachedReliableDataMessageReturns([]*types.DataMessageCache{
+			{SenderID: "PA_a", Seq: 3, Data: []byte("a3")},
+			{SenderID: "PA_a", Seq: 4, Data: []byte("a4")},
+			{SenderID: "PA_b", Seq: 1, Data: []byte("b1")},
+			{SenderID: "PA_a", Seq: 5, Data: []byte("a5")},
+			{SenderID: "PA_b", Seq: 2, Data: []byte("b2")},
+			{SenderID: "PA_a", Seq: 6, Data: []byte("a6")},
+		})
+		p.reliableDataInfo.joiningMessageFirstSeqs["PA_a"] = 3
+
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("b1"), "PA_b", 1))
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("u"), "", 0))
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a5"), "PA_a", 5))
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("b2"), "PA_b", 2))
+
+		require.Equal(t, []string{"a3", "a4", "b1", "u", "a5", "b2", "a6"}, joiningReplayForTest(p))
+		require.Equal(t, map[livekit.ParticipantID]uint32{"PA_a": 6, "PA_b": 2}, p.reliableDataInfo.joiningMessageLastWrittenSeqs)
+	})
+
+	t.Run("migration state after messages were held", func(t *testing.T) {
+		p := newParticipantForTest("test")
+		helper := p.params.ParticipantHelper.(*typesfakes.FakeLocalParticipantHelper)
+		helper.GetCachedReliableDataMessageReturns([]*types.DataMessageCache{
+			{SenderID: "PA_a", Seq: 3, Data: []byte("a3")},
+		})
+
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a1"), "PA_a", 1))
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a2"), "PA_a", 2))
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("u"), "", 0))
+		// as SetMigrateInfo sets it for a client that has received up to 2
+		p.reliableDataInfo.joiningMessageFirstSeqs["PA_a"] = 3
+
+		require.Equal(t, []string{"a3", "u"}, joiningReplayForTest(p))
+	})
+
+	t.Run("overflow refuses everything after it and the cache fills it in", func(t *testing.T) {
+		p := newParticipantForTest("test")
+		helper := p.params.ParticipantHelper.(*typesfakes.FakeLocalParticipantHelper)
+		filler := make([]byte, cMaxJoiningReliableBytes-50)
+		large := make([]byte, 100)
+		helper.GetCachedReliableDataMessageReturns([]*types.DataMessageCache{
+			{SenderID: "PA_a", Seq: 1, Data: []byte("a1")},
+			{SenderID: "PA_b", Seq: 1, Data: filler},
+			{SenderID: "PA_a", Seq: 2, Data: large},
+			{SenderID: "PA_a", Seq: 3, Data: []byte("a3")},
+		})
+
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a1"), "PA_a", 1))
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, filler, "PA_b", 1))
+		require.Error(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, large, "PA_a", 2))
+		// would fit, but is refused so that the cache can fill in a2 and a3 in order
+		require.Error(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a3"), "PA_a", 3))
+		// unsequenced data has its own allowance, the overflow doesn't refuse it
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("u"), "", 0))
+
+		replayed := joiningReplayForTest(p)
+		require.Equal(t, []string{"a1", fmt.Sprintf("%d bytes", len(filler)), "u", "100 bytes", "a3"}, replayed)
+	})
+}
+
+func TestReliableDataHeldAgainstNodeBudget(t *testing.T) {
+	t.Run("a broadcast is held once for every joiner", func(t *testing.T) {
+		dp := &livekit.DataPacket{
+			ParticipantSid: "PA_s",
+			Sequence:       1,
+			Value:          &livekit.DataPacket_User{User: &livekit.UserPacket{Payload: make([]byte, 1000)}},
+		}
+		marshalled, err := proto.Marshal(dp)
+		require.NoError(t, err)
+
+		// room for one copy, not two
+		budget := newJoiningDataBudget(len(marshalled) * 3 / 2)
+		var joiners []types.LocalParticipant
+		for i := range 3 {
+			p := newParticipantForTest(livekit.ParticipantIdentity(fmt.Sprintf("joiner%d", i)))
+			p.reliableDataInfo.joiningBudget = budget
+			joiners = append(joiners, p)
+		}
+		room := &typesfakes.FakeRoom{}
+		room.GetLocalParticipantsReturns(joiners)
+
+		BroadcastDataPacketForRoom(room, nil, livekit.DataPacket_RELIABLE, dp, logger.GetLogger())
+
+		var held [][]byte
+		for _, op := range joiners {
+			p := op.(*ParticipantImpl)
+			require.Len(t, p.reliableDataInfo.joiningMessages, 1)
+			held = append(held, p.reliableDataInfo.joiningMessages[0].data)
+		}
+		require.Equal(t, marshalled, held[0])
+		require.Same(t, &held[0][0], &held[1][0])
+		require.Same(t, &held[0][0], &held[2][0])
+		require.Equal(t, len(marshalled), budget.heldBytes())
+
+		for _, op := range joiners {
+			op.(*ParticipantImpl).replayJoiningReliableMessages()
+		}
+		require.Zero(t, budget.heldBytes())
+	})
+
+	t.Run("past the budget the cache alone fills in", func(t *testing.T) {
+		budget := newJoiningDataBudget(100)
+		p1 := newParticipantForTest("joiner1")
+		p1.reliableDataInfo.joiningBudget = budget
+		p2 := newParticipantForTest("joiner2")
+		p2.reliableDataInfo.joiningBudget = budget
+		helper := p2.params.ParticipantHelper.(*typesfakes.FakeLocalParticipantHelper)
+		helper.GetCachedReliableDataMessageReturns([]*types.DataMessageCache{
+			{SenderID: "PA_b", Seq: 1, Data: []byte("b1")},
+			{SenderID: "PA_b", Seq: 2, Data: []byte("b2")},
+		})
+
+		require.NoError(t, p1.SendDataMessage(livekit.DataPacket_RELIABLE, make([]byte, 60), "PA_a", 1))
+		require.Error(t, p2.SendDataMessage(livekit.DataPacket_RELIABLE, []byte(strings.Repeat("b", 60)), "PA_b", 1))
+		// would fit, refused to keep the stream in order
+		require.Error(t, p2.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("b2"), "PA_b", 2))
+		require.Empty(t, p2.reliableDataInfo.joiningMessages)
+		require.Equal(t, 60, budget.heldBytes())
+
+		// unsequenced data has a node budget of its own
+		require.NoError(t, p2.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("u"), "", 0))
+
+		require.Equal(t, []string{"u", "b1", "b2"}, joiningReplayForTest(p2))
+
+		p1.replayJoiningReliableMessages()
+		require.Zero(t, budget.heldBytes())
+	})
+
+	t.Run("unsequenced data has a node budget of its own", func(t *testing.T) {
+		budget := newJoiningDataBudget(cMaxJoiningReliableNodeBytes)
+		unsequencedBudget := newJoiningDataBudget(100)
+		p1 := newParticipantForTest("joiner1")
+		p1.reliableDataInfo.joiningUnsequencedBudget = unsequencedBudget
+		p2 := newParticipantForTest("joiner2")
+		p2.reliableDataInfo.joiningBudget = budget
+		p2.reliableDataInfo.joiningUnsequencedBudget = unsequencedBudget
+
+		require.NoError(t, p1.SendDataMessage(livekit.DataPacket_RELIABLE, make([]byte, 60), "", 0))
+		require.Error(t, p2.SendDataMessage(livekit.DataPacket_RELIABLE, make([]byte, 60), "", 0))
+		require.Equal(t, 1, budget.droppedCount(joiningDropReasonNodeLimit))
+		// each server send stands alone, a refusal doesn't hold back the next
+		require.NoError(t, p2.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("u"), "", 0))
+		require.Equal(t, 61, unsequencedBudget.heldBytes())
+
+		p1.replayJoiningReliableMessages()
+		p2.replayJoiningReliableMessages()
+		require.Zero(t, unsequencedBudget.heldBytes())
+	})
+
+	t.Run("close frees what is held and holds nothing more", func(t *testing.T) {
+		budget := newJoiningDataBudget(100)
+		p := newParticipantForTest("joiner")
+		p.reliableDataInfo.joiningBudget = budget
+
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a1"), "PA_a", 1))
+		require.Equal(t, 2, budget.heldBytes())
+
+		require.NoError(t, p.Close(false, types.ParticipantCloseReasonJoinTimeout, false))
+		require.Zero(t, budget.heldBytes())
+
+		require.Error(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a2"), "PA_a", 2))
+		require.Zero(t, budget.heldBytes())
 	})
 
 	t.Run("unlabeled data is not buffered once writable", func(t *testing.T) {
@@ -1641,7 +1863,7 @@ func TestUnsequencedReliableDataBufferedWhileJoining(t *testing.T) {
 
 		// No data channel in this test: delivery is attempted and fails.
 		require.Error(t, p.SendDataMessageUnlabeled([]byte("one"), false, "alice"))
-		require.Empty(t, p.reliableDataInfo.joiningUnsequencedMessages)
+		require.Empty(t, p.reliableDataInfo.joiningMessages)
 	})
 }
 
@@ -1686,6 +1908,223 @@ func TestJoiningReplaySkipsPacketsTheReceiveFilterDenies(t *testing.T) {
 	p.replayJoiningReliableMessages()
 
 	require.Equal(t, uint32(1), p.reliableDataInfo.joiningMessageLastWrittenSeqs[sender])
+}
+
+func TestReliableDataDroppedWhileJoiningIsCounted(t *testing.T) {
+	newJoiner := func() (*ParticipantImpl, *joiningDataBudget, *typesfakes.FakeLocalParticipantHelper) {
+		p := newParticipantForTest("joiner")
+		budget := newJoiningDataBudget(cMaxJoiningReliableNodeBytes)
+		p.reliableDataInfo.joiningBudget = budget
+		return p, budget, p.params.ParticipantHelper.(*typesfakes.FakeLocalParticipantHelper)
+	}
+
+	t.Run("refused and aged out of the cache", func(t *testing.T) {
+		p, budget, helper := newJoiner()
+		// a2 and a3 were refused, a2 has aged out since
+		helper.GetCachedReliableDataMessageReturns([]*types.DataMessageCache{
+			{SenderID: "PA_a", Seq: 3, Data: []byte("a3")},
+		})
+
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a1"), "PA_a", 1))
+		require.Error(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, make([]byte, cMaxJoiningReliableBytes), "PA_a", 2))
+		require.Error(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a3"), "PA_a", 3))
+
+		p.replayJoiningReliableMessages()
+		require.Equal(t, 1, budget.droppedCount(joiningDropReasonCacheAgedOut))
+	})
+
+	t.Run("migration backlog aged out of the cache", func(t *testing.T) {
+		p, budget, helper := newJoiner()
+		// asked for from 3, the cache starts at 5
+		helper.GetCachedReliableDataMessageReturns([]*types.DataMessageCache{
+			{SenderID: "PA_a", Seq: 5, Data: []byte("a5")},
+		})
+		p.reliableDataInfo.joiningMessageFirstSeqs["PA_a"] = 3
+
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a6"), "PA_a", 6))
+
+		require.Equal(t, []string{"a5", "a6"}, joiningReplayForTest(p))
+		p.replayJoiningReliableMessages()
+		require.Equal(t, 2, budget.droppedCount(joiningDropReasonCacheAgedOut))
+	})
+
+	t.Run("refused below the migration state is not counted", func(t *testing.T) {
+		p, budget, helper := newJoiner()
+		// a2 and a3 aged out, a4 is still cached
+		helper.GetCachedReliableDataMessageReturns([]*types.DataMessageCache{
+			{SenderID: "PA_a", Seq: 4, Data: []byte("a4")},
+		})
+
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a1"), "PA_a", 1))
+		require.Error(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, make([]byte, cMaxJoiningReliableBytes), "PA_a", 2))
+		require.Error(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a3"), "PA_a", 3))
+		require.Error(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a4"), "PA_a", 4))
+		// as SetMigrateInfo sets it for a client that has received up to 3
+		p.reliableDataInfo.joiningMessageFirstSeqs["PA_a"] = 4
+
+		require.Equal(t, []string{"a4"}, joiningReplayForTest(p))
+		p.replayJoiningReliableMessages()
+		require.Zero(t, budget.droppedCount(joiningDropReasonCacheAgedOut))
+	})
+
+	t.Run("refused with gaps below the migration state is not counted", func(t *testing.T) {
+		p, budget, _ := newJoiner()
+		// the cache has aged everything out
+
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a1"), "PA_a", 1))
+		require.Error(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, make([]byte, cMaxJoiningReliableBytes), "PA_a", 2))
+		require.Error(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a3"), "PA_a", 3))
+		// a4 to a9 went to other participants
+		require.Error(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a10"), "PA_a", 10))
+		// as SetMigrateInfo sets it for a client that has received up to 3
+		p.reliableDataInfo.joiningMessageFirstSeqs["PA_a"] = 4
+
+		p.replayJoiningReliableMessages()
+		// a10 alone is lost
+		require.Equal(t, 1, budget.droppedCount(joiningDropReasonCacheAgedOut))
+	})
+
+	t.Run("refused past the kept sequence numbers", func(t *testing.T) {
+		p, budget, helper := newJoiner()
+		n := cMaxJoiningRefusedSeqs + 10
+		// every other one went to other participants, the cache still has the last refused one
+		last := uint32(2 + 2*(n-1))
+		helper.GetCachedReliableDataMessageReturns([]*types.DataMessageCache{
+			{SenderID: "PA_a", Seq: last, Data: []byte("last")},
+		})
+
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, make([]byte, cMaxJoiningReliableBytes), "PA_a", 1))
+		for i := 0; i < n; i++ {
+			require.Error(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a"), "PA_a", uint32(2+2*i)))
+		}
+		require.Len(t, p.reliableDataInfo.joiningRefusedSeqs["PA_a"].seqs, cMaxJoiningRefusedSeqs)
+
+		p.replayJoiningReliableMessages()
+		require.Equal(t, n-1, budget.droppedCount(joiningDropReasonCacheAgedOut))
+	})
+
+	// refuses a1 to fill the bound, then kept refused seqs 2, 4, .. up to the participant's
+	// cap, then 10 more contiguous past them
+	refusePastKept := func(t *testing.T, p *ParticipantImpl) (lastKept uint32) {
+		require.Error(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, make([]byte, cMaxJoiningReliableBytes+1), "PA_a", 1))
+		seq := uint32(1)
+		for i := 1; i < cMaxJoiningRefusedSeqs; i++ {
+			seq += 2
+			require.Error(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a"), "PA_a", seq))
+		}
+		lastKept = seq
+		for i := 0; i < 10; i++ {
+			seq++
+			require.Error(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a"), "PA_a", seq))
+		}
+		require.Len(t, p.reliableDataInfo.joiningRefusedSeqs["PA_a"].seqs, cMaxJoiningRefusedSeqs)
+		return lastKept
+	}
+
+	t.Run("migration state among the refused past the kept sequence numbers", func(t *testing.T) {
+		p, budget, helper := newJoiner()
+		lastKept := refusePastKept(t, p)
+		// the client has received up to lastKept+4, the cache still has the last one
+		helper.GetCachedReliableDataMessageReturns([]*types.DataMessageCache{
+			{SenderID: "PA_a", Seq: lastKept + 10, Data: []byte("last")},
+		})
+		p.reliableDataInfo.joiningMessageFirstSeqs["PA_a"] = lastKept + 5
+
+		p.replayJoiningReliableMessages()
+		// lastKept+5 to lastKept+9, the span is exact for contiguous ones
+		require.Equal(t, 5, budget.droppedCount(joiningDropReasonCacheAgedOut))
+	})
+
+	t.Run("cache has a kept sequence number and some past them", func(t *testing.T) {
+		p, budget, helper := newJoiner()
+		lastKept := refusePastKept(t, p)
+		helper.GetCachedReliableDataMessageReturns([]*types.DataMessageCache{
+			{SenderID: "PA_a", Seq: lastKept, Data: []byte("kept")},
+			{SenderID: "PA_a", Seq: lastKept + 1, Data: []byte("past")},
+		})
+
+		p.replayJoiningReliableMessages()
+		require.Equal(t, cMaxJoiningRefusedSeqs+10-2, budget.droppedCount(joiningDropReasonCacheAgedOut))
+	})
+
+	t.Run("kept sequence numbers are bounded across senders", func(t *testing.T) {
+		p, budget, helper := newJoiner()
+		refusePastKept(t, p)
+		// PA_b's refused ones come after the participant's cap, none are kept
+		for seq := uint32(1); seq <= 20; seq++ {
+			require.Error(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("b"), "PA_b", seq))
+		}
+		require.Empty(t, p.reliableDataInfo.joiningRefusedSeqs["PA_b"].seqs)
+		helper.GetCachedReliableDataMessageReturns([]*types.DataMessageCache{
+			{SenderID: "PA_b", Seq: 20, Data: []byte("b20")},
+		})
+		p.reliableDataInfo.joiningMessageFirstSeqs["PA_b"] = 11
+
+		p.replayJoiningReliableMessages()
+		// all of PA_a's, and PA_b's 11 to 19
+		require.Equal(t, cMaxJoiningRefusedSeqs+10+9, budget.droppedCount(joiningDropReasonCacheAgedOut))
+		require.Zero(t, p.reliableDataInfo.joiningRefusedKept)
+	})
+
+	t.Run("replay write fails", func(t *testing.T) {
+		p, budget, _ := newJoiner()
+
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a1"), "PA_a", 1))
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("u"), "", 0))
+
+		// no data channel in test, so the writes fail
+		p.replayJoiningReliableMessages()
+		require.Equal(t, 2, budget.droppedCount(joiningDropReasonReplayWriteFailed))
+	})
+
+	t.Run("never connected", func(t *testing.T) {
+		p, budget, _ := newJoiner()
+
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a1"), "PA_a", 1))
+		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("u"), "", 0))
+		require.Error(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, make([]byte, cMaxJoiningReliableBytes), "PA_a", 2))
+
+		require.NoError(t, p.Close(false, types.ParticipantCloseReasonJoinTimeout, false))
+		require.Equal(t, 3, budget.droppedCount(joiningDropReasonNeverConnected))
+	})
+
+	t.Run("logs are rate limited", func(t *testing.T) {
+		budget := newJoiningDataBudget(cMaxJoiningReliableNodeBytes)
+
+		shouldLog, suppressed := budget.recordDrop(joiningDropReasonCacheAgedOut, 1)
+		require.True(t, shouldLog)
+		require.Zero(t, suppressed)
+		shouldLog, _ = budget.recordDrop(joiningDropReasonCacheAgedOut, 1)
+		require.False(t, shouldLog)
+		// each reason is limited on its own
+		shouldLog, _ = budget.recordDrop(joiningDropReasonNeverConnected, 1)
+		require.True(t, shouldLog)
+
+		budget.lastLoggedAt[joiningDropReasonCacheAgedOut] = time.Now().Add(-joiningDropLogInterval)
+		shouldLog, suppressed = budget.recordDrop(joiningDropReasonCacheAgedOut, 1)
+		require.True(t, shouldLog)
+		require.Equal(t, 1, suppressed)
+		require.Equal(t, 3, budget.droppedCount(joiningDropReasonCacheAgedOut))
+	})
+}
+
+// joiningReplayForTest returns what replayJoiningReliableMessages would write, in order, messages
+// over 16 bytes by their size
+func joiningReplayForTest(p *ParticipantImpl) []string {
+	p.reliableDataInfo.joiningMessageLock.Lock()
+	defer p.reliableDataInfo.joiningMessageLock.Unlock()
+
+	var out []string
+	msgs, _ := p.joiningReplayLocked()
+	for _, data := range msgs {
+		// large ones by size, to keep a failure readable
+		if len(data) > 16 {
+			out = append(out, fmt.Sprintf("%d bytes", len(data)))
+		} else {
+			out = append(out, string(data))
+		}
+	}
+	return out
 }
 
 func TestMigratingInParticipantWaitsForReconnectResponse(t *testing.T) {
@@ -2267,16 +2706,16 @@ func TestPerformRpcForwardedResponseTimeout(t *testing.T) {
 			}, make(chan string, 1), errorCh)
 
 			// the reliable channel is not writable yet, so the request is held for when it opens
-			var held [][]byte
+			var held []joiningReliableMessage
 			require.Eventually(t, func() bool {
 				p.reliableDataInfo.joiningMessageLock.Lock()
 				defer p.reliableDataInfo.joiningMessageLock.Unlock()
-				held = slices.Clone(p.reliableDataInfo.joiningUnsequencedMessages)
+				held = slices.Clone(p.reliableDataInfo.joiningMessages)
 				return len(held) == 1
 			}, time.Second, time.Millisecond)
 
 			dp := &livekit.DataPacket{}
-			require.NoError(t, proto.Unmarshal(held[0], dp))
+			require.NoError(t, proto.Unmarshal(held[0].data, dp))
 			require.Equal(t, c.expected, dp.GetRpcRequest().GetResponseTimeoutMs())
 		})
 	}
@@ -2352,9 +2791,9 @@ func TestParticipantUnsequencedMessagesDoNotFillServerJoinQueue(t *testing.T) {
 	p := newParticipantForTest("joining")
 	defer p.Close(false, types.ParticipantCloseReasonNone, false)
 	require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, make([]byte, cMaxJoiningUnsequencedReliableBytes), "publisher", 0))
-	require.Empty(t, p.reliableDataInfo.joiningUnsequencedMessages)
+	require.Empty(t, p.reliableDataInfo.joiningMessages)
 	require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("server"), "", 0))
-	require.Len(t, p.reliableDataInfo.joiningUnsequencedMessages, 1)
+	require.Len(t, p.reliableDataInfo.joiningMessages, 1)
 }
 
 func TestUnlabeledParticipantMessagesDoNotFillServerJoinQueue(t *testing.T) {
@@ -2370,15 +2809,17 @@ func TestUnlabeledParticipantMessagesDoNotFillServerJoinQueue(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newParticipantForTest("joining")
 			defer p.Close(false, types.ParticipantCloseReasonNone, false)
+			p.reliableDataInfo.joiningBudget = newJoiningDataBudget(cMaxJoiningReliableBytes)
 			room := &typesfakes.FakeRoom{}
 			room.GetLocalParticipantsReturns([]types.LocalParticipant{p})
 			BroadcastDataMessageForRoomFrom(room, tc.sourceID, tc.identity, make([]byte, 60000), logger.GetLogger())
 
-			require.Empty(t, p.reliableDataInfo.joiningUnsequencedMessages)
+			require.Empty(t, p.reliableDataInfo.joiningMessages)
 			require.Zero(t, p.reliableDataInfo.joiningUnsequencedBytes)
 			require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, make([]byte, cMaxJoiningUnsequencedReliableBytes), "", 0))
-			require.Len(t, p.reliableDataInfo.joiningUnsequencedMessages, 1)
-			require.Zero(t, p.reliableDataInfo.joiningUnsequencedDropped)
+			require.Len(t, p.reliableDataInfo.joiningMessages, 1)
+			require.Zero(t, p.reliableDataInfo.joiningBudget.droppedCount(joiningDropReasonParticipantLimit))
+			require.Zero(t, p.reliableDataInfo.joiningBudget.droppedCount(joiningDropReasonNodeLimit))
 		})
 	}
 }

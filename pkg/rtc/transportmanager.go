@@ -386,16 +386,28 @@ func (t *TransportManager) RemoveSubscribedTrack(subTrack types.SubscribedTrack)
 }
 
 func (t *TransportManager) SendDataMessage(kind livekit.DataPacket_Kind, data []byte) error {
+	return t.sendDataMessage(kind, data, t.notifyDataSendError)
+}
+
+func (t *TransportManager) sendDataMessage(kind livekit.DataPacket_Kind, data []byte, onDataSendError func(error)) error {
 	// downstream data is sent via primary peer connection
-	return t.handleSendDataResult(t.getTransport(true).SendDataMessage(kind, data), kind.String(), len(data))
+	return t.handleSendDataResult(t.getTransport(true).SendDataMessage(kind, data), kind.String(), len(data), onDataSendError)
 }
 
 func (t *TransportManager) SendDataMessageUnlabeled(data []byte) error {
 	// downstream data is sent via primary peer connection
-	return t.handleSendDataResult(t.getTransport(true).SendDataMessageUnlabeled(data), "unlabeled", len(data))
+	return t.handleSendDataResult(t.getTransport(true).SendDataMessageUnlabeled(data), "unlabeled", len(data), t.notifyDataSendError)
 }
 
-func (t *TransportManager) handleSendDataResult(err error, kind string, size int) error {
+func (t *TransportManager) notifyDataSendError(err error) {
+	if t.params.SubscriberAsPrimary {
+		t.params.SubscriberHandler.OnDataSendError(err)
+	} else {
+		t.params.PublisherHandler.OnDataSendError(err)
+	}
+}
+
+func (t *TransportManager) handleSendDataResult(err error, kind string, size int, onDataSendError func(error)) error {
 	if err != nil {
 		if !utils.ErrorIsOneOf(
 			err,
@@ -429,11 +441,7 @@ func (t *TransportManager) handleSendDataResult(err error, kind string, size int
 			}
 		}
 		if utils.ErrorIsOneOf(err, sctp.ErrStreamClosed, io.ErrClosedPipe) {
-			if t.params.SubscriberAsPrimary {
-				t.params.SubscriberHandler.OnDataSendError(err)
-			} else {
-				t.params.PublisherHandler.OnDataSendError(err)
-			}
+			onDataSendError(err)
 		}
 	} else {
 		t.params.DataChannelStats.AddBytes(uint64(size), true)

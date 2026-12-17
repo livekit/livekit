@@ -91,9 +91,15 @@ const (
 	cMaxPendingQueuedTracks = 3
 	cMaxReleasedTracks      = 32
 
-	// unsequenced reliable data (server API sends) cannot be recovered from the
-	// data message cache, so it is held here until the reliable data channel is writable
+	// reliable data forwarded to a participant is held here until its reliable data channel
+	// is writable, the room's data message cache keeps a message only for dataMessageCacheTTL
+	cMaxJoiningReliableBytes = 1_000_000
+	// unsequenced reliable data (server API sends) cannot be recovered from the cache, so it has
+	// an allowance of its own, apart from the sequenced data's bound and overflow
 	cMaxJoiningUnsequencedReliableBytes = 100_000
+	// sequence numbers kept per participant, across its senders, of the messages refused past
+	// the bound, to count those the cache cannot fill in, past it the count is bounded by their span
+	cMaxJoiningRefusedSeqs = 1024
 
 	PingIntervalSeconds = 5
 	PingTimeoutSeconds  = 15
@@ -162,17 +168,99 @@ func (p participantUpdateInfo) String() string {
 	return fmt.Sprintf("identity: %s, version: %d, state: %s, updatedAt: %s", p.identity, p.version, p.state.String(), p.updatedAt.String())
 }
 
+type joiningReliableMessage struct {
+	data   []byte
+	sender livekit.ParticipantID // empty for unsequenced data
+	seq    uint32
+}
+
+// sequence numbers of a sender's messages, first and last inclusive
+type joiningSeqRange struct {
+	first, last uint32
+	count       int
+}
+
+func (r *joiningSeqRange) add(seq uint32) {
+	if r.count == 0 {
+		r.first = seq
+	}
+	r.last = seq
+	r.count++
+}
+
+func (r joiningSeqRange) contains(seq uint32) bool {
+	return r.count != 0 && seq >= r.first && seq <= r.last
+}
+
+// a sender's refused messages: their span and count, and the sequence numbers of the first of
+// them, which can be sparse as the sender's messages to others take sequence numbers in between
+type joiningRefusedSeqs struct {
+	joiningSeqRange
+	seqs []uint32
+}
+
+// add counts seq and keeps it, up to cMaxJoiningRefusedSeqs
+func (r *joiningRefusedSeqs) add(seq uint32) {
+	r.joiningSeqRange.add(seq)
+	if len(r.seqs) < cMaxJoiningRefusedSeqs {
+		r.seqs = append(r.seqs, seq)
+	}
+}
+
+// addUnkept counts seq without keeping it, once the participant keeps no more, every later one
+// of the sender is past the kept ones
+func (r *joiningRefusedSeqs) addUnkept(seq uint32) {
+	r.joiningSeqRange.add(seq)
+}
+
+// lost returns how many of the refused messages from firstSeq on the cache did not recover
+func (r *joiningRefusedSeqs) lost(firstSeq uint32, recovered map[uint32]struct{}) int {
+	lost := 0
+	var lastKept uint32
+	for _, seq := range r.seqs {
+		lastKept = max(lastKept, seq)
+		if _, ok := recovered[seq]; seq >= firstSeq && !ok {
+			lost++
+		}
+	}
+	if untracked := r.count - len(r.seqs); untracked > 0 {
+		// the ones not kept are past the kept ones, at most this many of them are from firstSeq on
+		from := max(lastKept+1, firstSeq)
+		n := min(untracked, max(int(r.last)-int(from)+1, 0))
+		for seq := range recovered {
+			if seq >= from && seq <= r.last {
+				n--
+			}
+		}
+		lost += max(n, 0)
+	}
+	return lost
+}
+
 type reliableDataInfo struct {
 	joiningMessageLock            sync.Mutex
 	joiningMessageFirstSeqs       map[livekit.ParticipantID]uint32
 	joiningMessageLastWrittenSeqs map[livekit.ParticipantID]uint32
-	joiningUnsequencedMessages    [][]byte
-	joiningUnsequencedBytes       int
-	joiningUnsequencedDropped     int
+	joiningMessages               []joiningReliableMessage
+	joiningBytes                  int
 	lastPubReliableSeq            atomic.Uint32
 	stopReliableByMigrateOut      atomic.Bool
 	canWriteReliable              bool
 	migrateInPubDataCache         atomic.Pointer[MigrationDataCache]
+
+	// once a message is refused, every later one is too until the replay, so that what is held
+	// is a prefix of each sender's stream and the cache can only fill in after it
+	joiningOverflowed     bool
+	joiningOverflowReason string
+	joiningRefusedSeqs    map[livekit.ParticipantID]*joiningRefusedSeqs
+	// refused sequence numbers kept across the senders, at most cMaxJoiningRefusedSeqs
+	joiningRefusedKept int
+	// shared by the node's participants, held messages are counted against it as well
+	joiningBudget *joiningDataBudget
+	// unsequenced data's own allowance, per participant and across the node
+	joiningUnsequencedBytes  int
+	joiningUnsequencedBudget *joiningDataBudget
+	joiningClosed            bool
 }
 
 // ---------------------------------------------------------------
@@ -419,6 +507,9 @@ func NewParticipant(params ParticipantParams) (*ParticipantImpl, error) {
 		reliableDataInfo: reliableDataInfo{
 			joiningMessageFirstSeqs:       make(map[livekit.ParticipantID]uint32),
 			joiningMessageLastWrittenSeqs: make(map[livekit.ParticipantID]uint32),
+			joiningRefusedSeqs:            make(map[livekit.ParticipantID]*joiningRefusedSeqs),
+			joiningBudget:                 nodeJoiningDataBudget,
+			joiningUnsequencedBudget:      nodeJoiningUnsequencedDataBudget,
 		},
 		rpcPendingAcks:                make(map[string]*utils.DataChannelRpcPendingAckHandler),
 		rpcPendingResponses:           make(map[string]*utils.DataChannelRpcPendingResponseHandler),
@@ -1754,6 +1845,8 @@ func (p *ParticipantImpl) Close(sendLeave bool, reason types.ParticipantCloseRea
 	}
 	p.rpcPendingResponses = make(map[string]*utils.DataChannelRpcPendingResponseHandler)
 	p.rpcLock.Unlock()
+
+	p.closeJoiningData()
 
 	p.updateState(livekit.ParticipantInfo_DISCONNECTED)
 	close(p.disconnected)
@@ -4601,48 +4694,94 @@ func (p *ParticipantImpl) SendDataMessage(kind livekit.DataPacket_Kind, data []b
 		return p.TransportManager.SendDataMessage(kind, data)
 	}
 
-	if sender == "" || seq == 0 {
-		// Unsequenced reliable data, i. e. not published by a participant, room service
-		// SendData for example. Such a message cannot be recovered by
-		// replayJoiningReliableMessages as the data message cache is keyed on
-		// sender/sequence number, so hold on to the message itself here till the
-		// reliable data channel is writable.
-		p.reliableDataInfo.joiningMessageLock.Lock()
-		if !p.reliableDataInfo.canWriteReliable {
-			if sender != "" {
-				// Only server API messages use the unsequenced join hold queue.
-				p.reliableDataInfo.joiningMessageLock.Unlock()
-				return nil
+	// Hold on to the message itself till the reliable data channel is writable. The data
+	// message cache replayed by replayJoiningReliableMessages keeps a message only for
+	// dataMessageCacheTTL, which a participant still connecting can outlast.
+	p.reliableDataInfo.joiningMessageLock.Lock()
+	if !p.reliableDataInfo.canWriteReliable {
+		if sender != "" && seq == 0 {
+			// Only server messages may consume the unsequenced join budget.
+			p.reliableDataInfo.joiningMessageLock.Unlock()
+			return nil
+		}
+		if p.reliableDataInfo.joiningClosed {
+			p.reliableDataInfo.joiningMessageLock.Unlock()
+			return ErrDataChannelUnavailable
+		}
+		if sender == "" {
+			reason := ""
+			switch {
+			case p.reliableDataInfo.joiningUnsequencedBytes+len(data) > cMaxJoiningUnsequencedReliableBytes:
+				reason = joiningDropReasonParticipantLimit
+			case !p.reliableDataInfo.joiningUnsequencedBudget.acquire(data):
+				reason = joiningDropReasonNodeLimit
 			}
-			if p.reliableDataInfo.joiningUnsequencedBytes+len(data) > cMaxJoiningUnsequencedReliableBytes {
-				p.reliableDataInfo.joiningUnsequencedDropped++
+			if reason != "" {
+				// lost, nothing else has it
+				p.recordJoiningDropLocked(reason, 1, nil)
 				p.reliableDataInfo.joiningMessageLock.Unlock()
 				return ErrDataChannelUnavailable
 			}
 
-			p.reliableDataInfo.joiningUnsequencedMessages = append(
-				p.reliableDataInfo.joiningUnsequencedMessages,
-				slices.Clone(data),
+			p.reliableDataInfo.joiningMessages = append(
+				p.reliableDataInfo.joiningMessages,
+				joiningReliableMessage{data: data},
 			)
 			p.reliableDataInfo.joiningUnsequencedBytes += len(data)
 			p.reliableDataInfo.joiningMessageLock.Unlock()
 			return nil
 		}
+
+		// what is refused can still come from the cache, which is asked for each sender's messages from here on
+		if _, ok := p.reliableDataInfo.joiningMessageFirstSeqs[sender]; !ok {
+			p.reliableDataInfo.joiningMessageFirstSeqs[sender] = seq
+		}
+		// past the node's budget, the cache alone can fill in sequenced data, as it did before
+		// messages were held
+		if !p.reliableDataInfo.joiningOverflowed {
+			switch {
+			case p.reliableDataInfo.joiningBytes+len(data) > cMaxJoiningReliableBytes:
+				p.reliableDataInfo.joiningOverflowReason = joiningDropReasonParticipantLimit
+			case !p.reliableDataInfo.joiningBudget.acquire(data):
+				p.reliableDataInfo.joiningOverflowReason = joiningDropReasonNodeLimit
+			}
+			p.reliableDataInfo.joiningOverflowed = p.reliableDataInfo.joiningOverflowReason != ""
+		}
+		if p.reliableDataInfo.joiningOverflowed {
+			// counted at the replay, if the cache no longer has it
+			refused := p.reliableDataInfo.joiningRefusedSeqs[sender]
+			if refused == nil {
+				refused = &joiningRefusedSeqs{}
+				p.reliableDataInfo.joiningRefusedSeqs[sender] = refused
+			}
+			if p.reliableDataInfo.joiningRefusedKept < cMaxJoiningRefusedSeqs {
+				refused.add(seq)
+				p.reliableDataInfo.joiningRefusedKept++
+			} else {
+				refused.addUnkept(seq)
+			}
+			p.reliableDataInfo.joiningMessageLock.Unlock()
+			return ErrDataChannelUnavailable
+		}
+
+		p.reliableDataInfo.joiningMessages = append(
+			p.reliableDataInfo.joiningMessages,
+			// not copied, the callers marshal data for this send and do not change it after, a
+			// broadcast passes every participant the same buffer
+			joiningReliableMessage{data: data, sender: sender, seq: seq},
+		)
+		p.reliableDataInfo.joiningBytes += len(data)
+		p.reliableDataInfo.joiningMessageLock.Unlock()
+		return nil
+	}
+
+	if sender == "" || seq == 0 {
 		p.reliableDataInfo.joiningMessageLock.Unlock()
 
 		if p.State() != livekit.ParticipantInfo_ACTIVE {
 			return ErrDataChannelUnavailable
 		}
 		return p.TransportManager.SendDataMessage(kind, data)
-	}
-
-	p.reliableDataInfo.joiningMessageLock.Lock()
-	if !p.reliableDataInfo.canWriteReliable {
-		if _, ok := p.reliableDataInfo.joiningMessageFirstSeqs[sender]; !ok {
-			p.reliableDataInfo.joiningMessageFirstSeqs[sender] = seq
-		}
-		p.reliableDataInfo.joiningMessageLock.Unlock()
-		return nil
 	}
 
 	lastWrittenSeq, ok := p.reliableDataInfo.joiningMessageLastWrittenSeqs[sender]
@@ -4754,6 +4893,79 @@ func (p *ParticipantImpl) setupEnabledCodecs(publishEnabledCodecs []*livekit.Cod
 
 func (p *ParticipantImpl) replayJoiningReliableMessages() {
 	p.reliableDataInfo.joiningMessageLock.Lock()
+	msgs, agedOut := p.joiningReplayLocked()
+	p.recordJoiningDropLocked(joiningDropReasonCacheAgedOut, agedOut, nil)
+
+	// A closed channel can trigger a synchronous reconnect. Close needs joiningMessageLock
+	// too, so finish the ordered replay and release its buffers before notifying the handler.
+	var channelErr error
+	recordChannelError := func(err error) {
+		if channelErr == nil {
+			channelErr = err
+		}
+	}
+	var numFailed int
+	var firstErr error
+	for _, data := range msgs {
+		if err := p.TransportManager.sendDataMessage(livekit.DataPacket_RELIABLE, data, recordChannelError); err != nil {
+			if numFailed == 0 {
+				firstErr = err
+			}
+			numFailed++
+		}
+	}
+	p.recordJoiningDropLocked(joiningDropReasonReplayWriteFailed, numFailed, firstErr, "numReplayed", len(msgs))
+
+	p.releaseJoiningMessagesLocked()
+	p.reliableDataInfo.joiningOverflowed = false
+	p.reliableDataInfo.joiningOverflowReason = ""
+	p.reliableDataInfo.joiningRefusedSeqs = make(map[livekit.ParticipantID]*joiningRefusedSeqs)
+	p.reliableDataInfo.joiningRefusedKept = 0
+
+	p.reliableDataInfo.joiningMessageFirstSeqs = make(map[livekit.ParticipantID]uint32)
+	p.reliableDataInfo.canWriteReliable = true
+	p.reliableDataInfo.joiningMessageLock.Unlock()
+
+	if channelErr != nil && !p.IsClosed() {
+		p.TransportManager.notifyDataSendError(channelErr)
+	}
+}
+
+// A participant's grants may have changed since the packet was queued.
+// Apply the same receive policy to both copies of a sequenced packet.
+func (p *ParticipantImpl) canReplayJoiningPacket(data []byte) bool {
+	if p.params.ReceiveFilter == nil {
+		return true
+	}
+	var dp livekit.DataPacket
+	return proto.Unmarshal(data, &dp) == nil && p.CanReceiveDataPacket(&dp)
+}
+
+// joiningReplayLocked returns what the replay writes, in order, and records it as written: for each
+// sender, the room cache's messages from before the held ones (a migration's backlog), then the held
+// messages in arrival order, then the cache's messages from after the held ones, which covers what
+// was refused once the hold overflowed. It also returns how many messages the cache no longer had.
+func (p *ParticipantImpl) joiningReplayLocked() ([][]byte, int) {
+	// a migrating participant's receive state can come in after messages were held, it already
+	// has what is below the first sequence number asked for
+	hasAlready := func(msg joiningReliableMessage) bool {
+		firstSeq, ok := p.reliableDataInfo.joiningMessageFirstSeqs[msg.sender]
+		return msg.sender != "" && ok && msg.seq < firstSeq
+	}
+
+	held := make(map[livekit.ParticipantID]joiningSeqRange)
+	for _, msg := range p.reliableDataInfo.joiningMessages {
+		if msg.sender != "" && !hasAlready(msg) {
+			r := held[msg.sender]
+			r.add(msg.seq)
+			held[msg.sender] = r
+		}
+	}
+
+	var before, after [][]byte
+	// the first sequence number the cache had ahead of each sender's held messages
+	firstBefore := make(map[livekit.ParticipantID]uint32)
+	recovered := make(map[livekit.ParticipantID]map[uint32]struct{})
 	for _, msgCache := range p.helper().GetCachedReliableDataMessage(p.reliableDataInfo.joiningMessageFirstSeqs) {
 		// same destination match as BroadcastDataPacketForRoom: identity or SID
 		if (len(msgCache.DestIdentities) != 0 || len(msgCache.DestSIDs) != 0) &&
@@ -4761,36 +4973,114 @@ func (p *ParticipantImpl) replayJoiningReliableMessages() {
 			!slices.Contains(msgCache.DestSIDs, p.ID()) {
 			continue
 		}
-		if p.params.ReceiveFilter != nil {
-			var dp livekit.DataPacket
-			if err := proto.Unmarshal(msgCache.Data, &dp); err != nil || !p.CanReceiveDataPacket(&dp) {
+		if !p.canReplayJoiningPacket(msgCache.Data) {
+			continue
+		}
+		r, isHeld := held[msgCache.SenderID]
+		refused, isRefused := p.reliableDataInfo.joiningRefusedSeqs[msgCache.SenderID]
+		switch {
+		case r.contains(msgCache.Seq):
+			// held, written from the queue
+			continue
+		case isHeld && msgCache.Seq < r.first, !isHeld && !isRefused:
+			if first, ok := firstBefore[msgCache.SenderID]; !ok || msgCache.Seq < first {
+				firstBefore[msgCache.SenderID] = msgCache.Seq
+			}
+			before = append(before, msgCache.Data)
+		default:
+			if isRefused && refused.contains(msgCache.Seq) {
+				if recovered[msgCache.SenderID] == nil {
+					recovered[msgCache.SenderID] = make(map[uint32]struct{})
+				}
+				recovered[msgCache.SenderID][msgCache.Seq] = struct{}{}
+			}
+			after = append(after, msgCache.Data)
+		}
+		p.updateJoiningLastWrittenSeqLocked(msgCache.SenderID, msgCache.Seq)
+	}
+
+	agedOut := 0
+	for sender, refused := range p.reliableDataInfo.joiningRefusedSeqs {
+		// a migrating participant already has what is below the first sequence number asked for
+		agedOut += refused.lost(p.reliableDataInfo.joiningMessageFirstSeqs[sender], recovered[sender])
+	}
+	// a migration's backlog: sequence numbers from the first one asked for up to the first one
+	// there is, an upper bound as some of them can be for other participants
+	for sender, firstSeq := range p.reliableDataInfo.joiningMessageFirstSeqs {
+		first, ok := firstBefore[sender]
+		if r, isHeld := held[sender]; isHeld && (!ok || r.first < first) {
+			first, ok = r.first, true
+		}
+		if ok && first > firstSeq {
+			agedOut += int(first - firstSeq)
+		}
+	}
+
+	msgs := make([][]byte, 0, len(before)+len(p.reliableDataInfo.joiningMessages)+len(after))
+	msgs = append(msgs, before...)
+	for _, msg := range p.reliableDataInfo.joiningMessages {
+		if hasAlready(msg) {
+			continue
+		}
+		if msg.sender != "" {
+			if !p.canReplayJoiningPacket(msg.data) {
 				continue
 			}
+			p.updateJoiningLastWrittenSeqLocked(msg.sender, msg.seq)
 		}
-		if lastSeq, ok := p.reliableDataInfo.joiningMessageLastWrittenSeqs[msgCache.SenderID]; !ok || lastSeq < msgCache.Seq {
-			p.reliableDataInfo.joiningMessageLastWrittenSeqs[msgCache.SenderID] = msgCache.Seq
+		msgs = append(msgs, msg.data)
+	}
+	return append(msgs, after...), agedOut
+}
+
+func (p *ParticipantImpl) releaseJoiningMessagesLocked() {
+	for _, msg := range p.reliableDataInfo.joiningMessages {
+		if msg.sender == "" {
+			p.reliableDataInfo.joiningUnsequencedBudget.release(msg.data)
+		} else {
+			p.reliableDataInfo.joiningBudget.release(msg.data)
 		}
-
-		p.TransportManager.SendDataMessage(livekit.DataPacket_RELIABLE, msgCache.Data)
 	}
+	p.reliableDataInfo.joiningMessages = nil
+	p.reliableDataInfo.joiningBytes = 0
+	p.reliableDataInfo.joiningUnsequencedBytes = 0
+}
 
-	for _, msg := range p.reliableDataInfo.joiningUnsequencedMessages {
-		p.TransportManager.SendDataMessage(livekit.DataPacket_RELIABLE, msg)
+// closeJoiningData frees what is held for a participant whose data channel never opened, and
+// holds nothing more
+func (p *ParticipantImpl) closeJoiningData() {
+	p.reliableDataInfo.joiningMessageLock.Lock()
+	defer p.reliableDataInfo.joiningMessageLock.Unlock()
+
+	p.reliableDataInfo.joiningClosed = true
+	if !p.reliableDataInfo.canWriteReliable {
+		lost := len(p.reliableDataInfo.joiningMessages)
+		for _, refused := range p.reliableDataInfo.joiningRefusedSeqs {
+			lost += refused.count
+		}
+		p.recordJoiningDropLocked(joiningDropReasonNeverConnected, lost, nil)
 	}
-	if p.reliableDataInfo.joiningUnsequencedDropped != 0 {
+	p.releaseJoiningMessagesLocked()
+	clear(p.reliableDataInfo.joiningRefusedSeqs)
+	p.reliableDataInfo.joiningRefusedKept = 0
+}
+
+func (p *ParticipantImpl) recordJoiningDropLocked(reason string, n int, err error, keysAndValues ...any) {
+	if n <= 0 {
+		return
+	}
+	if shouldLog, suppressed := p.reliableDataInfo.joiningBudget.recordDrop(reason, n); shouldLog {
 		p.params.Logger.Warnw(
-			"dropped unsequenced reliable data messages while joining", nil,
-			"numDropped", p.reliableDataInfo.joiningUnsequencedDropped,
-			"numReplayed", len(p.reliableDataInfo.joiningUnsequencedMessages),
+			"dropped reliable data messages for a joining participant", err,
+			append([]any{"reason", reason, "numDropped", n, "logsSuppressed", suppressed}, keysAndValues...)...,
 		)
 	}
-	p.reliableDataInfo.joiningUnsequencedMessages = nil
-	p.reliableDataInfo.joiningUnsequencedBytes = 0
-	p.reliableDataInfo.joiningUnsequencedDropped = 0
+}
 
-	p.reliableDataInfo.joiningMessageFirstSeqs = make(map[livekit.ParticipantID]uint32)
-	p.reliableDataInfo.canWriteReliable = true
-	p.reliableDataInfo.joiningMessageLock.Unlock()
+func (p *ParticipantImpl) updateJoiningLastWrittenSeqLocked(sender livekit.ParticipantID, seq uint32) {
+	if lastSeq, ok := p.reliableDataInfo.joiningMessageLastWrittenSeqs[sender]; !ok || lastSeq < seq {
+		p.reliableDataInfo.joiningMessageLastWrittenSeqs[sender] = seq
+	}
 }
 
 func (p *ParticipantImpl) GetEnabledPublishCodecs() []*livekit.Codec {
