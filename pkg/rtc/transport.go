@@ -311,6 +311,7 @@ type PCTransport struct {
 	restartAtNextOffer        bool
 	negotiationState          transport.NegotiationState
 	negotiateCounter          atomic.Int32
+	signalStateCheckTimerMu   sync.Mutex
 	signalStateCheckTimer     *time.Timer
 	currentOfferIceCredential string // ice user:pwd, for publish side ice restart checking
 	// parsed form kept so that a remote description is parsed once per negotiation
@@ -2745,6 +2746,12 @@ func (t *PCTransport) filterCandidatesParsed(
 }
 
 func (t *PCTransport) clearSignalStateCheckTimer() {
+	t.signalStateCheckTimerMu.Lock()
+	defer t.signalStateCheckTimerMu.Unlock()
+	t.clearSignalStateCheckTimerLocked()
+}
+
+func (t *PCTransport) clearSignalStateCheckTimerLocked() {
 	if t.signalStateCheckTimer != nil {
 		t.signalStateCheckTimer.Stop()
 		t.signalStateCheckTimer = nil
@@ -2752,7 +2759,9 @@ func (t *PCTransport) clearSignalStateCheckTimer() {
 }
 
 func (t *PCTransport) setupSignalStateCheckTimer() {
-	t.clearSignalStateCheckTimer()
+	t.signalStateCheckTimerMu.Lock()
+	defer t.signalStateCheckTimerMu.Unlock()
+	t.clearSignalStateCheckTimerLocked()
 
 	negotiateVersion := t.negotiateCounter.Inc()
 	t.signalStateCheckTimer = time.AfterFunc(negotiationFailedTimeout, func() {
