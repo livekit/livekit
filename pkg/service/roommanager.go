@@ -25,6 +25,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -1171,9 +1172,10 @@ func (r *RoomManager) iceServersForParticipant(apiKey string, roomName livekit.R
 				credential = s.Credential
 			}
 
+			host := strings.Trim(s.Host, "[]")
 			is := &livekit.ICEServer{
 				Urls: []string{
-					fmt.Sprintf("%s:%s:%d?transport=%s", scheme, s.Host, s.Port, transport),
+					fmt.Sprintf("%s:%s?transport=%s", scheme, net.JoinHostPort(host, strconv.Itoa(s.Port)), transport),
 				},
 				Username:   username,
 				Credential: credential,
