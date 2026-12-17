@@ -69,6 +69,41 @@ func TestTrackInfo(t *testing.T) {
 	require.Equal(t, ti.Simulcast, outInfo.Simulcast)
 }
 
+func TestIsNewerDLRR(t *testing.T) {
+	// LRR is the middle 32 bits of an NTP timestamp: 16 bits of seconds, 16 bits of fraction
+	const second = uint32(1 << 16)
+
+	tests := []struct {
+		name    string
+		lrr     uint32
+		lastLRR uint32
+		newer   bool
+	}{
+		{name: "remote has not received a report yet", lrr: 0, lastLRR: 0, newer: false},
+		{name: "no report, after an earlier one", lrr: 0, lastLRR: 100 * second, newer: false},
+		{name: "first report", lrr: 100 * second, lastLRR: 0, newer: true},
+		{name: "first report in upper half of range", lrr: 50000 * second, lastLRR: 0, newer: true},
+		{name: "next report", lrr: 101 * second, lastLRR: 100 * second, newer: true},
+		{name: "duplicate report", lrr: 100 * second, lastLRR: 100 * second, newer: false},
+		{name: "older report", lrr: 99 * second, lastLRR: 100 * second, newer: false},
+		{name: "next report after wrap around", lrr: second / 2, lastLRR: 65535 * second, newer: true},
+		{name: "older report from before wrap around", lrr: 65535 * second, lastLRR: second / 2, newer: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.newer, isNewerDLRR(test.lrr, test.lastLRR))
+		})
+	}
+
+	// reports sent once a second keep getting accepted across a wrap around
+	lastLRR := uint32(0)
+	for i := uint32(0); i < 10; i++ {
+		lrr := (65530+i)*second + second/2
+		require.True(t, isNewerDLRR(lrr, lastLRR), "report %d, lrr: 0x%x, lastLRR: 0x%x", i, lrr, lastLRR)
+		lastLRR = lrr
+	}
+}
+
 func TestGetQualityForDimension(t *testing.T) {
 	t.Run("landscape source", func(t *testing.T) {
 		mt := NewMediaTrack(MediaTrackParams{
