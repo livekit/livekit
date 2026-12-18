@@ -246,7 +246,7 @@ func (r refInfo) MarshalLogObject(e zapcore.ObjectEncoder) error {
 // -------------------------------------------------------------------
 
 type Forwarder struct {
-	lock                           sync.RWMutex
+	lock                           sync.Mutex
 	mime                           mime.MimeType
 	clockRate                      uint32
 	kind                           webrtc.RTPCodecType
@@ -370,8 +370,8 @@ func (f *Forwarder) MaybeExpireAcquireGrace() bool {
 // (MaybeExpireAcquireGrace may still fire), or layers are selected with the dependency descriptor,
 // which can lose the lock on the packet path (key frame mismatch, broken frame chain).
 func (f *Forwarder) NeedsPeriodicSyncCheck() bool {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	if f.acquireDeadline != 0 {
 		return true
@@ -529,8 +529,8 @@ func (f *Forwarder) setUnfilteredTemporal() {
 }
 
 func (f *Forwarder) GetState() *livekit.RTPForwarderState {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	if !f.started {
 		return nil
@@ -644,8 +644,8 @@ func (f *Forwarder) Mute(muted bool, isSubscribeMutable bool) bool {
 }
 
 func (f *Forwarder) IsMuted() bool {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	return f.muted
 }
@@ -669,15 +669,15 @@ func (f *Forwarder) PubMute(pubMuted bool) bool {
 }
 
 func (f *Forwarder) IsPubMuted() bool {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	return f.pubMuted
 }
 
 func (f *Forwarder) IsAnyMuted() bool {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	return f.muted || f.pubMuted
 }
@@ -754,29 +754,29 @@ func (f *Forwarder) SetMaxTemporalLayer(temporalLayer int32) (bool, buffer.Video
 }
 
 func (f *Forwarder) MaxLayer() buffer.VideoLayer {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	return f.vls.GetMax()
 }
 
 func (f *Forwarder) CurrentLayer() buffer.VideoLayer {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	return f.vls.GetCurrent()
 }
 
 func (f *Forwarder) TargetLayer() buffer.VideoLayer {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	return f.vls.GetTarget()
 }
 
 func (f *Forwarder) GetMaxSubscribedSpatial() int32 {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	layer := buffer.InvalidLayerSpatial // covers muted case
 	if !f.muted {
@@ -873,8 +873,8 @@ func (f *Forwarder) SetRefSenderReport(layer int32, srData *livekit.RTCPSenderRe
 }
 
 func (f *Forwarder) GetSenderReportParams() (int32, bool, uint64, *livekit.RTCPSenderReportState) {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	refLayer, currentLayerSpatial := f.getRefLayer()
 	if refLayer == buffer.InvalidLayerSpatial ||
@@ -891,29 +891,29 @@ func (f *Forwarder) isDeficientLocked() bool {
 }
 
 func (f *Forwarder) IsDeficient() bool {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	return f.isDeficientLocked()
 }
 
 func (f *Forwarder) PauseReason() VideoPauseReason {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	return f.lastAllocation.PauseReason
 }
 
 func (f *Forwarder) BandwidthRequested(brs Bitrates) int64 {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	return getBandwidthNeeded(brs, f.vls.GetTarget(), f.lastAllocation.BandwidthRequested)
 }
 
 func (f *Forwarder) DistanceToDesired(availableLayers []int32, brs Bitrates) float64 {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	return getDistanceToDesired(
 		f.muted,
@@ -927,8 +927,8 @@ func (f *Forwarder) DistanceToDesired(availableLayers []int32, brs Bitrates) flo
 }
 
 func (f *Forwarder) GetOptimalBandwidthNeeded(brs Bitrates) int64 {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	return getOptimalBandwidthNeeded(f.muted, f.pubMuted, f.vls.GetMaxSeen().Spatial, brs, f.vls.GetMax())
 }
@@ -1801,8 +1801,8 @@ func (f *Forwarder) resyncLocked() {
 }
 
 func (f *Forwarder) CheckSync() (bool, int32) {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	return f.vls.CheckSync()
 }
@@ -1836,8 +1836,8 @@ func (f *Forwarder) ForceLayerForTest(layer buffer.VideoLayer) {
 }
 
 func (f *Forwarder) FilterRTX(nacks []uint16) (filtered []uint16, disallowedLayers [buffer.DefaultMaxLayerSpatial + 1]bool) {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	if !FlagFilterRTX {
 		filtered = nacks
@@ -2513,8 +2513,8 @@ func (f *Forwarder) GetPadding(frameEndNeeded bool) ([]byte, error) {
 }
 
 func (f *Forwarder) RTPMungerDebugInfo() map[string]any {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	return f.rtpMunger.DebugInfo()
 }
