@@ -346,7 +346,14 @@ func TestMediaTrackReceiverRevokeDisallowedSubscribers(t *testing.T) {
 		require.Nil(t, buildAllowedSubscriberSet(0, above))
 		require.Nil(t, buildAllowedSubscriberSet(1, above))
 		require.Nil(t, buildAllowedSubscriberSet(2, newTestAllowedSubscriberIdentities(allowedSubscribersMapThreshold)))
-		require.NotNil(t, buildAllowedSubscriberSet(2, above))
+		set := buildAllowedSubscriberSet(2, above)
+		require.NotNil(t, set)
+		for _, id := range above {
+			_, ok := set[id]
+			require.True(t, ok)
+		}
+		releaseAllowedSubscriberSet(set)
+		require.Empty(t, set, "released set must be cleared before returning to pool")
 
 		mtr := newTestMediaTrackReceiverWithSubscribers(10, true)
 		atThreshold := append(newTestAllowedSubscriberIdentities(allowedSubscribersMapThreshold-1), "sub_0000")

@@ -333,6 +333,7 @@ func (d *DataTrack) RevokeDisallowedSubscribers(allowedSubscriberIdentities []li
 	}
 
 	allowedSet := buildAllowedSubscriberSet(len(d.subscribedTracks), allowedSubscriberIdentities)
+	defer releaseAllowedSubscriberSet(allowedSet)
 
 	var disallowed map[livekit.ParticipantID]livekit.ParticipantIdentity
 	for subID, subscribedTrack := range d.subscribedTracks {

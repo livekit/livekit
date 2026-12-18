@@ -2438,18 +2438,34 @@ func IsParticipantExemptFromTrackPermissionsRestrictions(p types.LocalParticipan
 // allowedSubscribersMapThreshold balances one-time map allocation against repeated slices.Contains scans.
 const allowedSubscribersMapThreshold = 8
 
-// buildAllowedSubscriberSet materializes allowed subscriber identities into an O(1) lookup set
+var allowedSubscriberSetPool = sync.Pool{
+	New: func() any {
+		return make(map[livekit.ParticipantIdentity]struct{}, allowedSubscribersMapThreshold*2)
+	},
+}
+
+// buildAllowedSubscriberSet materializes allowed subscriber identities into a pooled O(1) lookup set
 // when prebuilding avoids O(N*M) linear scans, or returns nil otherwise.
 func buildAllowedSubscriberSet(numSubscribers int, allowed []livekit.ParticipantIdentity) map[livekit.ParticipantIdentity]struct{} {
 	if numSubscribers <= 1 || len(allowed) <= allowedSubscribersMapThreshold {
 		return nil
 	}
 
-	set := make(map[livekit.ParticipantIdentity]struct{}, len(allowed))
+	set := allowedSubscriberSetPool.Get().(map[livekit.ParticipantIdentity]struct{})
 	for _, identity := range allowed {
 		set[identity] = struct{}{}
 	}
 	return set
+}
+
+const maxPooledAllowedSubscriberSetSize = 4096
+
+func releaseAllowedSubscriberSet(set map[livekit.ParticipantIdentity]struct{}) {
+	if set == nil || len(set) > maxPooledAllowedSubscriberSetSize {
+		return
+	}
+	clear(set)
+	allowedSubscriberSetPool.Put(set)
 }
 
 // isSubscriberAllowed checks identity against allowedSet when built, falling back to slices.Contains otherwise.

@@ -619,28 +619,19 @@ func (t *MediaTrackReceiver) removeAllSubscribersForMime(mime mime.MimeType, isE
 }
 
 func (t *MediaTrackReceiver) RevokeDisallowedSubscribers(allowedSubscriberIdentities []livekit.ParticipantIdentity) []livekit.ParticipantIdentity {
-	subTracks := t.MediaTrackSubscriptions.getAllSubscribedTracks()
-	if len(subTracks) == 0 {
+	disallowed := t.MediaTrackSubscriptions.getDisallowedSubscribers(allowedSubscriberIdentities)
+	if len(disallowed) == 0 {
 		return nil
 	}
 
-	allowedSet := buildAllowedSubscriberSet(len(subTracks), allowedSubscriberIdentities)
-
-	var revokedSubscriberIdentities []livekit.ParticipantIdentity
-	for _, subTrack := range subTracks {
-		if IsParticipantExemptFromTrackPermissionsRestrictions(subTrack.Subscriber()) {
-			continue
-		}
-
-		subIdentity := subTrack.SubscriberIdentity()
-		if !isSubscriberAllowed(allowedSubscriberIdentities, allowedSet, subIdentity) {
-			t.params.Logger.Infow("revoking subscription",
-				"subscriber", subIdentity,
-				"subscriberID", subTrack.SubscriberID(),
-			)
-			t.RemoveSubscriber(subTrack.SubscriberID(), false)
-			revokedSubscriberIdentities = append(revokedSubscriberIdentities, subIdentity)
-		}
+	revokedSubscriberIdentities := make([]livekit.ParticipantIdentity, 0, len(disallowed))
+	for subID, subIdentity := range disallowed {
+		t.params.Logger.Infow("revoking subscription",
+			"subscriber", subIdentity,
+			"subscriberID", subID,
+		)
+		t.RemoveSubscriber(subID, false)
+		revokedSubscriberIdentities = append(revokedSubscriberIdentities, subIdentity)
 	}
 
 	return revokedSubscriberIdentities

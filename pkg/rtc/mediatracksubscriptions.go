@@ -353,6 +353,35 @@ func (t *MediaTrackSubscriptions) getSubscribedTrack(subscriberID livekit.Partic
 	return t.subscribedTracks[subscriberID]
 }
 
+func (t *MediaTrackSubscriptions) getDisallowedSubscribers(allowedSubscriberIdentities []livekit.ParticipantIdentity) map[livekit.ParticipantID]livekit.ParticipantIdentity {
+	t.subscribedTracksMu.RLock()
+	defer t.subscribedTracksMu.RUnlock()
+
+	if len(t.subscribedTracks) == 0 {
+		return nil
+	}
+
+	allowedSet := buildAllowedSubscriberSet(len(t.subscribedTracks), allowedSubscriberIdentities)
+	defer releaseAllowedSubscriberSet(allowedSet)
+
+	var disallowed map[livekit.ParticipantID]livekit.ParticipantIdentity
+	for subID, subTrack := range t.subscribedTracks {
+		if IsParticipantExemptFromTrackPermissionsRestrictions(subTrack.Subscriber()) {
+			continue
+		}
+
+		subIdentity := subTrack.SubscriberIdentity()
+		if !isSubscriberAllowed(allowedSubscriberIdentities, allowedSet, subIdentity) {
+			if disallowed == nil {
+				disallowed = make(map[livekit.ParticipantID]livekit.ParticipantIdentity)
+			}
+			disallowed[subID] = subIdentity
+		}
+	}
+
+	return disallowed
+}
+
 func (t *MediaTrackSubscriptions) getAllSubscribedTracks() []types.SubscribedTrack {
 	t.subscribedTracksMu.RLock()
 	defer t.subscribedTracksMu.RUnlock()
