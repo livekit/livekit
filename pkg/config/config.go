@@ -387,6 +387,9 @@ type SignalRelayConfig struct {
 	MaxRetryInterval time.Duration `yaml:"max_retry_interval,omitempty"`
 	StreamBufferSize int           `yaml:"stream_buffer_size,omitempty"`
 	ConnectAttempts  int           `yaml:"connect_attempts,omitempty"`
+	// WaitOnShutdown keeps a stopping node running until the signaling WebSockets it holds have
+	// closed, including those it relays to rooms on other nodes.
+	WaitOnShutdown bool `yaml:"wait_on_shutdown,omitempty"`
 }
 
 // RegionConfig lists available regions and their latitude/longitude, so the selector would prefer

@@ -738,6 +738,14 @@ func drainMessageSource(source routing.MessageSource, timeout time.Duration, wri
 	}
 }
 
+// HasConnections reports whether any signaling WebSocket is open on this node, including those
+// relayed to rooms on other nodes.
+func (s *RTCService) HasConnections() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.connections) > 0
+}
+
 func (s *RTCService) DrainConnections(interval time.Duration, force bool) {
 	s.mu.Lock()
 	conns := maps.Clone(s.connections)
