@@ -318,6 +318,9 @@ keys:
 #   max_retry_interval: 5s
 #   # number of messages to buffer before dropping
 #   stream_buffer_size: 1000
+#   # on shutdown, also wait until the signaling connections this node holds have closed,
+#   # including those relayed to rooms on other nodes. a second signal still forces exit
+#   wait_on_shutdown: false
 
 # PSRPC
 # since v1.5.1, a more reliable, psrpc based internal rpc
