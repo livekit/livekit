@@ -597,6 +597,33 @@ func TestNegotiationFailed(t *testing.T) {
 	transportA.Close()
 }
 
+func TestFilterRedundantRTCPCandidates(t *testing.T) {
+	transport, err := NewPCTransport(TransportParams{
+		Config:  &WebRTCConfig{},
+		Handler: &transportfakes.FakeHandler{},
+	})
+	require.NoError(t, err)
+	t.Cleanup(transport.Close)
+
+	const session = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+	const header = session + "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+	const data = session + "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"
+	const mux = "a=rtcp-mux\r\n"
+	const rtp = "a=candidate:1 1 udp 2124414975 192.0.2.1 5000 typ host\r\n"
+	const rtcp = "a=candidate:1 2 udp 2124414975 192.0.2.1 5000 typ host\r\n"
+	const end = "a=end-of-candidates\r\n"
+	answer := webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: header + mux + rtp + rtcp + end}
+	require.Equal(t, header+mux+rtp+end, transport.filterCandidates(answer, false, true).SDP)
+	require.Equal(t, answer.SDP, transport.filterCandidates(answer, false, false).SDP)
+
+	answer.SDP = data + rtp + rtcp + end
+	require.Equal(t, data+rtp+end, transport.filterCandidates(answer, false, true).SDP)
+	require.Equal(t, answer.SDP, transport.filterCandidates(answer, false, false).SDP)
+
+	answer.SDP = header + rtp + rtcp + end
+	require.Equal(t, answer.SDP, transport.filterCandidates(answer, false, true).SDP)
+}
+
 func TestFilteringCandidates(t *testing.T) {
 	params := TransportParams{
 		Config: &WebRTCConfig{},
@@ -629,7 +656,14 @@ func TestFilteringCandidates(t *testing.T) {
 	// should not filter out UDP candidates if TCP is not preferred
 	offer = *transport.pc.LocalDescription()
 	filteredOffer := transport.filterCandidates(offer, false, true)
-	require.EqualValues(t, offer.SDP, filteredOffer.SDP)
+	var expected []string
+	for _, line := range strings.Split(offer.SDP, "\r\n") {
+		if strings.HasPrefix(line, "a=candidate:") && strings.Fields(line)[1] == "2" {
+			continue
+		}
+		expected = append(expected, line)
+	}
+	require.Equal(t, strings.Join(expected, "\r\n"), filteredOffer.SDP)
 
 	parsed, err := offer.Unmarshal()
 	require.NoError(t, err)
@@ -711,7 +745,7 @@ func TestFilteringCandidates(t *testing.T) {
 	require.NoError(t, err)
 	udp, tcp = getNumTransportTypeCandidates(parsed)
 	require.Zero(t, udp)
-	require.Equal(t, 2, tcp)
+	require.Equal(t, 1, tcp)
 
 	transport.Close()
 }

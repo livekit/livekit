@@ -2700,7 +2700,7 @@ func (t *PCTransport) filterCandidatesParsed(
 		}
 	}
 
-	filterAttributes := func(attrs []sdp.Attribute) []sdp.Attribute {
+	filterAttributes := func(attrs []sdp.Attribute, omitRTCP bool) []sdp.Attribute {
 		filteredAttrs := make([]sdp.Attribute, 0, len(attrs))
 		for _, a := range attrs {
 			if a.IsICECandidate() {
@@ -2710,8 +2710,10 @@ func (t *PCTransport) filterCandidatesParsed(
 					filteredAttrs = append(filteredAttrs, a)
 					continue
 				}
+				// Pion emits both components even when there is no separate RTCP transport.
 				excluded :=
-					(preferTCP && !c.NetworkType().IsTCP()) ||
+					(isLocal && omitRTCP && c.Component() == uint16(webrtc.ICEComponentRTCP)) ||
+						(preferTCP && !c.NetworkType().IsTCP()) ||
 						(t.params.ExcludeIPv6LocalCandidates && isLocal && c.NetworkType().IsIPv6()) ||
 						(!t.params.Config.UseMDNS && types.IsICECandidateMDNS(c))
 				if !excluded {
@@ -2731,9 +2733,10 @@ func (t *PCTransport) filterCandidatesParsed(
 		return filteredAttrs
 	}
 
-	parsed.Attributes = filterAttributes(parsed.Attributes)
+	parsed.Attributes = filterAttributes(parsed.Attributes, false)
 	for _, m := range parsed.MediaDescriptions {
-		m.Attributes = filterAttributes(m.Attributes)
+		_, rtcpMux := m.Attribute(sdp.AttrKeyRTCPMux)
+		m.Attributes = filterAttributes(m.Attributes, rtcpMux || m.MediaName.Media == "application")
 	}
 
 	bytes, err := parsed.Marshal()
