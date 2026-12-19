@@ -17,15 +17,18 @@ package service_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/rpc"
 	"github.com/livekit/protocol/utils"
 	"github.com/livekit/protocol/utils/guid"
 	"github.com/livekit/psrpc"
 	"github.com/stretchr/testify/require"
 	"github.com/twitchtv/twirp"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/livekit/livekit-server/pkg/service"
 )
@@ -296,6 +299,68 @@ func TestCreateSIPParticipantSourceCallUnsupported(t *testing.T) {
 		code, _ := psrpc.GetErrorCode(err)
 		require.Equal(t, psrpc.Unimplemented, code)
 	})
+}
+
+// deadlineSIPClient records the context deadline and the request timeout CreateSIPParticipant is called with.
+type deadlineSIPClient struct {
+	rpc.SIPClient
+	deadline       time.Time
+	requestTimeout time.Duration
+}
+
+func (c *deadlineSIPClient) CreateSIPParticipant(ctx context.Context, _ string, req *rpc.InternalCreateSIPParticipantRequest, opts ...psrpc.RequestOption) (*rpc.InternalCreateSIPParticipantResponse, error) {
+	c.deadline, _ = ctx.Deadline()
+	var o psrpc.RequestOpts
+	for _, opt := range opts {
+		opt(&o)
+	}
+	c.requestTimeout = o.Timeout
+	return &rpc.InternalCreateSIPParticipantResponse{SipCallId: req.SipCallId}, nil
+}
+
+// The SIP node dials with the request's deadline, so the deadline and the request timeout
+// must cover the ringing timeout.
+func TestCreateSIPParticipantDeadlineCoversRingingTimeout(t *testing.T) {
+	cases := []struct {
+		name              string
+		waitUntilAnswered bool
+		ringingTimeout    *durationpb.Duration
+		expected          time.Duration
+	}{
+		{name: "no wait", expected: 30 * time.Second},
+		{name: "no wait ignores ringing timeout", ringingTimeout: durationpb.New(120 * time.Second), expected: 30 * time.Second},
+		{name: "wait", waitUntilAnswered: true, expected: 80 * time.Second},
+		{name: "wait with short ringing timeout", waitUntilAnswered: true, ringingTimeout: durationpb.New(20 * time.Second), expected: 80 * time.Second},
+		{name: "wait with negative ringing timeout", waitUntilAnswered: true, ringingTimeout: durationpb.New(-120 * time.Second), expected: 80 * time.Second},
+		{name: "wait with long ringing timeout", waitUntilAnswered: true, ringingTimeout: durationpb.New(120 * time.Second), expected: 150 * time.Second},
+		// the SIP node ends any call after 24 hours
+		{name: "wait with ringing timeout over a day", waitUntilAnswered: true, ringingTimeout: durationpb.New(48 * time.Hour), expected: 24*time.Hour + 30*time.Second},
+		// AsDuration saturates this at the largest time.Duration, which must not overflow
+		{name: "wait with largest ringing timeout", waitUntilAnswered: true, ringingTimeout: &durationpb.Duration{Seconds: 315576000000}, expected: 24*time.Hour + 30*time.Second},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			client := &deadlineSIPClient{}
+			// the trunk is inline, so the store is never read
+			s := service.NewSIPService(nil, "", nil, client, struct{ service.SIPStore }{}, nil, nil)
+			ctx := service.WithGrants(context.Background(), &auth.ClaimGrants{SIP: &auth.SIPGrant{Call: true}}, "")
+			req := &livekit.CreateSIPParticipantRequest{
+				Trunk:             &livekit.SIPOutboundConfig{Hostname: "sip.example.com"},
+				SipNumber:         "+15550001000",
+				SipCallTo:         "+15550002000",
+				RoomName:          "room",
+				WaitUntilAnswered: c.waitUntilAnswered,
+				RingingTimeout:    c.ringingTimeout,
+			}
+
+			start := time.Now()
+			_, err := s.CreateSIPParticipant(ctx, req)
+			require.NoError(t, err)
+			require.False(t, client.deadline.IsZero())
+			require.WithinRange(t, client.deadline, start.Add(c.expected), time.Now().Add(c.expected))
+			require.Equal(t, c.expected, client.requestTimeout)
+		})
+	}
 }
 
 func TestSIPOutboundTrunkUpdateValidation(t *testing.T) {
