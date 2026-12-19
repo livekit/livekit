@@ -265,7 +265,7 @@ func (r *RoomManager) deleteRoom(ctx context.Context, room *rtc.Room, roomName l
 }
 
 // claimRoomNode records this node as the host of the room when no node is recorded. It fails with
-// ErrRoomOnAnotherNode when another node holds the room, so that the caller retries and is routed
+// routing.ErrRoomOnAnotherNode when another node holds the room, so that the caller retries and is routed
 // there, instead of this node hosting a second copy of the room.
 func (r *RoomManager) claimRoomNode(ctx context.Context, roomName livekit.RoomName) error {
 	hostID, err := r.router.ClaimNodeForRoom(ctx, roomName, r.currentNode.NodeID())
@@ -274,7 +274,7 @@ func (r *RoomManager) claimRoomNode(ctx context.Context, roomName livekit.RoomNa
 	}
 	// a router that keeps no room-to-node map answers with no node
 	if hostID != "" && hostID != r.currentNode.NodeID() {
-		return ErrRoomOnAnotherNode
+		return routing.ErrRoomOnAnotherNode
 	}
 	return nil
 }

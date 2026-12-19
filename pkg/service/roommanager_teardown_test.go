@@ -317,7 +317,7 @@ func TestCreateRoomFailsWhenAnotherNodeHoldsTheRoom(t *testing.T) {
 
 	entries.set(name, "other-node")
 	_, err := rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: string(name)})
-	require.ErrorIs(t, err, service.ErrRoomOnAnotherNode)
+	require.ErrorIs(t, err, routing.ErrRoomOnAnotherNode)
 
 	id, ok := entries.get(name)
 	require.True(t, ok)
