@@ -42,6 +42,15 @@ const (
 
 var _ Router = (*RedisRouter)(nil)
 
+// claimNodeForRoomScript sets the node of a room only if the room has none, and returns the node the
+// room has afterwards.
+var claimNodeForRoomScript = redis.NewScript(`
+if redis.call("hsetnx", KEYS[1], ARGV[1], ARGV[2]) == 1 then
+	return ARGV[2]
+end
+return redis.call("hget", KEYS[1], ARGV[1])
+`)
+
 // RedisRouter uses Redis pub/sub to route signaling messages across different nodes
 // It relies on the RTC node to be the primary driver of the participant connection.
 // Because
@@ -111,6 +120,14 @@ func (r *RedisRouter) GetNodeForRoom(_ context.Context, roomName livekit.RoomNam
 
 func (r *RedisRouter) SetNodeForRoom(_ context.Context, roomName livekit.RoomName, nodeID livekit.NodeID) error {
 	return r.rc.HSet(r.ctx, NodeRoomKey, string(roomName), string(nodeID)).Err()
+}
+
+func (r *RedisRouter) ClaimNodeForRoom(_ context.Context, roomName livekit.RoomName, nodeID livekit.NodeID) (livekit.NodeID, error) {
+	holder, err := claimNodeForRoomScript.Run(r.ctx, r.rc, []string{NodeRoomKey}, string(roomName), string(nodeID)).Text()
+	if err != nil {
+		return "", errors.Wrap(err, "could not claim node for room")
+	}
+	return livekit.NodeID(holder), nil
 }
 
 func (r *RedisRouter) ClearRoomState(_ context.Context, roomName livekit.RoomName) error {

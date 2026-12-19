@@ -246,6 +246,15 @@ func (n *nodeEntries) backRouter(onClear func(livekit.RoomName)) func(*routingfa
 			n.set(name, id)
 			return nil
 		}
+		router.ClaimNodeForRoomStub = func(_ context.Context, name livekit.RoomName, id livekit.NodeID) (livekit.NodeID, error) {
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			if held, ok := n.entries[name]; ok {
+				return held, nil
+			}
+			n.entries[name] = id
+			return id, nil
+		}
 		router.ClearRoomStateStub = func(_ context.Context, name livekit.RoomName) error {
 			if onClear != nil {
 				onClear(name)
@@ -296,9 +305,10 @@ func TestCreateRoomRestoresNodeEntryClearedByTeardown(t *testing.T) {
 	require.Equal(t, created.Sid, stored.Sid)
 }
 
-// TestCreateRoomKeepsExistingNodeEntry checks that creating a room does not move a node entry that
-// another node already holds.
-func TestCreateRoomKeepsExistingNodeEntry(t *testing.T) {
+// TestCreateRoomFailsWhenAnotherNodeHoldsTheRoom checks that a node does not host a room that
+// another node holds, and that it leaves nothing behind: a retry that finds a stored room would take
+// it for an existing one and skip what a new room starts.
+func TestCreateRoomFailsWhenAnotherNodeHoldsTheRoom(t *testing.T) {
 	store := &teardownStore{LocalStore: service.NewLocalStore()}
 	entries := newNodeEntries()
 	rm := newTeardownRoomManager(t, store, entries.backRouter(nil))
@@ -307,11 +317,22 @@ func TestCreateRoomKeepsExistingNodeEntry(t *testing.T) {
 
 	entries.set(name, "other-node")
 	_, err := rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: string(name)})
-	require.NoError(t, err)
+	require.ErrorIs(t, err, service.ErrRoomOnAnotherNode)
 
 	id, ok := entries.get(name)
 	require.True(t, ok)
-	require.Equal(t, livekit.NodeID("other-node"), id)
+	require.Equal(t, livekit.NodeID("other-node"), id, "the entry of the other node was overwritten")
+	_, _, err = store.LoadRoom(ctx, name, false)
+	require.ErrorIs(t, err, service.ErrRoomNotFound, "a failed create stored the room")
+
+	// once the other node no longer holds the room, a retry creates it
+	entries.mu.Lock()
+	delete(entries.entries, name)
+	entries.mu.Unlock()
+	_, err = rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: string(name)})
+	require.NoError(t, err)
+	_, ok = entries.get(name)
+	require.True(t, ok)
 }
 
 // TestTeardownClearsNodeEntryAfterStoreDelete checks that a teardown removes the room from the store

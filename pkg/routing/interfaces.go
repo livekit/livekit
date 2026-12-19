@@ -134,6 +134,10 @@ type Router interface {
 
 	GetNodeForRoom(ctx context.Context, roomName livekit.RoomName) (*livekit.Node, error)
 	SetNodeForRoom(ctx context.Context, roomName livekit.RoomName, nodeId livekit.NodeID) error
+	// ClaimNodeForRoom records nodeId as the node of the room if the room has none, in one step, and
+	// returns the node recorded for the room afterwards. That is nodeId if the claim succeeded, or the
+	// node that holds the room otherwise.
+	ClaimNodeForRoom(ctx context.Context, roomName livekit.RoomName, nodeId livekit.NodeID) (livekit.NodeID, error)
 	ClearRoomState(ctx context.Context, roomName livekit.RoomName) error
 
 	GetRegion() string

@@ -264,17 +264,19 @@ func (r *RoomManager) deleteRoom(ctx context.Context, room *rtc.Room, roomName l
 	return err
 }
 
-// ensureRoomNode records this node as the host of the room when no node is recorded, and leaves an
-// existing entry alone.
-func (r *RoomManager) ensureRoomNode(ctx context.Context, roomName livekit.RoomName) error {
-	_, err := r.router.GetNodeForRoom(ctx, roomName)
-	if err == nil {
-		return nil
-	}
-	if !errors.Is(err, routing.ErrNotFound) {
+// claimRoomNode records this node as the host of the room when no node is recorded. It fails with
+// ErrRoomOnAnotherNode when another node holds the room, so that the caller retries and is routed
+// there, instead of this node hosting a second copy of the room.
+func (r *RoomManager) claimRoomNode(ctx context.Context, roomName livekit.RoomName) error {
+	hostID, err := r.router.ClaimNodeForRoom(ctx, roomName, r.currentNode.NodeID())
+	if err != nil {
 		return err
 	}
-	return r.router.SetNodeForRoom(ctx, roomName, r.currentNode.NodeID())
+	// a router that keeps no room-to-node map answers with no node
+	if hostID != "" && hostID != r.currentNode.NodeID() {
+		return ErrRoomOnAnotherNode
+	}
+	return nil
 }
 
 func (r *RoomManager) CloseIdleRooms() {
@@ -775,18 +777,19 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 
 	lastSeenRoom := r.currentRoom(roomName)
 
+	// A create that waited for a teardown was routed to this node before the teardown cleared the
+	// node entry, so the entry is gone now. Without it, a later join of this room would pick a node
+	// again, and could pick another one. This comes before the room is stored, so that a failure
+	// leaves nothing behind that a retry would take for an existing room.
+	if err := r.claimRoomNode(ctx, roomName); err != nil {
+		return nil, err
+	}
+
 	// create new room, get details first
 	// createRoom is reassigned to the request with the room preset applied, so that a room
 	// composite egress from the preset, which RoomInternal has no field for, is started
 	ri, internal, createRoom, created, err := r.roomAllocator.CreateRoom(ctx, createRoom, true)
 	if err != nil {
-		return nil, err
-	}
-
-	// A create that waited for a teardown was routed to this node before the teardown cleared the
-	// node entry, so the entry is gone now. Without it, a later join of this room would pick a node
-	// again, and could pick another one.
-	if err := r.ensureRoomNode(ctx, roomName); err != nil {
 		return nil, err
 	}
 
