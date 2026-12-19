@@ -284,7 +284,7 @@ func (s *RoomService) RemoveParticipant(ctx context.Context, req *livekit.RoomPa
 		}
 	}
 	RecordResponse(ctx, res)
-	return res, err
+	return res, participantRPCError(ctx, err)
 }
 
 func (s *RoomService) removeParticipant(ctx context.Context, req *livekit.RoomParticipantIdentity) (*livekit.RemoveParticipantResponse, error) {
@@ -297,8 +297,7 @@ func (s *RoomService) removeParticipant(ctx context.Context, req *livekit.RoomPa
 		}
 	}
 
-	res, err := s.participantClient.RemoveParticipant(ctx, s.topicFormatter.ParticipantTopic(ctx, livekit.RoomName(req.Room), livekit.ParticipantIdentity(req.Identity)), req)
-	return res, participantRPCError(ctx, err)
+	return s.participantClient.RemoveParticipant(ctx, s.topicFormatter.ParticipantTopic(ctx, livekit.RoomName(req.Room), livekit.ParticipantIdentity(req.Identity)), req)
 }
 
 // the error may have crossed psrpc, which keeps only its message
