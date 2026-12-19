@@ -183,9 +183,6 @@ func (s *RoomService) DeleteRoom(ctx context.Context, req *livekit.DeleteRoomReq
 		return nil, err
 	}
 
-	if os, ok := s.roomStore.(OSSServiceStore); ok {
-		err = os.DeleteRoom(ctx, livekit.RoomName(req.Room))
-	}
 	res := &livekit.DeleteRoomResponse{}
 	RecordResponse(ctx, room)
 	return res, err
