@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/livekit/mediatransportutil/pkg/rtcconfig"
+	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/rpc"
 	"github.com/livekit/protocol/utils"
@@ -31,6 +32,7 @@ import (
 	"github.com/livekit/livekit-server/pkg/routing"
 	"github.com/livekit/livekit-server/pkg/routing/routingfakes"
 	"github.com/livekit/livekit-server/pkg/rtc"
+	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/service"
 	"github.com/livekit/livekit-server/pkg/telemetry/telemetryfakes"
 )
@@ -66,6 +68,11 @@ func (f *fakeEgressLauncher) roomCompositeRoomNames() []string {
 }
 
 func newTestRoomManager(t *testing.T, conf *config.Config, egressLauncher rtc.EgressLauncher) *service.RoomManager {
+	rm, _ := newTestRoomManagerWithStore(t, conf, egressLauncher)
+	return rm
+}
+
+func newTestRoomManagerWithStore(t *testing.T, conf *config.Config, egressLauncher rtc.EgressLauncher) (*service.RoomManager, *service.LocalStore) {
 	// no fixed RTC ports, so that the test does not bind the defaults
 	conf.RTC.TCPPort = 0
 	conf.RTC.UDPPort = rtcconfig.PortRange{}
@@ -96,7 +103,7 @@ func newTestRoomManager(t *testing.T, conf *config.Config, egressLauncher rtc.Eg
 	)
 	require.NoError(t, err)
 	t.Cleanup(rm.Stop)
-	return rm
+	return rm, store
 }
 
 func TestRoomCompositeEgressOnCreateRoom(t *testing.T) {
@@ -189,6 +196,54 @@ func TestStartSessionConnectLimits(t *testing.T) {
 			require.ErrorIs(t, err, tc.Err)
 		})
 	}
+}
+
+// TestStartSessionStoresCurrentParticipantCount checks that the room ListRooms reads
+// has the participant count as of the join or leave that just happened, not the
+// ProtoProxy snapshot that refreshes at most every roomUpdateInterval.
+func TestStartSessionStoresCurrentParticipantCount(t *testing.T) {
+	conf, err := config.NewConfig("", true, nil, nil)
+	require.NoError(t, err)
+	rm, store := newTestRoomManagerWithStore(t, conf, nil)
+
+	ctx := context.Background()
+	roomName := livekit.RoomName("room-a")
+	join := func(identity string) {
+		err := rm.StartSession(ctx, routing.ParticipantInit{
+			Identity:   livekit.ParticipantIdentity(identity),
+			Grants:     &auth.ClaimGrants{Identity: identity, Video: &auth.VideoGrant{RoomJoin: true, Room: string(roomName)}},
+			Client:     &livekit.ClientInfo{},
+			CreateRoom: &livekit.CreateRoomRequest{Name: string(roomName)},
+		}, &routingfakes.FakeMessageSource{}, &routingfakes.FakeMessageSink{}, false)
+		require.NoError(t, err)
+	}
+	storedCount := func() uint32 {
+		rooms, err := store.ListRooms(ctx, []livekit.RoomName{roomName})
+		require.NoError(t, err)
+		require.Len(t, rooms, 1)
+		return rooms[0].NumParticipants
+	}
+
+	join("a")
+	require.Equal(t, uint32(1), storedCount(), "after a joins")
+
+	join("b")
+	require.Equal(t, uint32(2), storedCount(), "after b joins")
+
+	join("c")
+	require.Equal(t, uint32(3), storedCount(), "after c joins")
+
+	// removed by the room: the participant leaves the room before it closes
+	_, err = rm.RemoveParticipant(ctx, &livekit.RoomParticipantIdentity{Room: string(roomName), Identity: "c"})
+	require.NoError(t, err)
+	require.Equal(t, uint32(2), storedCount(), "after c is removed")
+
+	// closed by itself, as on a disconnect timeout: the room drops it on another
+	// goroutine, so it can still be in the room when the close callbacks run
+	b := rm.GetRoom(ctx, roomName).GetParticipant("b")
+	require.NotNil(t, b)
+	require.NoError(t, b.Close(true, types.ParticipantCloseReasonPeerConnectionDisconnected, false))
+	require.Equal(t, uint32(1), storedCount(), "after b closes")
 }
 
 const roomPresetConfig = `
