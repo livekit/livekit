@@ -32,7 +32,6 @@ type OrderedNumber interface {
 // Note:
 // 1. For integer types, if the slice has an even length, the division (/ 2)
 //    is performed using integer division, which truncates the result towards zero.
-// 2. Uses an overflow-safe formula left + (right-left)/2 to support narrow integer types.
 func Median[T OrderedNumber](input []T) T {
 	num := len(input)
 	switch num {
@@ -52,6 +51,18 @@ func Median[T OrderedNumber](input []T) T {
 	}
 	left := sortedInput[num/2-1]
 	right := sortedInput[num/2]
+	switch any(left).(type) {
+	case float32, float64:
+		return left + (right-left)/T(2)
+	}
+	if left < 0 {
+		diff := uint64(right) - uint64(left)
+		mid := T(uint64(left) + diff/2)
+		if diff%2 == 1 && mid < 0 {
+			mid++
+		}
+		return mid
+	}
 	return left + (right-left)/T(2)
 }
 
