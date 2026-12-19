@@ -215,6 +215,31 @@ cd livekit
 mage
 ```
 
+## Agent skills / plugin marketplace
+
+This repository ships an agent-agnostic skills marketplace at
+[`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json). The
+`livekit-server` plugin ([`plugins/livekit`](plugins/livekit)) teaches coding agents how to run, configure, build, and
+deploy this media server, and bundles the [LiveKit Docs MCP](https://docs.livekit.io/mcp/)
+entry. Codex and Claude Code manifests live inside the plugin directory as
+secondary packaging.
+
+```bash
+# Agents that read .agents/plugins: add this repo as a marketplace, then install livekit-server
+
+# Claude Code
+claude plugin marketplace add livekit/livekit
+claude plugin install livekit-server@livekit
+
+# Codex
+codex plugin marketplace add livekit/livekit
+codex plugin add livekit-server@livekit
+```
+
+You can also copy the folders under [`plugins/livekit/skills/`](plugins/livekit/skills/) into your agent's skills
+directory. For Voice AI agent SDKs (not this server), use
+`npx skills add livekit/agent-skills` as noted above.
+
 ## Contributing
 
 We welcome your contributions toward improving LiveKit! Please join us
