@@ -54,6 +54,20 @@ type FakeRouter struct {
 		result1 *livekit.Node
 		result2 error
 	}
+	GetNodeIDsForRoomsStub        func(context.Context, []livekit.RoomName) (map[livekit.RoomName]livekit.NodeID, error)
+	getNodeIDsForRoomsMutex       sync.RWMutex
+	getNodeIDsForRoomsArgsForCall []struct {
+		arg1 context.Context
+		arg2 []livekit.RoomName
+	}
+	getNodeIDsForRoomsReturns struct {
+		result1 map[livekit.RoomName]livekit.NodeID
+		result2 error
+	}
+	getNodeIDsForRoomsReturnsOnCall map[int]struct {
+		result1 map[livekit.RoomName]livekit.NodeID
+		result2 error
+	}
 	GetRegionStub        func() string
 	getRegionMutex       sync.RWMutex
 	getRegionArgsForCall []struct {
@@ -364,6 +378,76 @@ func (fake *FakeRouter) GetNodeForRoomReturnsOnCall(i int, result1 *livekit.Node
 	}
 	fake.getNodeForRoomReturnsOnCall[i] = struct {
 		result1 *livekit.Node
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeRouter) GetNodeIDsForRooms(arg1 context.Context, arg2 []livekit.RoomName) (map[livekit.RoomName]livekit.NodeID, error) {
+	var arg2Copy []livekit.RoomName
+	if arg2 != nil {
+		arg2Copy = make([]livekit.RoomName, len(arg2))
+		copy(arg2Copy, arg2)
+	}
+	fake.getNodeIDsForRoomsMutex.Lock()
+	ret, specificReturn := fake.getNodeIDsForRoomsReturnsOnCall[len(fake.getNodeIDsForRoomsArgsForCall)]
+	fake.getNodeIDsForRoomsArgsForCall = append(fake.getNodeIDsForRoomsArgsForCall, struct {
+		arg1 context.Context
+		arg2 []livekit.RoomName
+	}{arg1, arg2Copy})
+	stub := fake.GetNodeIDsForRoomsStub
+	fakeReturns := fake.getNodeIDsForRoomsReturns
+	fake.recordInvocation("GetNodeIDsForRooms", []interface{}{arg1, arg2Copy})
+	fake.getNodeIDsForRoomsMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2)
+	}
+	if specificReturn {
+		return ret.result1, ret.result2
+	}
+	return fakeReturns.result1, fakeReturns.result2
+}
+
+func (fake *FakeRouter) GetNodeIDsForRoomsCallCount() int {
+	fake.getNodeIDsForRoomsMutex.RLock()
+	defer fake.getNodeIDsForRoomsMutex.RUnlock()
+	return len(fake.getNodeIDsForRoomsArgsForCall)
+}
+
+func (fake *FakeRouter) GetNodeIDsForRoomsCalls(stub func(context.Context, []livekit.RoomName) (map[livekit.RoomName]livekit.NodeID, error)) {
+	fake.getNodeIDsForRoomsMutex.Lock()
+	defer fake.getNodeIDsForRoomsMutex.Unlock()
+	fake.GetNodeIDsForRoomsStub = stub
+}
+
+func (fake *FakeRouter) GetNodeIDsForRoomsArgsForCall(i int) (context.Context, []livekit.RoomName) {
+	fake.getNodeIDsForRoomsMutex.RLock()
+	defer fake.getNodeIDsForRoomsMutex.RUnlock()
+	argsForCall := fake.getNodeIDsForRoomsArgsForCall[i]
+	return argsForCall.arg1, argsForCall.arg2
+}
+
+func (fake *FakeRouter) GetNodeIDsForRoomsReturns(result1 map[livekit.RoomName]livekit.NodeID, result2 error) {
+	fake.getNodeIDsForRoomsMutex.Lock()
+	defer fake.getNodeIDsForRoomsMutex.Unlock()
+	fake.GetNodeIDsForRoomsStub = nil
+	fake.getNodeIDsForRoomsReturns = struct {
+		result1 map[livekit.RoomName]livekit.NodeID
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeRouter) GetNodeIDsForRoomsReturnsOnCall(i int, result1 map[livekit.RoomName]livekit.NodeID, result2 error) {
+	fake.getNodeIDsForRoomsMutex.Lock()
+	defer fake.getNodeIDsForRoomsMutex.Unlock()
+	fake.GetNodeIDsForRoomsStub = nil
+	if fake.getNodeIDsForRoomsReturnsOnCall == nil {
+		fake.getNodeIDsForRoomsReturnsOnCall = make(map[int]struct {
+			result1 map[livekit.RoomName]livekit.NodeID
+			result2 error
+		})
+	}
+	fake.getNodeIDsForRoomsReturnsOnCall[i] = struct {
+		result1 map[livekit.RoomName]livekit.NodeID
 		result2 error
 	}{result1, result2}
 }
