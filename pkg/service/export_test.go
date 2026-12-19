@@ -24,7 +24,7 @@ func SetNoSubscriberRetry(timeout, interval time.Duration) func() {
 	return func() { noSubscriberRetryTimeout, noSubscriberRetryInterval = prevTimeout, prevInterval }
 }
 
-// SetClosingRoomWait shortens how long a create waits for a closing room, and returns a func that
+// SetClosingRoomWait changes how long a create waits for a closing room, and returns a func that
 // restores it.
 func SetClosingRoomWait(wait time.Duration) func() {
 	prev := closingRoomWait

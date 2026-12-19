@@ -15,12 +15,15 @@
 package test
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/livekit/protocol/livekit"
+
+	"github.com/livekit/livekit-server/pkg/routing"
 )
 
 func TestSingleNodeCreateRacesDelete(t *testing.T) {
@@ -32,7 +35,7 @@ func TestSingleNodeCreateRacesDelete(t *testing.T) {
 	_, finish := setupSingleNodeTest("CreateRacesDelete")
 	defer finish()
 
-	createRacesDelete(t)
+	createRacesDelete(t, nil)
 }
 
 func TestMultiNodeCreateRacesDelete(t *testing.T) {
@@ -44,7 +47,11 @@ func TestMultiNodeCreateRacesDelete(t *testing.T) {
 	_, _, finish := setupMultiNodeTest("CreateRacesDelete")
 	defer finish()
 
-	createRacesDelete(t)
+	rc := redisClient()
+	defer rc.Close()
+	createRacesDelete(t, func(name string) bool {
+		return rc.HExists(context.Background(), routing.NodeRoomKey, name).Val()
+	})
 }
 
 // createRacesDelete issues CreateRoom and DeleteRoom for the same room at nearly the same time.
@@ -52,7 +59,11 @@ func TestMultiNodeCreateRacesDelete(t *testing.T) {
 // half-deleted room: CreateRoom answers OK but the room is never listed, and keeps answering OK
 // without ever being listed, because the teardown of the deleted room wiped the store entry of the
 // room that replaced it.
-func createRacesDelete(t *testing.T) {
+//
+// hasNodeEntry, when set, tells whether the room has an entry that names the node that hosts it. On
+// several nodes, a room that exists must have one, or a join picks a node afresh and can pick another
+// one than the node that hosts the room.
+func createRacesDelete(t *testing.T, hasNodeEntry func(name string) bool) {
 	ctx := contextWithToken(createRoomToken())
 	listCtx := contextWithToken(listRoomToken())
 
@@ -86,6 +97,7 @@ func createRacesDelete(t *testing.T) {
 				return
 			}
 
+			var createErr error
 			var race sync.WaitGroup
 			race.Add(2)
 			start := make(chan struct{})
@@ -104,10 +116,15 @@ func createRacesDelete(t *testing.T) {
 				if delay > 0 {
 					time.Sleep(delay)
 				}
-				_, _ = roomClient.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: name})
+				_, createErr = roomClient.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: name})
 			}()
 			close(start)
 			race.Wait()
+
+			// the racing create answered OK: if the room exists now, it must be routed to its node
+			if createErr == nil && hasNodeEntry != nil && listed(name) && !hasNodeEntry(name) {
+				t.Errorf("room %q: the room exists after a racing create, but no node is recorded for it", name)
+			}
 
 			// a create after both calls have returned must leave a listed room, whatever the race did
 			_, err = roomClient.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: name})

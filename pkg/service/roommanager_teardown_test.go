@@ -72,7 +72,7 @@ func (s *teardownStore) StoreRoom(ctx context.Context, room *livekit.Room, inter
 	return s.LocalStore.StoreRoom(ctx, room, internal)
 }
 
-func newTeardownRoomManager(t *testing.T, store *teardownStore) *service.RoomManager {
+func newTeardownRoomManager(t *testing.T, store *teardownStore, routerOpts ...func(*routingfakes.FakeRouter, routing.LocalNode)) *service.RoomManager {
 	conf, err := config.NewConfig("", true, nil, nil)
 	require.NoError(t, err)
 	// no fixed RTC ports, so that the test does not bind the defaults
@@ -83,6 +83,9 @@ func newTeardownRoomManager(t *testing.T, store *teardownStore) *service.RoomMan
 	require.NoError(t, err)
 	router := &routingfakes.FakeRouter{}
 	router.GetNodeForRoomReturns(node.Clone(), nil)
+	for _, opt := range routerOpts {
+		opt(router, node)
+	}
 
 	ra, err := service.NewRoomAllocator(conf, router, store)
 	require.NoError(t, err)
@@ -203,4 +206,139 @@ func TestCreateRoomFailsWhileTeardownIsStuck(t *testing.T) {
 	exists, err := store.RoomExists(ctx, "room-a")
 	require.NoError(t, err)
 	require.True(t, exists)
+}
+
+// nodeEntries stands in for the room-to-node entries that the Redis router keeps, one per room.
+type nodeEntries struct {
+	mu      sync.Mutex
+	entries map[livekit.RoomName]livekit.NodeID
+}
+
+func newNodeEntries() *nodeEntries {
+	return &nodeEntries{entries: map[livekit.RoomName]livekit.NodeID{}}
+}
+
+func (n *nodeEntries) get(name livekit.RoomName) (livekit.NodeID, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	id, ok := n.entries[name]
+	return id, ok
+}
+
+func (n *nodeEntries) set(name livekit.RoomName, id livekit.NodeID) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.entries[name] = id
+}
+
+// backRouter makes the fake router keep its room-to-node entries in entries. onClear runs when the
+// router is asked to clear a room's entry, before it does.
+func (n *nodeEntries) backRouter(onClear func(livekit.RoomName)) func(*routingfakes.FakeRouter, routing.LocalNode) {
+	return func(router *routingfakes.FakeRouter, _ routing.LocalNode) {
+		router.GetNodeForRoomStub = func(_ context.Context, name livekit.RoomName) (*livekit.Node, error) {
+			id, ok := n.get(name)
+			if !ok {
+				return nil, routing.ErrNotFound
+			}
+			return &livekit.Node{Id: string(id)}, nil
+		}
+		router.SetNodeForRoomStub = func(_ context.Context, name livekit.RoomName, id livekit.NodeID) error {
+			n.set(name, id)
+			return nil
+		}
+		router.ClearRoomStateStub = func(_ context.Context, name livekit.RoomName) error {
+			if onClear != nil {
+				onClear(name)
+			}
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			delete(n.entries, name)
+			return nil
+		}
+	}
+}
+
+// TestCreateRoomRestoresNodeEntryClearedByTeardown checks the multi-node case. A create is routed to
+// the node that hosts the room before that node's teardown clears the room's node entry, then waits
+// for the teardown. The room it creates must have its node entry again: without one, the next join
+// picks a node afresh, and can pick another node than the one that hosts the room.
+func TestCreateRoomRestoresNodeEntryClearedByTeardown(t *testing.T) {
+	store := &teardownStore{LocalStore: service.NewLocalStore(), deleteDelay: 300 * time.Millisecond}
+	entries := newNodeEntries()
+	rm := newTeardownRoomManager(t, store, entries.backRouter(nil))
+	ctx := context.Background()
+	const name = livekit.RoomName("room-a")
+
+	_, err := rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: string(name)})
+	require.NoError(t, err)
+	// RoomService records the node before it routes a create to it
+	hostID := livekit.NodeID("this-node")
+	entries.set(name, hostID)
+
+	deleted := make(chan error, 1)
+	go func() {
+		_, err := rm.DeleteRoom(ctx, &livekit.DeleteRoomRequest{Room: string(name)})
+		deleted <- err
+	}()
+	require.Eventually(t, func() bool { return store.deleting.Load() > 0 }, 5*time.Second, time.Millisecond)
+
+	// the teardown is under way: this create waits for it
+	created, err := rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: string(name)})
+	require.NoError(t, err)
+	require.NoError(t, <-deleted)
+
+	id, ok := entries.get(name)
+	require.True(t, ok, "the node entry of the new room is missing")
+	require.NotEmpty(t, id)
+
+	stored, _, err := store.LoadRoom(ctx, name, false)
+	require.NoError(t, err)
+	require.Equal(t, created.Sid, stored.Sid)
+}
+
+// TestCreateRoomKeepsExistingNodeEntry checks that creating a room does not move a node entry that
+// another node already holds.
+func TestCreateRoomKeepsExistingNodeEntry(t *testing.T) {
+	store := &teardownStore{LocalStore: service.NewLocalStore()}
+	entries := newNodeEntries()
+	rm := newTeardownRoomManager(t, store, entries.backRouter(nil))
+	ctx := context.Background()
+	const name = livekit.RoomName("room-a")
+
+	entries.set(name, "other-node")
+	_, err := rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: string(name)})
+	require.NoError(t, err)
+
+	id, ok := entries.get(name)
+	require.True(t, ok)
+	require.Equal(t, livekit.NodeID("other-node"), id)
+}
+
+// TestTeardownClearsNodeEntryAfterStoreDelete checks that a teardown removes the room from the store
+// before it clears the room's node entry. While the node entry is there, a create is routed to the
+// node that is tearing the room down and waits for it. Without it, a create can be routed to another
+// node and reuse the stored room that the teardown is about to delete.
+func TestTeardownClearsNodeEntryAfterStoreDelete(t *testing.T) {
+	store := &teardownStore{LocalStore: service.NewLocalStore(), deleteDelay: 100 * time.Millisecond}
+	entries := newNodeEntries()
+	var clearedWhileStored atomic.Bool
+	rm := newTeardownRoomManager(t, store, entries.backRouter(func(name livekit.RoomName) {
+		if store.deleting.Load() > 0 {
+			clearedWhileStored.Store(true)
+		}
+		if exists, _ := store.RoomExists(context.Background(), name); exists {
+			clearedWhileStored.Store(true)
+		}
+	}))
+	ctx := context.Background()
+	const name = livekit.RoomName("room-a")
+
+	_, err := rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: string(name)})
+	require.NoError(t, err)
+	_, err = rm.DeleteRoom(ctx, &livekit.DeleteRoomRequest{Room: string(name)})
+	require.NoError(t, err)
+
+	require.False(t, clearedWhileStored.Load(), "the node entry was cleared while the room was still in the store")
+	_, ok := entries.get(name)
+	require.False(t, ok, "a deleted room keeps its node entry")
 }

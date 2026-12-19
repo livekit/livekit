@@ -252,26 +252,29 @@ func (r *RoomManager) deleteRoom(ctx context.Context, room *rtc.Room, roomName l
 		room.MarkCleaned(err)
 	}()
 
-	var err2 error
-	wg := sync.WaitGroup{}
-	wg.Add(2)
-	// clear routing information
-	go func() {
-		defer wg.Done()
-		err = r.router.ClearRoomState(ctx, roomName)
-	}()
-	// also delete room from db
-	go func() {
-		defer wg.Done()
-		err2 = r.roomStore.DeleteRoom(ctx, roomName)
-	}()
-
-	wg.Wait()
-	if err2 != nil {
-		err = err2
+	// The shared store entry goes first, and the room-to-node entry after it. While the node entry is
+	// there, a create of this name is routed to this node and waits for this teardown. If the node
+	// entry went first, or at the same time, a create could be routed to another node, find the
+	// stored room that is about to be deleted, reuse it, and lose it to this delete.
+	err = r.roomStore.DeleteRoom(ctx, roomName)
+	if routeErr := r.router.ClearRoomState(ctx, roomName); err == nil {
+		err = routeErr
 	}
 
 	return err
+}
+
+// ensureRoomNode records this node as the host of the room when no node is recorded, and leaves an
+// existing entry alone.
+func (r *RoomManager) ensureRoomNode(ctx context.Context, roomName livekit.RoomName) error {
+	_, err := r.router.GetNodeForRoom(ctx, roomName)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, routing.ErrNotFound) {
+		return err
+	}
+	return r.router.SetNodeForRoom(ctx, roomName, r.currentNode.NodeID())
 }
 
 func (r *RoomManager) CloseIdleRooms() {
@@ -777,6 +780,13 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 	// composite egress from the preset, which RoomInternal has no field for, is started
 	ri, internal, createRoom, created, err := r.roomAllocator.CreateRoom(ctx, createRoom, true)
 	if err != nil {
+		return nil, err
+	}
+
+	// A create that waited for a teardown was routed to this node before the teardown cleared the
+	// node entry, so the entry is gone now. Without it, a later join of this room would pick a node
+	// again, and could pick another one.
+	if err := r.ensureRoomNode(ctx, roomName); err != nil {
 		return nil, err
 	}
 
