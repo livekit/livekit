@@ -2724,9 +2724,9 @@ func TestMigrationTimerShutsDownPublisherICE(t *testing.T) {
 	publisher, subscriber := p.TransportManager.publisher, p.TransportManager.subscriber
 	require.False(t, publisher.iceShutdown.Load())
 	require.Eventually(t, func() bool {
-		return publisher.iceShutdown.Load() && subscriber.isClosed.Load()
+		return publisher.iceShutdown.Load() && subscriber.closed.IsBroken()
 	}, migrationWaitDuration+2*time.Second, 50*time.Millisecond)
-	require.False(t, publisher.isClosed.Load())
+	require.False(t, publisher.closed.IsBroken())
 }
 
 func TestCloseRecordsUnfinishedPublishesAndSessionStart(t *testing.T) {
