@@ -3029,14 +3029,19 @@ func (t *PCTransport) createAndSendAnswer() error {
 		return errors.Wrap(err, "create answer failed")
 	}
 
-	preferTCP := t.preferTCP.Load()
-	if t.isCandidateFilterActive(preferTCP) {
-		t.params.Logger.Debugw("local answer (unfiltered)", "sdp", answer.SDP)
-	}
-
 	if err = t.pc.SetLocalDescription(answer); err != nil {
 		prometheus.RecordServiceOperationError("answer", "local_description")
 		return errors.Wrap(err, "setting local description failed")
+	}
+
+	// wait for gathering to complete to include all candidates in the answer
+	<-webrtc.GatheringCompletePromise(t.pc)
+
+	cld := t.pc.CurrentLocalDescription()
+
+	preferTCP := t.preferTCP.Load()
+	if t.isCandidateFilterActive(preferTCP) {
+		t.params.Logger.Debugw("local answer (unfiltered)", "sdp", cld.SDP)
 	}
 
 	//
@@ -3045,7 +3050,7 @@ func (t *PCTransport) createAndSendAnswer() error {
 	// Filtered answer is sent to remote so that remote does not
 	// see filtered candidates.
 	//
-	answer = t.filterCandidates(answer, preferTCP, true)
+	answer = t.filterCandidates(*cld, preferTCP, true)
 	if t.isCandidateFilterActive(preferTCP) {
 		t.params.Logger.Debugw("local answer (filtered)", "sdp", answer.SDP)
 	}
