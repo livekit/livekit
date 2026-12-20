@@ -96,6 +96,8 @@ const (
 
 	dataChannelBufferSize             = 65535
 	lossyDataChannelMinBufferedAmount = 8 * 1024
+
+	answerGatheringWait = 200 * time.Millisecond
 )
 
 var (
@@ -3050,11 +3052,14 @@ func (t *PCTransport) createAndSendAnswer() error {
 		return errors.Wrap(err, "setting local description failed")
 	}
 
-	// wait for gathering to complete to include all candidates in the answer
+	// await briefly for candidates; the rest trickle
+	timer := time.NewTimer(answerGatheringWait)
+	defer timer.Stop()
 	select {
 	case <-t.closed.Watch():
 		return nil
 	case <-webrtc.GatheringCompletePromise(t.pc):
+	case <-timer.C:
 	}
 	if t.closed.IsBroken() {
 		return nil
