@@ -102,6 +102,7 @@ var (
 	ErrNoICETransport                    = errors.New("no ICE transport")
 	ErrIceRestartWithoutLocalSDP         = errors.New("ICE restart without local SDP settled")
 	ErrIceRestartOnClosedPeerConnection  = errors.New("ICE restart on closed peer connection")
+	ErrIceRestartAfterShutdown           = errors.New("ICE restart after ICE shutdown")
 	ErrPeerConnectionUseAfterShutdown    = errors.New("peer connection use after shutdown")
 	ErrNoTransceiver                     = errors.New("no transceiver")
 	ErrNoSender                          = errors.New("no sender")
