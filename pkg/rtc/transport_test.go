@@ -1870,3 +1870,92 @@ func TestSignalStateCheckTimerDataRace(t *testing.T) {
 	wg.Wait()
 	tr.clearSignalStateCheckTimer()
 }
+
+func TestCloseDuringICERestartGathering(t *testing.T) {
+	stunConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	require.NoError(t, err)
+	defer stunConn.Close()
+
+	var dropSTUN atomic.Bool
+	restartSTUNSeen := make(chan struct{})
+	var restartSeenOnce sync.Once
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, addr, err := stunConn.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			req := &stun.Message{Raw: append([]byte{}, buf[:n]...)}
+			if err := req.Decode(); err != nil || req.Type != stun.BindingRequest {
+				continue
+			}
+			if dropSTUN.Load() {
+				restartSeenOnce.Do(func() { close(restartSTUNSeen) })
+				continue
+			}
+			res, err := stun.Build(
+				req,
+				stun.BindingSuccess,
+				&stun.XORMappedAddress{IP: addr.IP, Port: addr.Port},
+				stun.Fingerprint,
+			)
+			if err == nil {
+				_, _ = stunConn.WriteToUDP(res.Raw, addr)
+			}
+		}
+	}()
+
+	handlerA := &transportfakes.FakeHandler{}
+	transportA, err := NewPCTransport(TransportParams{
+		Config:    &WebRTCConfig{},
+		IsOfferer: true,
+		Handler:   handlerA,
+	})
+	require.NoError(t, err)
+	defer transportA.Close()
+	_, err = transportA.pc.CreateDataChannel(ReliableDataChannel, nil)
+	require.NoError(t, err)
+
+	cfgB := &WebRTCConfig{}
+	cfgB.Configuration.ICEServers = []webrtc.ICEServer{
+		{URLs: []string{fmt.Sprintf("stun:%s", stunConn.LocalAddr().String())}},
+	}
+	handlerB := &transportfakes.FakeHandler{}
+	transportB, err := NewPCTransport(TransportParams{
+		Config:    cfgB,
+		IsOfferer: false,
+		Handler:   handlerB,
+	})
+	require.NoError(t, err)
+	defer transportB.Close()
+
+	handleICEExchange(t, transportA, transportB, handlerA, handlerB)
+	connectTransports(t, transportA, transportB, handlerA, handlerB, false, 1, 1)
+
+	answerCountBefore := handlerB.OnAnswerCallCount()
+	dropSTUN.Store(true)
+
+	// Trigger an ICE restart offer from A while B's STUN gathering will hang.
+	require.NoError(t, transportA.ICERestart())
+
+	select {
+	case <-restartSTUNSeen:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ICE restart gathering STUN request")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		transportB.Close()
+		close(closed)
+	}()
+
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("PCTransport.Close deadlocked while waiting for ICE restart gathering")
+	}
+
+	require.Equal(t, answerCountBefore, handlerB.OnAnswerCallCount())
+}

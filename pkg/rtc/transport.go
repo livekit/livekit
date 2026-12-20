@@ -1873,6 +1873,9 @@ func (t *PCTransport) GetAnswer() (webrtc.SessionDescription, uint32, error) {
 		return webrtc.SessionDescription{}, 0, ErrPeerConnectionUseAfterShutdown
 	case <-webrtc.GatheringCompletePromise(t.pc):
 	}
+	if t.closed.IsBroken() {
+		return webrtc.SessionDescription{}, 0, ErrPeerConnectionUseAfterShutdown
+	}
 
 	cld := t.pc.CurrentLocalDescription()
 
@@ -2114,6 +2117,9 @@ func (t *PCTransport) HandleICERestartSDPFragment(sdpFragment string) (string, e
 	case <-t.closed.Watch():
 		return "", ErrPeerConnectionUseAfterShutdown
 	case <-webrtc.GatheringCompletePromise(t.pc):
+	}
+	if t.closed.IsBroken() {
+		return "", ErrPeerConnectionUseAfterShutdown
 	}
 
 	cld := t.pc.CurrentLocalDescription()
@@ -3049,6 +3055,9 @@ func (t *PCTransport) createAndSendAnswer() error {
 	case <-t.closed.Watch():
 		return nil
 	case <-webrtc.GatheringCompletePromise(t.pc):
+	}
+	if t.closed.IsBroken() {
+		return nil
 	}
 
 	cld := t.pc.CurrentLocalDescription()
