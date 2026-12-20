@@ -1684,53 +1684,55 @@ func (t *PCTransport) sendDataMessage(dc *datachannel.DataChannelWriter[*webrtc.
 }
 
 func (t *PCTransport) Close() {
-	t.closed.Once(func() {
-		if err := t.pc.Close(); err != nil {
-			t.params.Logger.Warnw("unclean close of peer connection", err)
-		}
+	if !t.closed.Break() {
+		return
+	}
 
-		<-t.eventsQueue.Stop()
-		t.clearSignalStateCheckTimer()
+	if err := t.pc.Close(); err != nil {
+		t.params.Logger.Warnw("unclean close of peer connection", err)
+	}
 
-		if t.streamAllocator != nil {
-			t.streamAllocator.Stop()
-		}
+	<-t.eventsQueue.Stop()
+	t.clearSignalStateCheckTimer()
 
-		if t.pacer != nil {
-			t.pacer.Stop()
-		}
+	if t.streamAllocator != nil {
+		t.streamAllocator.Stop()
+	}
 
-		t.clearConnTimer()
+	if t.pacer != nil {
+		t.pacer.Stop()
+	}
 
-		t.lock.Lock()
-		if t.mayFailedICEStatsTimer != nil {
-			t.mayFailedICEStatsTimer.Stop()
-			t.mayFailedICEStatsTimer = nil
-		}
+	t.clearConnTimer()
 
-		if t.reliableDC != nil {
-			t.reliableDC.Close()
-			t.reliableDC = nil
-		}
+	t.lock.Lock()
+	if t.mayFailedICEStatsTimer != nil {
+		t.mayFailedICEStatsTimer.Stop()
+		t.mayFailedICEStatsTimer = nil
+	}
 
-		if t.lossyDC != nil {
-			t.lossyDC.Close()
-			t.lossyDC = nil
-		}
+	if t.reliableDC != nil {
+		t.reliableDC.Close()
+		t.reliableDC = nil
+	}
 
-		if t.dataTrackDC != nil {
-			t.dataTrackDC.Close()
-			t.dataTrackDC = nil
-		}
+	if t.lossyDC != nil {
+		t.lossyDC.Close()
+		t.lossyDC = nil
+	}
 
-		for _, dc := range t.unlabeledDataChannels {
-			dc.Close()
-		}
-		t.unlabeledDataChannels = nil
-		t.lock.Unlock()
+	if t.dataTrackDC != nil {
+		t.dataTrackDC.Close()
+		t.dataTrackDC = nil
+	}
 
-		t.outputAndClearICEStats()
-	})
+	for _, dc := range t.unlabeledDataChannels {
+		dc.Close()
+	}
+	t.unlabeledDataChannels = nil
+	t.lock.Unlock()
+
+	t.outputAndClearICEStats()
 }
 
 func (t *PCTransport) clearConnTimer() {
