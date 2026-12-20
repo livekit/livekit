@@ -712,7 +712,7 @@ func (t *TransportManager) ICERestart(iceConfig *livekit.ICEConfig) error {
 
 	// A resume back onto this node after ICE shutdown can't recover, the client needs a full reconnect.
 	if t.publisher.IsICEShutdown() {
-		return ErrIceRestartAfterShutdown
+		return ErrPeerConnectionUseAfterShutdown
 	}
 
 	if t.subscriber != nil {

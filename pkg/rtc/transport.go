@@ -27,6 +27,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/frostbyte73/core"
 	"github.com/pion/dtls/v4/pkg/crypto/elliptic"
 	"github.com/pion/ice/v4"
 	"github.com/pion/interceptor"
@@ -101,7 +102,7 @@ var (
 	ErrNoICETransport                    = errors.New("no ICE transport")
 	ErrIceRestartWithoutLocalSDP         = errors.New("ICE restart without local SDP settled")
 	ErrIceRestartOnClosedPeerConnection  = errors.New("ICE restart on closed peer connection")
-	ErrIceRestartAfterShutdown           = errors.New("ICE restart after ICE shutdown")
+	ErrPeerConnectionUseAfterShutdown    = errors.New("peer connection use after shutdown")
 	ErrNoTransceiver                     = errors.New("no transceiver")
 	ErrNoSender                          = errors.New("no sender")
 	ErrMidNotFound                       = errors.New("mid not found")
@@ -275,7 +276,7 @@ type PCTransport struct {
 	canReuseTransceiver      bool
 
 	preferTCP atomic.Bool
-	isClosed  atomic.Bool
+	closed    core.Fuse
 
 	// used to check for offer/answer pairing,
 	// i. e. every offer should have an answer before another offer can be sent
@@ -1346,7 +1347,7 @@ func (t *PCTransport) GetRTPReceiver(mid string) *webrtc.RTPReceiver {
 }
 
 func (t *PCTransport) getNumUnmatchedTransceivers() (uint32, uint32) {
-	if t.isClosed.Load() || t.pc.ConnectionState() == webrtc.PeerConnectionStateClosed {
+	if t.closed.IsBroken() || t.pc.ConnectionState() == webrtc.PeerConnectionStateClosed {
 		return 0, 0
 	}
 
@@ -1683,55 +1684,53 @@ func (t *PCTransport) sendDataMessage(dc *datachannel.DataChannelWriter[*webrtc.
 }
 
 func (t *PCTransport) Close() {
-	if t.isClosed.Swap(true) {
-		return
-	}
+	t.closed.Once(func() {
+		if err := t.pc.Close(); err != nil {
+			t.params.Logger.Warnw("unclean close of peer connection", err)
+		}
 
-	if err := t.pc.Close(); err != nil {
-		t.params.Logger.Warnw("unclean close of peer connection", err)
-	}
+		<-t.eventsQueue.Stop()
+		t.clearSignalStateCheckTimer()
 
-	<-t.eventsQueue.Stop()
-	t.clearSignalStateCheckTimer()
+		if t.streamAllocator != nil {
+			t.streamAllocator.Stop()
+		}
 
-	if t.streamAllocator != nil {
-		t.streamAllocator.Stop()
-	}
+		if t.pacer != nil {
+			t.pacer.Stop()
+		}
 
-	if t.pacer != nil {
-		t.pacer.Stop()
-	}
+		t.clearConnTimer()
 
-	t.clearConnTimer()
+		t.lock.Lock()
+		if t.mayFailedICEStatsTimer != nil {
+			t.mayFailedICEStatsTimer.Stop()
+			t.mayFailedICEStatsTimer = nil
+		}
 
-	t.lock.Lock()
-	if t.mayFailedICEStatsTimer != nil {
-		t.mayFailedICEStatsTimer.Stop()
-		t.mayFailedICEStatsTimer = nil
-	}
+		if t.reliableDC != nil {
+			t.reliableDC.Close()
+			t.reliableDC = nil
+		}
 
-	if t.reliableDC != nil {
-		t.reliableDC.Close()
-		t.reliableDC = nil
-	}
+		if t.lossyDC != nil {
+			t.lossyDC.Close()
+			t.lossyDC = nil
+		}
 
-	if t.lossyDC != nil {
-		t.lossyDC.Close()
-		t.lossyDC = nil
-	}
+		if t.dataTrackDC != nil {
+			t.dataTrackDC.Close()
+			t.dataTrackDC = nil
+		}
 
-	if t.dataTrackDC != nil {
-		t.dataTrackDC.Close()
-		t.dataTrackDC = nil
-	}
+		for _, dc := range t.unlabeledDataChannels {
+			dc.Close()
+		}
+		t.unlabeledDataChannels = nil
+		t.lock.Unlock()
 
-	for _, dc := range t.unlabeledDataChannels {
-		dc.Close()
-	}
-	t.unlabeledDataChannels = nil
-	t.lock.Unlock()
-
-	t.outputAndClearICEStats()
+		t.outputAndClearICEStats()
+	})
 }
 
 func (t *PCTransport) clearConnTimer() {
@@ -1866,7 +1865,11 @@ func (t *PCTransport) GetAnswer() (webrtc.SessionDescription, uint32, error) {
 	}
 
 	// wait for gathering to complete to include all candidates in the answer
-	<-webrtc.GatheringCompletePromise(t.pc)
+	select {
+	case <-t.closed.Watch():
+		return webrtc.SessionDescription{}, 0, ErrPeerConnectionUseAfterShutdown
+	case <-webrtc.GatheringCompletePromise(t.pc):
+	}
 
 	cld := t.pc.CurrentLocalDescription()
 
@@ -2104,7 +2107,11 @@ func (t *PCTransport) HandleICERestartSDPFragment(sdpFragment string) (string, e
 	}
 
 	// wait for gathering to complete to include all candidates in the answer
-	<-webrtc.GatheringCompletePromise(t.pc)
+	select {
+	case <-t.closed.Watch():
+		return "", ErrPeerConnectionUseAfterShutdown
+	case <-webrtc.GatheringCompletePromise(t.pc):
+	}
 
 	cld := t.pc.CurrentLocalDescription()
 
@@ -2160,7 +2167,7 @@ func (t *PCTransport) getOnNegotiationStateChanged() func(state transport.Negoti
 }
 
 func (t *PCTransport) Negotiate(force bool) {
-	if t.isClosed.Load() {
+	if t.closed.IsBroken() {
 		return
 	}
 
@@ -2547,7 +2554,7 @@ func (t *PCTransport) postEvent(e event) {
 			e.handleShutdownICE()
 		}
 		if err != nil {
-			if !e.isClosed.Load() {
+			if !e.closed.IsBroken() {
 				e.onNegotiationFailed(true, fmt.Sprintf("error handling event. err: %s, event: %s", err, e))
 			}
 		}
@@ -3035,7 +3042,11 @@ func (t *PCTransport) createAndSendAnswer() error {
 	}
 
 	// wait for gathering to complete to include all candidates in the answer
-	<-webrtc.GatheringCompletePromise(t.pc)
+	select {
+	case <-t.closed.Watch():
+		return nil
+	case <-webrtc.GatheringCompletePromise(t.pc):
+	}
 
 	cld := t.pc.CurrentLocalDescription()
 

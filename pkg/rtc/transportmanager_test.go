@@ -202,5 +202,5 @@ func TestICERestartAfterShutdownICE(t *testing.T) {
 	require.NoError(t, tm.ICERestart(nil))
 
 	tm.PublisherShutdownICE()
-	require.ErrorIs(t, tm.ICERestart(nil), ErrIceRestartAfterShutdown)
+	require.ErrorIs(t, tm.ICERestart(nil), ErrPeerConnectionUseAfterShutdown)
 }
