@@ -19,7 +19,9 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
+	"github.com/livekit/livekit-server/pkg/utils"
 	"github.com/livekit/protocol/datatrack"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
@@ -28,10 +30,13 @@ import (
 type UpDataTrackManagerParams struct {
 	Logger      logger.Logger
 	Participant types.Participant
+	LimitConfig config.LimitConfig
 }
 
 type UpDataTrackManager struct {
 	params UpDataTrackManagerParams
+
+	demandNotifyQueue *utils.OpsQueue
 
 	lock       sync.RWMutex
 	dataTracks map[uint16]types.DataTrack
@@ -42,6 +47,12 @@ func NewUpDataTrackManager(params UpDataTrackManagerParams) *UpDataTrackManager 
 	return &UpDataTrackManager{
 		params:     params,
 		dataTracks: make(map[uint16]types.DataTrack),
+		demandNotifyQueue: utils.NewOpsQueue(utils.OpsQueueParams{
+			Name:        "data-track-demand-notify",
+			MinSize:     4,
+			FlushOnStop: true,
+			Logger:      params.Logger,
+		}),
 	}
 }
 
@@ -60,15 +71,49 @@ func (u *UpDataTrackManager) Close() {
 
 	for _, t := range dataTracks {
 		t.Close()
+
+		u.params.Participant.GetParticipantListener().OnDataTrackUnpublished(u.params.Participant, t)
 	}
+	u.demandNotifyQueue.Stop()
 }
 
-func (u *UpDataTrackManager) AddPublishedDataTrack(dt types.DataTrack) {
+func (u *UpDataTrackManager) AddPublishedDataTrack(dt types.DataTrack) livekit.RequestResponse_Reason {
 	u.lock.Lock()
+	reason := livekit.RequestResponse_OK
+	switch {
+	case u.closed:
+		reason = livekit.RequestResponse_NOT_ALLOWED
+	case u.dataTracks[dt.PubHandle()] != nil:
+		reason = livekit.RequestResponse_DUPLICATE_HANDLE
+	case !u.params.LimitConfig.CanAddDataTrack(len(u.dataTracks)):
+		reason = livekit.RequestResponse_LIMIT_EXCEEDED
+	default:
+		for _, existing := range u.dataTracks {
+			if existing.Name() == dt.Name() {
+				reason = livekit.RequestResponse_DUPLICATE_NAME
+				break
+			}
+		}
+	}
+	if reason != livekit.RequestResponse_OK {
+		u.lock.Unlock()
+		dt.Close()
+		return reason
+	}
 	u.dataTracks[dt.PubHandle()] = dt
 	u.lock.Unlock()
 
 	u.params.Participant.GetParticipantListener().OnDataTrackPublished(u.params.Participant, dt)
+
+	// Close/remove can race the notification. Ensure the final notification
+	// removes the track even when publication completed after its close.
+	u.lock.RLock()
+	removed := u.dataTracks[dt.PubHandle()] != dt
+	u.lock.RUnlock()
+	if removed {
+		u.params.Participant.GetParticipantListener().OnDataTrackUnpublished(u.params.Participant, dt)
+	}
+	return livekit.RequestResponse_OK
 }
 
 func (u *UpDataTrackManager) RemovePublishedDataTrack(dt types.DataTrack) {
@@ -123,4 +168,18 @@ func (u *UpDataTrackManager) ToProto() []*livekit.DataTrackInfo {
 	}
 
 	return dataTrackInfos
+}
+
+// DemandNotifyQueue is shared by the published data tracks to notify demand changes.
+// It starts on first use.
+func (u *UpDataTrackManager) DemandNotifyQueue() *utils.OpsQueue {
+	u.demandNotifyQueue.Start()
+	return u.demandNotifyQueue
+}
+
+// ResendDataTrackDemand repeats each published data track's last reported demand.
+func (u *UpDataTrackManager) ResendDataTrackDemand() {
+	for _, dt := range u.GetPublishedDataTracks() {
+		dt.ResendDemand()
+	}
 }

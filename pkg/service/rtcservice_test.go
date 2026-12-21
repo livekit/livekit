@@ -15,6 +15,9 @@
 package service
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,9 +26,31 @@ import (
 
 	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/logger"
 
 	"github.com/livekit/livekit-server/pkg/routing"
 )
+
+func TestRTCValidateDoesNotParseMultipartBodies(t *testing.T) {
+	body := &unreadBody{}
+	req := httptest.NewRequest(http.MethodGet, "/rtc/v1/validate", nil)
+	req.Body = body
+	req.Header.Set("Content-Type", "multipart/form-data; boundary=x")
+	req = req.WithContext(WithGrants(req.Context(), &auth.ClaimGrants{Video: &auth.VideoGrant{RoomJoin: true}}, "key"))
+	_, _, code, err := (&RTCService{}).validateInternal(logger.GetLogger(), req, true, true)
+	require.Error(t, err)
+	require.Equal(t, http.StatusBadRequest, code)
+	require.Zero(t, body.reads)
+}
+
+func TestRTCConnectParamsComeFromURL(t *testing.T) {
+	form := "--x\r\nContent-Disposition: form-data; name=\"sdk\"\r\n\r\nandroid\r\n--x--\r\n"
+	req := httptest.NewRequest(http.MethodGet, "/rtc?sdk=js&version=2.1.0", strings.NewReader(form))
+	req.Header.Set("Content-Type", "multipart/form-data; boundary=x")
+	ci := ParseClientInfo(req)
+	require.Equal(t, livekit.ClientInfo_JS, ci.Sdk)
+	require.Equal(t, "2.1.0", ci.Version)
+}
 
 func leaveResponse(action livekit.LeaveRequest_Action) *livekit.SignalResponse {
 	return &livekit.SignalResponse{
@@ -125,9 +150,15 @@ func TestStampJoinRequestTime(t *testing.T) {
 		require.Empty(t, stamped(routing.ParticipantInit{Reconnect: true, Grants: &auth.ClaimGrants{}}))
 	})
 
-	t.Run("agent", func(t *testing.T) {
-		grants := &auth.ClaimGrants{}
-		grants.SetParticipantKind(livekit.ParticipantInfo_AGENT)
-		require.Empty(t, stamped(routing.ParticipantInit{Grants: grants}))
+	t.Run("every participant kind", func(t *testing.T) {
+		for _, kind := range []livekit.ParticipantInfo_Kind{
+			livekit.ParticipantInfo_SIP,
+			livekit.ParticipantInfo_AGENT,
+			livekit.ParticipantInfo_EGRESS,
+		} {
+			grants := &auth.ClaimGrants{}
+			grants.SetParticipantKind(kind)
+			require.Equal(t, map[string]string{livekit.AttrRTCJoinRequestTime: "1700000000123"}, stamped(routing.ParticipantInit{Grants: grants}), kind.String())
+		}
 	})
 }

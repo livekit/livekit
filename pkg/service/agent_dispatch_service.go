@@ -21,6 +21,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/livekit/livekit-server/pkg/config"
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/livekit-server/pkg/routing"
 	"github.com/livekit/protocol/agent"
 	"github.com/livekit/protocol/livekit"
@@ -28,6 +29,7 @@ import (
 	"github.com/livekit/protocol/rpc"
 	"github.com/livekit/protocol/utils/guid"
 	"github.com/livekit/psrpc"
+	"github.com/twitchtv/twirp"
 )
 
 type AgentDispatchService struct {
@@ -55,7 +57,7 @@ func NewAgentDispatchService(
 }
 
 func (ag *AgentDispatchService) CreateDispatch(ctx context.Context, req *livekit.CreateAgentDispatchRequest) (*livekit.AgentDispatch, error) {
-	AppendLogFields(ctx, "room", req.Room, "request", logger.Proto(redactCreateAgentDispatchRequest(req)))
+	AppendLogFields(ctx, "room", req.Room, "request", logger.ProtoWithLimit(redactCreateAgentDispatchRequest(req), limits.MaxLoggedProtoBytes))
 	err := EnsureAdminPermission(ctx, livekit.RoomName(req.Room))
 	if err != nil {
 		return nil, twirpAuthError(err)
@@ -65,6 +67,9 @@ func (ag *AgentDispatchService) CreateDispatch(ctx context.Context, req *livekit
 		return nil, psrpc.NewError(psrpc.InvalidArgument, err)
 	}
 
+	if len(req.AgentName) > limits.MaxIdentifierLength {
+		return nil, psrpc.NewErrorf(psrpc.InvalidArgument, "agent name exceeds limit")
+	}
 	if !ag.limitConf.CheckRoomNameLength(req.Room) {
 		return nil, fmt.Errorf("%w: max length %d", ErrRoomNameExceedsLimits, ag.limitConf.MaxRoomNameLength)
 	}
@@ -73,6 +78,15 @@ func (ag *AgentDispatchService) CreateDispatch(ctx context.Context, req *livekit
 	}
 	if !ag.limitConf.CheckAttributesSize(req.Attributes) {
 		return nil, ErrAttributeExceedsLimits
+	}
+	if !ag.limitConf.CheckLKAttributesSize(req.Attributes) {
+		return nil, fmt.Errorf("%w: lk. attributes max size %d", ErrAttributeExceedsLimits, ag.limitConf.MaxLKAttributesSize)
+	}
+	if err := agent.ValidateThreadID(req.GetThreadId()); err != nil {
+		return nil, twirp.InvalidArgumentError("thread_id", err.Error())
+	}
+	if err := agent.ValidateThreadSessionChannel(req.GetThreadSessionChannel()); err != nil {
+		return nil, twirp.InvalidArgumentError("thread_session_channel", err.Error())
 	}
 
 	if ag.roomAllocator.AutoCreateEnabled(ctx) {
@@ -88,19 +102,21 @@ func (ag *AgentDispatchService) CreateDispatch(ctx context.Context, req *livekit
 	}
 
 	dispatch := &livekit.AgentDispatch{
-		Id:            DeterministicID(guid.AgentDispatchPrefix, RequestID(ctx)),
-		AgentName:     req.AgentName,
-		Room:          req.Room,
-		Metadata:      req.Metadata,
-		RestartPolicy: req.RestartPolicy,
-		Deployment:    req.Deployment,
-		Attributes:    req.Attributes,
+		Id:                   DeterministicID(guid.AgentDispatchPrefix, RequestID(ctx)),
+		AgentName:            req.AgentName,
+		Room:                 req.Room,
+		Metadata:             req.Metadata,
+		RestartPolicy:        req.RestartPolicy,
+		Deployment:           req.Deployment,
+		Attributes:           req.Attributes,
+		ThreadId:             req.ThreadId,
+		ThreadSessionChannel: req.ThreadSessionChannel,
 	}
 	return ag.agentDispatchClient.CreateDispatch(ctx, ag.topicFormatter.RoomTopic(ctx, livekit.RoomName(req.Room)), dispatch)
 }
 
 func (ag *AgentDispatchService) DeleteDispatch(ctx context.Context, req *livekit.DeleteAgentDispatchRequest) (*livekit.AgentDispatch, error) {
-	AppendLogFields(ctx, "room", req.Room, "request", logger.Proto(req))
+	AppendLogFields(ctx, "room", req.Room, "request", logger.ProtoWithLimit(req, limits.MaxLoggedProtoBytes))
 	err := EnsureAdminPermission(ctx, livekit.RoomName(req.Room))
 	if err != nil {
 		return nil, twirpAuthError(err)
@@ -110,7 +126,7 @@ func (ag *AgentDispatchService) DeleteDispatch(ctx context.Context, req *livekit
 }
 
 func (ag *AgentDispatchService) ListDispatch(ctx context.Context, req *livekit.ListAgentDispatchRequest) (*livekit.ListAgentDispatchResponse, error) {
-	AppendLogFields(ctx, "room", req.Room, "request", logger.Proto(req))
+	AppendLogFields(ctx, "room", req.Room, "request", logger.ProtoWithLimit(req, limits.MaxLoggedProtoBytes))
 	err := EnsureAdminPermission(ctx, livekit.RoomName(req.Room))
 	if err != nil {
 		return nil, twirpAuthError(err)

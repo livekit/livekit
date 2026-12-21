@@ -22,6 +22,7 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gammazero/workerpool"
 	"github.com/pion/rtp"
@@ -31,6 +32,7 @@ import (
 	"go.uber.org/atomic"
 
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
+	"github.com/livekit/protocol/codecs/mime"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/utils/mono"
@@ -388,5 +390,84 @@ func writeRTP() {
 	for j := 0; j < stop; j++ {
 		h := fnv.New128()
 		s = h.Sum(s)
+	}
+}
+
+func TestStreamTrackerManagerCloseIsTerminal(t *testing.T) {
+	m := NewStreamTrackerManager(logger.GetLogger(), &livekit.TrackInfo{Type: livekit.TrackType_VIDEO}, mime.MimeTypeVP9, 90000, StreamTrackerManagerConfig{Video: DefaultStreamTrackerConfigVideo})
+	require.NotNil(t, m.AddTracker(1))
+	m.AddDependencyDescriptorTrackers()
+	m.Close()
+	for layer := range m.trackers {
+		require.Nil(t, m.GetTracker(int32(layer)))
+	}
+	require.Nil(t, m.ddTracker)
+	require.Nil(t, m.AddTracker(1))
+	m.AddDependencyDescriptorTrackers()
+	require.Nil(t, m.ddTracker)
+}
+
+type restartWakeBuffer struct {
+	buffer.BufferProvider
+	marked chan struct{}
+	once   sync.Once
+}
+
+func (b *restartWakeBuffer) MarkForRestartStream(string) { b.once.Do(func() { close(b.marked) }) }
+
+func (b *restartWakeBuffer) ReadExtended([]byte) (*buffer.ExtPacket, error) { return nil, io.EOF }
+
+func TestDetectedReceiverRestartWakesIdleLayer(t *testing.T) {
+	r := NewReceiverBase(ReceiverBaseParams{Kind: webrtc.RTPCodecTypeAudio, Logger: logger.GetLogger()}, &livekit.TrackInfo{Type: livekit.TrackType_AUDIO}, ReceiverCodecStateNormal)
+	defer r.streamTrackerManager.Close()
+	b := &restartWakeBuffer{marked: make(chan struct{})}
+	r.buffers[1] = b
+	r.forwardersWaitGroup.Add(1)
+	oldWG := r.forwardersWaitGroup
+	go func() { <-b.marked; oldWG.Done() }()
+	done := make(chan struct{})
+	go func() { r.restartInternal("detected", true); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		b.MarkForRestartStream("test cleanup")
+		<-done
+		t.Fatal("detected restart did not wake the idle forwarder")
+	}
+	r.waitForForwardersStop()
+}
+
+type resetSenderReportBuffer struct {
+	*buffer.Buffer
+	onReport func()
+}
+
+func (b *resetSenderReportBuffer) OnRtcpSenderReport(f func()) { b.onReport = f }
+
+func (*resetSenderReportBuffer) GetSenderReportData() *livekit.RTCPSenderReportState { return nil }
+
+func TestReceiverSkipsSenderReportResetByRestart(t *testing.T) {
+	r := NewReceiverBase(ReceiverBaseParams{Kind: webrtc.RTPCodecTypeAudio, Logger: logger.GetLogger()}, &livekit.TrackInfo{Type: livekit.TrackType_AUDIO}, ReceiverCodecStateNormal)
+	defer r.streamTrackerManager.Close()
+	b := &resetSenderReportBuffer{Buffer: buffer.NewBuffer(1, 500, 200)}
+	defer b.Close()
+	r.setupBuffer(b, 0, 0, false)
+	// a down track that does not implement HandleRTCPSenderReportData, any broadcast panics
+	require.NoError(t, r.AddDownTrack(&receiverCloseTestSender{subscriberID: "subscriber"}))
+	// The callback fires after RTP stats have been replaced and the report disappeared.
+	require.NotNil(t, b.onReport)
+	require.NotPanics(t, b.onReport)
+}
+
+type testRidTrack struct{ TrackRemote }
+
+func (*testRidTrack) RID() string { return "custom" }
+
+func TestReceiverRejectsOutOfRangeSpatialLayer(t *testing.T) {
+	for _, layer := range []int32{-5, 3, 100} {
+		r := NewReceiverBase(ReceiverBaseParams{Kind: webrtc.RTPCodecTypeVideo, Codec: webrtc.RTPCodecParameters{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8}}, Logger: logger.GetLogger()}, &livekit.TrackInfo{Type: livekit.TrackType_VIDEO, Layers: []*livekit.VideoLayer{{Rid: "custom", SpatialLayer: layer}}}, ReceiverCodecStateNormal)
+		w := &WebRTCReceiver{ReceiverBase: r}
+		require.ErrorIs(t, w.AddUpTrack(&testRidTrack{}, nil), ErrInvalidLayer)
+		r.streamTrackerManager.Close()
 	}
 }

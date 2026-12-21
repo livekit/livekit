@@ -35,6 +35,8 @@ import (
 	"github.com/quic-go/webtransport-go"
 	"github.com/urfave/negroni/v3"
 
+	"github.com/livekit/livekit-server/pkg/agent/endpoint"
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/logger"
 )
@@ -94,15 +96,15 @@ func NewWebTransportServer(tlsConf *tls.Config) *WebTransportServer {
 	if len(tlsConf.NextProtos) == 0 {
 		tlsConf.NextProtos = []string{http3.NextProtoH3}
 	}
-	return &WebTransportServer{Server: &webtransport.Server{H3: &http3.Server{TLSConfig: tlsConf}}}
+	return &WebTransportServer{Server: &webtransport.Server{H3: &http3.Server{TLSConfig: tlsConf, MaxHeaderBytes: 16 << 10}}}
 }
 
 // NewWebTransportHandler builds the listener's handler: mux behind api-key auth,
 // with wt in each request's context.
-func NewWebTransportHandler(keyProvider auth.KeyProvider, wt *WebTransportServer, mux http.Handler) http.Handler {
+func NewWebTransportHandler(keyProvider auth.KeyProvider, tokenRevocationStore TokenRevocationStore, wt *WebTransportServer, mux http.Handler) http.Handler {
 	middlewares := []negroni.Handler{negroni.NewRecovery()}
 	if keyProvider != nil {
-		middlewares = append(middlewares, NewAPIKeyAuthMiddleware(keyProvider))
+		middlewares = append(middlewares, NewAPIKeyAuthMiddleware(keyProvider, tokenRevocationStore))
 	}
 	return WithWebTransportServer(wt, WithPathNormalization(configureMiddlewares(mux, middlewares...)))
 }
@@ -247,5 +249,27 @@ func (s *WebTransportServer) accept(ctx context.Context, ln *quic.EarlyListener)
 				logger.Infow("webtransport connection stopped", "error", err)
 			}
 		})
+	}
+}
+
+// ConfigureReceiveWindows fixes each stream's receive window and sizes the
+// connection window for maxStreams endpoint streams plus the control stream, so
+// endpoint streams the node is not reading cannot take the control stream's
+// credit.
+func (s *WebTransportServer) ConfigureReceiveWindows(maxStreams uint32) {
+	if maxStreams == 0 {
+		maxStreams = endpoint.DefaultMaxStreams
+	}
+	if maxStreams > limits.MaxWorkerSessionStreams {
+		maxStreams = limits.MaxWorkerSessionStreams
+	}
+	const streamWindow = 256 << 10
+	// quic-go replenishes connection credit after 25% of the window is read.
+	// Reserve enough credit even just before that batched MAX_DATA update.
+	receiveBudget := (uint64(maxStreams) + 1) * streamWindow
+	connectionWindow := (receiveBudget*4 + 2) / 3 // round up receiveBudget / 0.75
+	s.H3.QUICConfig = &quic.Config{
+		InitialStreamReceiveWindow: streamWindow, MaxStreamReceiveWindow: streamWindow,
+		InitialConnectionReceiveWindow: connectionWindow, MaxConnectionReceiveWindow: connectionWindow,
 	}
 }

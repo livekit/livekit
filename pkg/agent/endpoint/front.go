@@ -28,6 +28,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/livekit/livekit-server/pkg/agent/endpoint/router"
 	"github.com/livekit/livekit-server/pkg/agent/endpoint/wire"
@@ -47,6 +48,8 @@ const (
 	// (SSE, long streams) are unbounded; the head never legitimately takes this
 	// long.
 	responseHeadTimeout = 90 * time.Second
+	clientWriteTimeout  = 10 * time.Second
+	workerStreamTimeout = 10 * time.Second
 
 	// maxAttempts bounds worker retries per request
 	maxAttempts = 3
@@ -411,7 +414,7 @@ func splitEndpointPath(u *url.URL) (endpointPath, error) {
 	agentName, err1 := url.PathUnescape(rawAgentName)
 	deployment, err2 := url.PathUnescape(rawDeployment)
 	path, err3 := url.PathUnescape(escPath)
-	if err1 != nil || err2 != nil || err3 != nil {
+	if err1 != nil || err2 != nil || err3 != nil || !utf8.ValidString(agentName) || !utf8.ValidString(deployment) || !utf8.ValidString(path) {
 		return endpointPath{}, errMalformedPath
 	}
 	// "_" and "%5F" both land here; neither is a registrable name
@@ -482,7 +485,9 @@ func (f *Front) bridge(w http.ResponseWriter, a *attempt, reg *Registration) bri
 	}
 
 	ctx := a.req.Context()
-	stream, err := reg.OpenStream(ctx)
+	openCtx, cancelOpen := context.WithTimeout(ctx, workerStreamTimeout)
+	stream, err := reg.OpenStream(openCtx)
+	cancelOpen()
 	if err != nil {
 		return bridgeRetry // no session/capacity here; try another worker
 	}
@@ -492,6 +497,14 @@ func (f *Front) bridge(w http.ResponseWriter, a *attempt, reg *Registration) bri
 		stream.Reset(livekit.AgentHttp_HSR_ABORT, "client disconnected")
 	})
 	defer stop()
+
+	// Resolve automatic 100 Continue on this goroutine before any concurrent
+	// body read can trigger it while a worker informational response is relayed.
+	// Any Expect field is included: net/http also recognizes noncanonical
+	// values such as "100-continue x".
+	if len(a.req.Header.Values("Expect")) > 0 && bodyLength(a.req) != 0 {
+		writeInformationalHeader(w, http.StatusContinue)
+	}
 
 	// serialize the request into the stream concurrently with response reading:
 	// directions are independent (full duplex within the stream)
@@ -550,11 +563,18 @@ func (f *Front) bridge(w http.ResponseWriter, a *attempt, reg *Registration) bri
 	for {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
-			if _, werr := w.Write(buf[:n]); werr != nil {
+			_ = rc.SetWriteDeadline(time.Now().Add(clientWriteTimeout))
+			_, werr := w.Write(buf[:n])
+			if werr == nil {
+				if err := rc.Flush(); !errors.Is(err, http.ErrNotSupported) {
+					werr = err
+				}
+			}
+			_ = rc.SetWriteDeadline(time.Time{})
+			if werr != nil {
 				stream.Reset(livekit.AgentHttp_HSR_ABORT, "client write failed")
 				return bridgeDone
 			}
-			_ = rc.Flush()
 		}
 		if rerr == io.EOF {
 			break

@@ -26,6 +26,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/livekit/protocol/livekit"
+
+	"github.com/livekit/livekit-server/pkg/utils"
 )
 
 func TestPreambleRoundTrip(t *testing.T) {
@@ -269,4 +271,24 @@ func TestChunkedWriteDoesNotAllocatePerChunk(t *testing.T) {
 		_, _ = bw.Write(p)
 	})
 	require.LessOrEqual(t, avg, 1.0, "chunk framing should reuse its scratch buffer")
+}
+
+func TestControlMessageRejectsRepeatedMessageAmplification(t *testing.T) {
+	req := &livekit.RegisterWorkerRequest{Endpoints: make([]*livekit.AgentHttp_AgentEndpoint, 300000)}
+	for i := range req.Endpoints {
+		req.Endpoints[i] = &livekit.AgentHttp_AgentEndpoint{}
+	}
+	var b bytes.Buffer
+	require.NoError(t, WriteControlMessage(&b, req))
+	require.Less(t, b.Len(), MaxControlMessageSize)
+	var out livekit.RegisterWorkerRequest
+	require.ErrorIs(t, ReadControlMessage(&b, &out), utils.ErrMessageComplexity)
+	require.Empty(t, out.Endpoints, "reject before allocating decoded repeated messages")
+
+	// a realistic registration still decodes
+	req.Endpoints = req.Endpoints[:2000]
+	b.Reset()
+	require.NoError(t, WriteControlMessage(&b, req))
+	require.NoError(t, ReadControlMessage(&b, &out))
+	require.Len(t, out.Endpoints, 2000)
 }

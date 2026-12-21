@@ -129,6 +129,9 @@ func (d *DataDownTrack) WritePacket(data []byte, packet *datatrack.Packet, _arri
 	}
 	if d.params.BytesTrackStats != nil {
 		d.params.BytesTrackStats.AddBytes(uint64(len(buf)), true)
+		if packet.IsFinalOfFrame {
+			d.params.BytesTrackStats.AddFrame(true)
+		}
 	}
 }
 

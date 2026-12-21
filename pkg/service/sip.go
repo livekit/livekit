@@ -129,7 +129,7 @@ func (s *SIPService) CreateSIPInboundTrunk(ctx context.Context, req *livekit.Cre
 	if s.store == nil {
 		return nil, ErrSIPNotConnected
 	}
-	if err := req.ValidateResult().LogUnlikelySoftErrors(unlikelyLoggerFromCtx(ctx)); err != nil {
+	if err := req.ValidateResultAddresses().LogUnlikelySoftErrors(unlikelyLoggerFromCtx(ctx)); err != nil {
 		return nil, twirp.WrapError(twirp.NewError(twirp.InvalidArgument, err.Error()), err)
 	}
 
@@ -197,7 +197,7 @@ func (s *SIPService) UpdateSIPInboundTrunk(ctx context.Context, req *livekit.Upd
 	if s.store == nil {
 		return nil, ErrSIPNotConnected
 	}
-	if err := req.ValidateResult().LogUnlikelySoftErrors(unlikelyLoggerFromCtx(ctx)); err != nil {
+	if err := req.ValidateResultAddresses().LogUnlikelySoftErrors(unlikelyLoggerFromCtx(ctx)); err != nil {
 		return nil, twirp.WrapError(twirp.NewError(twirp.InvalidArgument, err.Error()), err)
 	}
 
@@ -221,10 +221,12 @@ func (s *SIPService) UpdateSIPInboundTrunk(ctx context.Context, req *livekit.Upd
 	default:
 		return nil, errors.New("missing or unsupported action")
 	case livekit.UpdateSIPInboundTrunkRequestAction:
+		// Only the allowed_addresses entries the update sets or adds must be valid,
+		// so trunks that already have invalid entries can still be edited.
 		var result livekit.ValidationResult
-		info, result = a.ApplyResult(info)
+		info, result = a.ApplyResultAddresses(info)
 		if err := result.LogUnlikelySoftErrors(unlikelyLoggerFromCtx(ctx)); err != nil {
-			return nil, err
+			return nil, twirp.WrapError(twirp.NewError(twirp.InvalidArgument, err.Error()), err)
 		}
 	}
 	if err := validateInboundNumbersNoURI(info.Numbers, prevNumbers); err != nil {
@@ -329,12 +331,13 @@ func (s *SIPService) UpdateSIPOutboundTrunk(ctx context.Context, req *livekit.Up
 	}
 	switch a := req.Action.(type) {
 	default:
-		return nil, errors.New("missing or unsupported action")
+		return nil, twirp.NewError(twirp.InvalidArgument, "missing or unsupported action")
 	case livekit.UpdateSIPOutboundTrunkRequestAction:
 		var result livekit.ValidationResult
 		info, result = a.ApplyResult(info)
+		// The updated trunk failed validation (for example, the update removed its last number).
 		if err := result.LogUnlikelySoftErrors(unlikelyLoggerFromCtx(ctx)); err != nil {
-			return nil, err
+			return nil, twirp.WrapError(twirp.NewError(twirp.InvalidArgument, err.Error()), err)
 		}
 	}
 	// No additional validation needed for outbound.
@@ -646,6 +649,12 @@ func (s *SIPService) DeleteSIPDispatchRule(ctx context.Context, req *livekit.Del
 }
 
 func (s *SIPService) CreateSIPParticipant(ctx context.Context, req *livekit.CreateSIPParticipantRequest) (*livekit.SIPParticipantInfo, error) {
+	if err := EnsureSIPCallPermission(ctx); err != nil {
+		return nil, twirpAuthError(err)
+	}
+	if req.SipSourceCallId != "" {
+		return nil, psrpc.NewErrorf(psrpc.Unimplemented, "sip_source_call_id is not supported")
+	}
 	unlikelyLogger := logger.GetLogger().WithUnlikelyValues(
 		"room", req.RoomName,
 		"sipTrunk", req.SipTrunkId,
@@ -797,6 +806,18 @@ func (s *SIPService) TransferSIPParticipant(ctx context.Context, req *livekit.Tr
 		Reason:     iresp.GetReason(),
 		SipStatus:  iresp.GetSipStatus(),
 	}, nil
+}
+
+func (s *SIPService) StartSIPSensitiveInput(context.Context, *livekit.StartSIPSensitiveInputRequest) (*livekit.SensitiveInputInfo, error) {
+	return nil, psrpc.ErrUnimplemented
+}
+
+func (s *SIPService) StopSIPSensitiveInput(context.Context, *livekit.StopSIPSensitiveInputRequest) (*livekit.StopSensitiveInputResponse, error) {
+	return nil, psrpc.ErrUnimplemented
+}
+
+func (s *SIPService) ListSIPSensitiveInputs(context.Context, *livekit.ListSIPSensitiveInputsRequest) (*livekit.ListSensitiveInputsResponse, error) {
+	return nil, psrpc.ErrUnimplemented
 }
 
 func (s *SIPService) transferSIPParticipantRequest(ctx context.Context, req *livekit.TransferSIPParticipantRequest, log logger.UnlikelyLogger) (*rpc.InternalTransferSIPParticipantRequest, error) {

@@ -25,6 +25,7 @@ import (
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 
+	"github.com/livekit/livekit-server/pkg/rtc"
 	"github.com/livekit/livekit-server/pkg/testutils"
 	testclient "github.com/livekit/livekit-server/test/client"
 )
@@ -193,7 +194,14 @@ func scenarioDataUnlabeledPublish(t *testing.T) {
 				}
 			})
 
-			require.NoError(t, c1.PublishDataUnlabeled([]byte(payload)))
+			// The primary connection can be ready before the unlabeled channel opens.
+			testutils.WithTimeout(t, func() string {
+				if err := c1.PublishDataUnlabeled([]byte(payload)); err != nil {
+					require.ErrorIs(t, err, rtc.ErrDataChannelUnavailable)
+					return err.Error()
+				}
+				return ""
+			})
 
 			testutils.WithTimeout(t, func() string {
 				if received.Load() {

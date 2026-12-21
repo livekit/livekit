@@ -176,7 +176,8 @@ func (u *UpTrackManager) UpdateSubscriptionPermission(
 		u.subscriptionPermissionVersion.Update(timedVersion)
 	} else {
 		// for requests coming from the current node, use local versions
-		u.subscriptionPermissionVersion.Update(u.params.VersionGenerator.Next())
+		// Advance past remote versions even when the local clock is behind.
+		u.subscriptionPermissionVersion.Update(max(u.params.VersionGenerator.Next(), u.subscriptionPermissionVersion.Next()))
 	}
 
 	// store as is for use when migrating
@@ -321,7 +322,6 @@ func (u *UpTrackManager) parseSubscriptionPermissionsLocked(
 				u.params.Logger.Warnw(
 					"could not find subscriber for permissions update", nil,
 					"subscriberID", trackPerms.ParticipantSid,
-					"subscriptionPermission", logger.Proto(subscriptionPermission),
 				)
 				continue
 			}
@@ -335,14 +335,12 @@ func (u *UpTrackManager) parseSubscriptionPermissionsLocked(
 						"participant identity mismatch", nil,
 						"expected", subscriberIdentity,
 						"got", sub.Identity(),
-						"subscriptionPermission", logger.Proto(subscriptionPermission),
 					)
 				}
 				if sub == nil {
 					u.params.Logger.Warnw(
 						"could not find subscriber for permissions update", nil,
 						"subscriberID", trackPerms.ParticipantSid,
-						"subscriptionPermission", logger.Proto(subscriptionPermission),
 					)
 				}
 			}

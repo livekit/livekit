@@ -24,6 +24,7 @@ import (
 	"github.com/quic-go/webtransport-go"
 
 	"github.com/livekit/livekit-server/pkg/agent/endpoint/wire"
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/protocol/livekit"
 )
 
@@ -33,23 +34,49 @@ type wtSession struct {
 	sess       *webtransport.Session
 	maxStreams int
 	open       atomic.Int64
+	slots      chan struct{}
+	done       <-chan struct{}
 }
 
 // NewWebTransportSession wraps a live WebTransport session as a data-plane
-// Session. maxStreams is the soft concurrency cap used only for capacity
-// weighting; QUIC's own stream limit is the hard bound.
+// Session. maxStreams bounds active exchanges as well as capacity weighting,
+// independently of the number of streams the peer allows us to open.
 func NewWebTransportSession(sess *webtransport.Session, maxStreams int) Session {
-	return &wtSession{sess: sess, maxStreams: maxStreams}
+	if maxStreams <= 0 {
+		maxStreams = DefaultMaxStreams
+	}
+	if maxStreams > limits.MaxWorkerSessionStreams {
+		maxStreams = limits.MaxWorkerSessionStreams
+	}
+	return &wtSession{sess: sess, maxStreams: maxStreams, slots: make(chan struct{}, maxStreams), done: sess.Context().Done()}
 }
 
 func (s *wtSession) OpenStream(ctx context.Context) (Stream, error) {
-	qs, err := s.sess.OpenStreamSync(ctx)
-	if err != nil {
+	if err := s.reserve(ctx); err != nil {
 		return nil, err
 	}
-	s.open.Add(1)
+	qs, err := s.sess.OpenStreamSync(ctx)
+	if err != nil {
+		s.releaseSlot()
+		return nil, err
+	}
 	return &wtStream{sess: s, qs: qs}, nil
 }
+
+// reserve counts capacity before the potentially blocking QUIC open, so
+// concurrent callers cannot oversubscribe the configured receive-window budget.
+func (s *wtSession) reserve(ctx context.Context) error {
+	select {
+	case s.slots <- struct{}{}:
+		s.open.Add(1)
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.done:
+		return ErrNoSession
+	}
+}
+func (s *wtSession) releaseSlot() { <-s.slots; s.open.Add(-1) }
 
 func (s *wtSession) OpenStreams() int    { return int(s.open.Load()) }
 func (s *wtSession) MaxStreams() int     { return s.maxStreams }
@@ -123,7 +150,7 @@ func (s *wtStream) release() {
 	}
 	s.done = true
 	s.mu.Unlock()
-	s.sess.open.Add(-1)
+	s.sess.releaseSlot()
 }
 
 // translateStreamError turns a peer reset into the protocol's own error. Only a

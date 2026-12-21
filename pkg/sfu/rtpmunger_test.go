@@ -585,3 +585,23 @@ func TestIsOnFrameBoundary(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, r.IsOnFrameBoundary())
 }
+
+func TestOutOfOrderPacketMappingToLastSentIsDuplicate(t *testing.T) {
+	r := newRTPMunger()
+	extPkt, _ := testutils.GetTestExtPacket(&testutils.TestExtPacketParams{SequenceNumber: 100, PayloadSize: 10})
+	r.SetLastSnTs(extPkt)
+
+	extPkt, _ = testutils.GetTestExtPacket(&testutils.TestExtPacketParams{SequenceNumber: 101, PayloadSize: 10})
+	_, err := r.UpdateAndGetSnTs(extPkt, false)
+	require.NoError(t, err)
+
+	// padding only packet is dropped, last sent stays at 101
+	padPkt, _ := testutils.GetTestExtPacket(&testutils.TestExtPacketParams{SequenceNumber: 102})
+	_, err = r.UpdateAndGetSnTs(padPkt, false)
+	require.ErrorIs(t, err, errPaddingOnlyPacket)
+
+	// repeat of last sent packet arrives behind the padding packet
+	translated, err := r.UpdateAndGetSnTs(extPkt, false)
+	require.ErrorIs(t, err, errDuplicatePacket)
+	require.Equal(t, SequenceNumberOrderingDuplicate, translated.snOrdering)
+}

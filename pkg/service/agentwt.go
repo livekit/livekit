@@ -65,15 +65,18 @@ func UpgradeAgentWebTransport(w http.ResponseWriter, r *http.Request, l logger.L
 	registration agent.WorkerRegistration,
 	ok bool,
 ) {
-	claims := GetGrants(r.Context())
-	if claims == nil || claims.Video == nil || !claims.Video.Agent {
+	if EnsureAgentWorkerPermission(r.Context()) != nil {
 		HandleError(w, r, http.StatusUnauthorized, rtc.ErrPermissionDenied)
 		return
 	}
 
+	if r.Method != http.MethodConnect {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
 	registration = agent.MakeWorkerRegistration()
 	registration.ClientIP = GetClientIP(r)
-	if pv, err := strconv.Atoi(r.FormValue("protocol")); err == nil {
+	if pv, err := strconv.Atoi(r.URL.Query().Get("protocol")); err == nil {
 		registration.Protocol = agent.WorkerProtocolVersion(pv)
 	}
 
@@ -100,6 +103,29 @@ func AcceptAgentControlStream(sess *webtransport.Session, maxStreams uint32) (ag
 	if maxStreams == 0 {
 		maxStreams = endpoint.DefaultMaxStreams
 	}
+	// Workers initiate only the control stream. Drain unexpected streams so finished
+	// QUIC streams cannot accumulate in WebTransport's accept queues. Reset them
+	// with a protocol code so the worker can tell why they were dropped.
+	reset := wire.StreamCode(livekit.AgentHttp_HSR_PROTOCOL)
+	go func() {
+		for {
+			stream, err := sess.AcceptStream(sess.Context())
+			if err != nil {
+				return
+			}
+			stream.CancelRead(reset)
+			stream.CancelWrite(reset)
+		}
+	}()
+	go func() {
+		for {
+			stream, err := sess.AcceptUniStream(sess.Context())
+			if err != nil {
+				return
+			}
+			stream.CancelRead(reset)
+		}
+	}()
 	return NewWTSignalConn(sess, control), endpoint.NewWebTransportSession(sess, int(maxStreams)), true
 }
 
@@ -119,7 +145,15 @@ func NewWTSignalConn(sess *webtransport.Session, control *webtransport.Stream) a
 func (c *wtSignalConn) WriteServerMessage(msg *livekit.ServerMessage) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	return 0, wire.WriteControlMessage(c.control, msg)
+	if err := c.control.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		_ = c.Close()
+		return 0, err
+	}
+	err := wire.WriteControlMessage(c.control, msg)
+	if err != nil {
+		_ = c.Close()
+	}
+	return 0, err
 }
 
 func (c *wtSignalConn) ReadWorkerMessage() (*livekit.WorkerMessage, int, error) {

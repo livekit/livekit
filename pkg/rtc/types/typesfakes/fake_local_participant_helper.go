@@ -55,6 +55,17 @@ type FakeLocalParticipantHelper struct {
 		result1 map[livekit.TrackID]*livekit.RTPForwarderState
 		result2 error
 	}
+	IsMigratingOutStub        func(types.LocalParticipant) bool
+	isMigratingOutMutex       sync.RWMutex
+	isMigratingOutArgsForCall []struct {
+		arg1 types.LocalParticipant
+	}
+	isMigratingOutReturns struct {
+		result1 bool
+	}
+	isMigratingOutReturnsOnCall map[int]struct {
+		result1 bool
+	}
 	ResolveDataTrackStub        func(types.LocalParticipant, livekit.TrackID) types.DataResolverResult
 	resolveDataTrackMutex       sync.RWMutex
 	resolveDataTrackArgsForCall []struct {
@@ -338,6 +349,67 @@ func (fake *FakeLocalParticipantHelper) GetSubscriberForwarderStateReturnsOnCall
 		result1 map[livekit.TrackID]*livekit.RTPForwarderState
 		result2 error
 	}{result1, result2}
+}
+
+func (fake *FakeLocalParticipantHelper) IsMigratingOut(arg1 types.LocalParticipant) bool {
+	fake.isMigratingOutMutex.Lock()
+	ret, specificReturn := fake.isMigratingOutReturnsOnCall[len(fake.isMigratingOutArgsForCall)]
+	fake.isMigratingOutArgsForCall = append(fake.isMigratingOutArgsForCall, struct {
+		arg1 types.LocalParticipant
+	}{arg1})
+	stub := fake.IsMigratingOutStub
+	fakeReturns := fake.isMigratingOutReturns
+	fake.recordInvocation("IsMigratingOut", []interface{}{arg1})
+	fake.isMigratingOutMutex.Unlock()
+	if stub != nil {
+		return stub(arg1)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *FakeLocalParticipantHelper) IsMigratingOutCallCount() int {
+	fake.isMigratingOutMutex.RLock()
+	defer fake.isMigratingOutMutex.RUnlock()
+	return len(fake.isMigratingOutArgsForCall)
+}
+
+func (fake *FakeLocalParticipantHelper) IsMigratingOutCalls(stub func(types.LocalParticipant) bool) {
+	fake.isMigratingOutMutex.Lock()
+	defer fake.isMigratingOutMutex.Unlock()
+	fake.IsMigratingOutStub = stub
+}
+
+func (fake *FakeLocalParticipantHelper) IsMigratingOutArgsForCall(i int) types.LocalParticipant {
+	fake.isMigratingOutMutex.RLock()
+	defer fake.isMigratingOutMutex.RUnlock()
+	argsForCall := fake.isMigratingOutArgsForCall[i]
+	return argsForCall.arg1
+}
+
+func (fake *FakeLocalParticipantHelper) IsMigratingOutReturns(result1 bool) {
+	fake.isMigratingOutMutex.Lock()
+	defer fake.isMigratingOutMutex.Unlock()
+	fake.IsMigratingOutStub = nil
+	fake.isMigratingOutReturns = struct {
+		result1 bool
+	}{result1}
+}
+
+func (fake *FakeLocalParticipantHelper) IsMigratingOutReturnsOnCall(i int, result1 bool) {
+	fake.isMigratingOutMutex.Lock()
+	defer fake.isMigratingOutMutex.Unlock()
+	fake.IsMigratingOutStub = nil
+	if fake.isMigratingOutReturnsOnCall == nil {
+		fake.isMigratingOutReturnsOnCall = make(map[int]struct {
+			result1 bool
+		})
+	}
+	fake.isMigratingOutReturnsOnCall[i] = struct {
+		result1 bool
+	}{result1}
 }
 
 func (fake *FakeLocalParticipantHelper) ResolveDataTrack(arg1 types.LocalParticipant, arg2 livekit.TrackID) types.DataResolverResult {
