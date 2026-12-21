@@ -154,6 +154,7 @@ type Room struct {
 
 	trailer []byte
 
+	onParticipantJoined  func(p types.Participant)
 	onParticipantChanged func(p types.Participant)
 	onRoomUpdated        func()
 	onClose              func(types.RoomCloseReason) error
@@ -522,8 +523,8 @@ func (r *Room) Join(
 	r.participantOpts[participant.Identity()] = opts
 	r.participantRequestSources[participant.Identity()] = requestSource
 
-	if r.onParticipantChanged != nil {
-		r.onParticipantChanged(participant)
+	if r.onParticipantJoined != nil {
+		r.onParticipantJoined(participant)
 	}
 
 	joinTimer := time.AfterFunc(time.Minute, func() {
@@ -916,7 +917,14 @@ func (r *Room) OnCloseWithError(f func(types.RoomCloseReason) error) {
 }
 
 func (r *Room) OnParticipantChanged(f func(participant types.Participant)) {
-	r.onParticipantChanged = f
+	r.OnParticipantJoinAndChange(f, f)
+}
+
+// OnParticipantJoinAndChange separates the initial notification, made under
+// the room lock before another session can join, from subsequent updates.
+func (r *Room) OnParticipantJoinAndChange(join, change func(types.Participant)) {
+	r.onParticipantJoined = join
+	r.onParticipantChanged = change
 }
 
 func (r *Room) SendDataPacket(dp *livekit.DataPacket, kind livekit.DataPacket_Kind) {

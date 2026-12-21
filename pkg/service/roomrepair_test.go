@@ -36,20 +36,14 @@ type delayedParticipantStore struct {
 	ObjectStore
 	entered, resume chan struct{}
 	holdAfter       bool
+	delayMetadata   string
 }
 
 func (s *delayedParticipantStore) RepairParticipant(ctx context.Context, name livekit.RoomName, observed, p *livekit.ParticipantInfo) error {
-	return s.delay(func() error { return s.ObjectStore.RepairParticipant(context.WithoutCancel(ctx), name, observed, p) })
-}
-
-func (s *delayedParticipantStore) StoreParticipant(ctx context.Context, name livekit.RoomName, p *livekit.ParticipantInfo) error {
-	if p.Metadata != "in flight" {
-		return s.ObjectStore.StoreParticipant(ctx, name, p)
+	if p.Metadata != s.delayMetadata {
+		return s.ObjectStore.RepairParticipant(ctx, name, observed, p)
 	}
-	return s.delay(func() error { return s.ObjectStore.StoreParticipant(context.WithoutCancel(ctx), name, p) })
-}
-
-func (s *delayedParticipantStore) delay(write func() error) error {
+	write := func() error { return s.ObjectStore.RepairParticipant(context.WithoutCancel(ctx), name, observed, p) }
 	var err error
 	if s.holdAfter {
 		err = write()
@@ -63,12 +57,14 @@ func (s *delayedParticipantStore) delay(write func() error) error {
 }
 
 func TestParticipantWriteDuringLeave(t *testing.T) {
-	for _, replace := range []bool{false, true} {
-		t.Run(fmt.Sprintf("replace=%t", replace), func(t *testing.T) {
+	for _, scenario := range []string{"leave", "replacement before write", "replacement before reply", "replacement before delete", "missing entry before replacement"} {
+		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			rm, router, store := reassertTestRoomManager(t, testConfig(t))
-			// Delay the write past leave, or just its reply past a new session's join.
-			gate := &delayedParticipantStore{ObjectStore: store, entered: make(chan struct{}), resume: make(chan struct{}), holdAfter: replace}
+			gate := &delayedParticipantStore{
+				ObjectStore: store, entered: make(chan struct{}), resume: make(chan struct{}),
+				holdAfter: scenario == "replacement before reply", delayMetadata: "in flight",
+			}
 			rm.roomStore = gate
 			resume := sync.OnceFunc(func() { close(gate.resume) })
 			defer resume()
@@ -82,6 +78,10 @@ func TestParticipantWriteDuringLeave(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, string(p.ID()), got.Sid)
 
+			if scenario == "leave" || scenario == "missing entry before replacement" {
+				// An update filling a missing entry can still land after leave.
+				require.NoError(t, store.DeleteParticipant(ctx, name, p.Identity(), p.ID()))
+			}
 			p.ToProtoReturns(&livekit.ParticipantInfo{Identity: "alice", Sid: string(p.ID()), Metadata: "in flight"})
 			done := make(chan struct{})
 			go func() {
@@ -93,9 +93,16 @@ func TestParticipantWriteDuringLeave(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("participant update did not reach the store")
 			}
+			if scenario == "replacement before reply" {
+				got, err := store.LoadParticipant(ctx, name, p.Identity())
+				require.NoError(t, err)
+				require.Equal(t, "in flight", got.Metadata)
+			}
 			p.IsDisconnectedReturns(true)
 			room.RemoveParticipant(p.Identity(), p.ID(), types.ParticipantCloseReasonClientRequestLeave)
-			require.NoError(t, store.DeleteParticipant(ctx, name, p.Identity(), p.ID()))
+			if scenario != "replacement before delete" {
+				require.NoError(t, store.DeleteParticipant(ctx, name, p.Identity(), p.ID()))
+			}
 			finishWrite := func() {
 				t.Helper()
 				resume()
@@ -105,13 +112,27 @@ func TestParticipantWriteDuringLeave(t *testing.T) {
 					t.Fatal("participant update did not finish")
 				}
 			}
-			if replace {
+			if scenario != "leave" {
 				next := rtc.NewMockParticipant(p.Identity(), types.CurrentProtocol, false, false, room.LocalParticipantListener())
 				require.NoError(t, room.Join(next, nil, &rtc.ParticipantOptions{}, nil))
+				check := func(metadata string) {
+					t.Helper()
+					got, err := store.LoadParticipant(ctx, name, p.Identity())
+					require.NoError(t, err)
+					require.Equal(t, string(next.ID()), got.Sid)
+					require.Equal(t, metadata, got.Metadata)
+				}
+				check("")
+				next.ToProtoReturns(&livekit.ParticipantInfo{Identity: "alice", Sid: string(next.ID()), Metadata: "updated"})
+				next.SetMetadata("updated")
+				check("updated")
+				// An old callback that first reads the store after replacement
+				// must also leave the new session alone.
+				p.ToProtoReturns(&livekit.ParticipantInfo{Identity: "alice", Sid: string(p.ID()), Metadata: "late"})
+				require.NoError(t, rm.updateParticipant(ctx, name, p))
+				check("updated")
 				finishWrite()
-				got, err := store.LoadParticipant(ctx, name, p.Identity())
-				require.NoError(t, err)
-				require.Equal(t, string(next.ID()), got.Sid)
+				check("updated")
 				return
 			}
 

@@ -232,9 +232,9 @@ func TestRoomStoreWritesDuringClose(t *testing.T) {
 
 				p := &typesfakes.FakeParticipant{}
 				p.ToProtoReturns(&livekit.ParticipantInfo{Identity: "alice", Sid: "PA_new"})
-				rm.persistParticipant(ctx, next, p)
+				rm.persistParticipant(ctx, next, p, true)
 				p.ToProtoReturns(&livekit.ParticipantInfo{Identity: "alice", Sid: "PA_old"})
-				rm.persistParticipant(ctx, old, p)
+				rm.persistParticipant(ctx, old, p, true)
 				participant, err := store.LoadParticipant(ctx, name, "alice")
 				require.NoError(t, err)
 				require.Equal(t, "PA_new", participant.Sid)

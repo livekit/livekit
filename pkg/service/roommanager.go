@@ -722,7 +722,7 @@ func (r *RoomManager) StartSession(
 		}
 	}
 
-	r.persistParticipant(ctx, room, participant)
+	r.persistParticipant(ctx, room, participant, false)
 
 	persistRoomForParticipantCount := func(proto *livekit.Room) {
 		if !participant.Hidden() {
@@ -780,12 +780,20 @@ func (r *RoomManager) persistRoom(ctx context.Context, room *rtc.Room, info *liv
 	})
 }
 
-func (r *RoomManager) persistParticipant(ctx context.Context, room *rtc.Room, p types.Participant) {
+func (r *RoomManager) persistParticipant(ctx context.Context, room *rtc.Room, p types.Participant, joining bool) {
 	room.PersistIfOpen(func() {
 		if p.IsClosed() || p.IsDisconnected() || r.isSuperseded(room) {
 			return
 		}
-		if err := r.roomStore.StoreParticipant(ctx, room.Name(), p.ToProto()); err != nil {
+		// Only Join can replace another SID. It holds the room lock through
+		// publication, so neither path may look the participant up in the room.
+		var err error
+		if joining {
+			err = r.roomStore.StoreParticipant(ctx, room.Name(), p.ToProto())
+		} else {
+			err = r.updateParticipant(ctx, room.Name(), p)
+		}
+		if err != nil {
 			room.Logger().Errorw("could not store participant", err)
 		}
 		// Even a timed-out write can land after the leave callback's delete.
@@ -797,6 +805,19 @@ func (r *RoomManager) persistParticipant(ctx context.Context, room *rtc.Room, p 
 			}
 		}
 	})
+}
+
+func (r *RoomManager) updateParticipant(ctx context.Context, name livekit.RoomName, p types.Participant) error {
+	observed, err := r.roomStore.LoadParticipant(ctx, name, p.Identity())
+	if err != nil && !errors.Is(err, ErrParticipantNotFound) {
+		return err
+	}
+	if observed != nil && observed.Sid != string(p.ID()) {
+		return nil
+	}
+	// A replacement can join even after the SID check. Compare the entry
+	// atomically at the write, including when filling a missing entry.
+	return r.roomStore.RepairParticipant(ctx, name, observed, p.ToProto())
 }
 
 func (r *RoomManager) deleteParticipantAfterWrite(ctx context.Context, name livekit.RoomName, p types.Participant, timeout time.Duration) error {
@@ -891,9 +912,10 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 		r.persistRoom(ctx, newRoom, newRoom.ToProto())
 	})
 
-	newRoom.OnParticipantChanged(func(p types.Participant) {
-		r.persistParticipant(ctx, newRoom, p)
-	})
+	newRoom.OnParticipantJoinAndChange(
+		func(p types.Participant) { r.persistParticipant(ctx, newRoom, p, true) },
+		func(p types.Participant) { r.persistParticipant(ctx, newRoom, p, false) },
+	)
 
 	r.rooms[roomName] = newRoom
 

@@ -17,6 +17,7 @@ package service_test
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/redis/go-redis/v9"
@@ -26,6 +27,8 @@ import (
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/utils/guid"
 
+	"github.com/livekit/livekit-server/pkg/rtc"
+	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/service"
 )
 
@@ -117,4 +120,80 @@ func TestParticipantRepairComparesTheValueAtWriteTime(t *testing.T) {
 	got, err := store.LoadParticipant(ctx, name, "p")
 	require.NoError(t, err)
 	require.True(t, proto.Equal(updated, got), "a repair overwrote a change made after its read")
+}
+
+// Pause the next participant script after RedisStore has read the old entry.
+// The replacement must also win if only the script's reply is delayed.
+type delayedParticipantScript struct {
+	redis.UniversalClient
+	key             string
+	armed           atomic.Bool
+	holdAfter       bool
+	entered, resume chan struct{}
+}
+
+func (c *delayedParticipantScript) EvalSha(ctx context.Context, sha string, keys []string, args ...any) *redis.Cmd {
+	if len(keys) == 0 || keys[0] != c.key || !c.armed.Swap(false) {
+		return c.UniversalClient.EvalSha(ctx, sha, keys, args...)
+	}
+	pause := func() {
+		close(c.entered)
+		<-c.resume
+	}
+	if c.holdAfter {
+		defer pause()
+	} else {
+		pause()
+	}
+	return c.UniversalClient.EvalSha(ctx, sha, keys, args...)
+}
+
+func TestParticipantUpdateDuringRejoinOnRedisStore(t *testing.T) {
+	for _, scenario := range []string{"before write", "before reply"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			rc := redisClientDocker(t)
+			name := livekit.RoomName(guid.New("RM_"))
+			gate := &delayedParticipantScript{
+				UniversalClient: rc, key: service.RoomParticipantsPrefix + string(name),
+				holdAfter: scenario == "before reply", entered: make(chan struct{}), resume: make(chan struct{}),
+			}
+			resume := sync.OnceFunc(func() { close(gate.resume) })
+			defer resume()
+			router, id := redisRouterFor(t, rc)
+			room := runningRoom(t, gate, router, id, name).GetRoom(ctx, name)
+			store := service.NewRedisStore(rc)
+			p := rtc.NewMockParticipant("alice", types.CurrentProtocol, false, false, room.LocalParticipantListener())
+			require.NoError(t, room.Join(p, nil, &rtc.ParticipantOptions{}, nil))
+			// Load the update script so EVALSHA executes it even in a fresh store.
+			p.SetMetadata("")
+			p.ToProtoReturns(&livekit.ParticipantInfo{Identity: "alice", Sid: string(p.ID()), Metadata: "old"})
+			gate.armed.Store(true)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				p.SetMetadata("old")
+			}()
+			waitForRoomOperation(t, gate.entered)
+			got, err := store.LoadParticipant(ctx, name, p.Identity())
+			require.NoError(t, err)
+			require.Equal(t, gate.holdAfter, got.Metadata == "old")
+
+			p.IsDisconnectedReturns(true)
+			room.RemoveParticipant(p.Identity(), p.ID(), types.ParticipantCloseReasonDuplicateIdentity)
+			// Publish over the old entry before the old session's delete.
+			next := rtc.NewMockParticipant(p.Identity(), types.CurrentProtocol, false, false, room.LocalParticipantListener())
+			require.NoError(t, room.Join(next, nil, &rtc.ParticipantOptions{}, nil))
+			check := func() {
+				t.Helper()
+				got, err := store.LoadParticipant(ctx, name, next.Identity())
+				require.NoError(t, err)
+				require.True(t, proto.Equal(next.ToProto(), got), "unexpected participant %v", got)
+			}
+			check()
+			resume()
+			waitForRoomOperation(t, done)
+			check()
+		})
+	}
 }
