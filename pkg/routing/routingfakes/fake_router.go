@@ -211,12 +211,13 @@ type FakeRouter struct {
 	stopMutex       sync.RWMutex
 	stopArgsForCall []struct {
 	}
-	TakeOverRoomNodeStub        func(context.Context, livekit.RoomName, livekit.NodeID) (livekit.NodeID, error)
+	TakeOverRoomNodeStub        func(context.Context, livekit.RoomName, livekit.NodeID, bool) (livekit.NodeID, error)
 	takeOverRoomNodeMutex       sync.RWMutex
 	takeOverRoomNodeArgsForCall []struct {
 		arg1 context.Context
 		arg2 livekit.RoomName
 		arg3 livekit.NodeID
+		arg4 bool
 	}
 	takeOverRoomNodeReturns struct {
 		result1 livekit.NodeID
@@ -1203,20 +1204,21 @@ func (fake *FakeRouter) StopCalls(stub func()) {
 	fake.StopStub = stub
 }
 
-func (fake *FakeRouter) TakeOverRoomNode(arg1 context.Context, arg2 livekit.RoomName, arg3 livekit.NodeID) (livekit.NodeID, error) {
+func (fake *FakeRouter) TakeOverRoomNode(arg1 context.Context, arg2 livekit.RoomName, arg3 livekit.NodeID, arg4 bool) (livekit.NodeID, error) {
 	fake.takeOverRoomNodeMutex.Lock()
 	ret, specificReturn := fake.takeOverRoomNodeReturnsOnCall[len(fake.takeOverRoomNodeArgsForCall)]
 	fake.takeOverRoomNodeArgsForCall = append(fake.takeOverRoomNodeArgsForCall, struct {
 		arg1 context.Context
 		arg2 livekit.RoomName
 		arg3 livekit.NodeID
-	}{arg1, arg2, arg3})
+		arg4 bool
+	}{arg1, arg2, arg3, arg4})
 	stub := fake.TakeOverRoomNodeStub
 	fakeReturns := fake.takeOverRoomNodeReturns
-	fake.recordInvocation("TakeOverRoomNode", []interface{}{arg1, arg2, arg3})
+	fake.recordInvocation("TakeOverRoomNode", []interface{}{arg1, arg2, arg3, arg4})
 	fake.takeOverRoomNodeMutex.Unlock()
 	if stub != nil {
-		return stub(arg1, arg2, arg3)
+		return stub(arg1, arg2, arg3, arg4)
 	}
 	if specificReturn {
 		return ret.result1, ret.result2
@@ -1230,17 +1232,17 @@ func (fake *FakeRouter) TakeOverRoomNodeCallCount() int {
 	return len(fake.takeOverRoomNodeArgsForCall)
 }
 
-func (fake *FakeRouter) TakeOverRoomNodeCalls(stub func(context.Context, livekit.RoomName, livekit.NodeID) (livekit.NodeID, error)) {
+func (fake *FakeRouter) TakeOverRoomNodeCalls(stub func(context.Context, livekit.RoomName, livekit.NodeID, bool) (livekit.NodeID, error)) {
 	fake.takeOverRoomNodeMutex.Lock()
 	defer fake.takeOverRoomNodeMutex.Unlock()
 	fake.TakeOverRoomNodeStub = stub
 }
 
-func (fake *FakeRouter) TakeOverRoomNodeArgsForCall(i int) (context.Context, livekit.RoomName, livekit.NodeID) {
+func (fake *FakeRouter) TakeOverRoomNodeArgsForCall(i int) (context.Context, livekit.RoomName, livekit.NodeID, bool) {
 	fake.takeOverRoomNodeMutex.RLock()
 	defer fake.takeOverRoomNodeMutex.RUnlock()
 	argsForCall := fake.takeOverRoomNodeArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
 }
 
 func (fake *FakeRouter) TakeOverRoomNodeReturns(result1 livekit.NodeID, result2 error) {

@@ -17,6 +17,7 @@ package service_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
@@ -69,11 +70,11 @@ func TestTakeOverRoomNodeReplacesOnlyTheNamedNode(t *testing.T) {
 	b := redisRouterOn(t, rc, "ND_b")
 
 	require.NoError(t, rc.HSet(ctx, routing.NodeRoomKey, string(room), "ND_c").Err())
-	owner, err := b.TakeOverRoomNode(ctx, room, "ND_a")
+	owner, err := b.TakeOverRoomNode(ctx, room, "ND_a", true)
 	require.NoError(t, err)
 	require.Equal(t, livekit.NodeID("ND_c"), owner, "a record naming a third node is kept")
 
-	owner, err = b.TakeOverRoomNode(ctx, room, "ND_c")
+	owner, err = b.TakeOverRoomNode(ctx, room, "ND_c", true)
 	require.NoError(t, err)
 	require.Equal(t, livekit.NodeID("ND_b"), owner)
 	require.Equal(t, "ND_b", rc.HGet(ctx, routing.NodeRoomKey, string(room)).Val())
@@ -97,4 +98,41 @@ func TestClearRoomStateClearsOnlyThisNodesRecord(t *testing.T) {
 	require.Equal(t, redis.Nil, rc.HGet(ctx, routing.NodeRoomKey, string(room)).Err(), "this node's record was kept")
 
 	require.NoError(t, a.ClearRoomState(ctx, room), "clearing an absent record")
+}
+
+func TestTakeoverAndConfirmationAreOrdered(t *testing.T) {
+	ctx := context.Background()
+	rc := redisClientDocker(t)
+	room := livekit.RoomName(guid.New("RM_"))
+	a := redisRouterOn(t, rc, "ND_a")
+	b := redisRouterOn(t, rc, "ND_b")
+	require.NoError(t, a.SetNodeForRoom(ctx, room, "ND_a"))
+
+	// The grace period elapsed, but A confirmed after B's last observation.
+	confirmed, err := b.IsRoomNodeConfirmed(ctx, room, "ND_a")
+	require.NoError(t, err)
+	require.False(t, confirmed)
+	require.NoError(t, a.ConfirmRoomNode(ctx, room, time.Minute))
+	owner, err := b.TakeOverRoomNode(ctx, room, "ND_a", true)
+	require.NoError(t, err)
+	require.Equal(t, livekit.NodeID("ND_a"), owner)
+	require.ErrorIs(t, b.ConfirmRoomNode(ctx, room, time.Minute), routing.ErrRoomNotOnThisNode)
+
+	// Unavailable owners can be replaced even while their confirmation lives.
+	owner, err = b.TakeOverRoomNode(ctx, room, "ND_a", false)
+	require.NoError(t, err)
+	require.Equal(t, livekit.NodeID("ND_b"), owner)
+	require.ErrorIs(t, a.ConfirmRoomNode(ctx, room, time.Minute), routing.ErrRoomNotOnThisNode)
+	confirmed, err = b.IsRoomNodeConfirmed(ctx, room, "ND_a")
+	require.NoError(t, err)
+	require.False(t, confirmed)
+
+	// Neither takeover path may recreate a record cleared during cleanup.
+	require.NoError(t, b.ClearRoomState(ctx, room))
+	for _, grace := range []bool{true, false} {
+		owner, err = a.TakeOverRoomNode(ctx, room, "ND_b", grace)
+		require.NoError(t, err)
+		require.Empty(t, owner)
+	}
+	require.ErrorIs(t, rc.HGet(ctx, routing.NodeRoomKey, string(room)).Err(), redis.Nil)
 }

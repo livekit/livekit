@@ -232,12 +232,14 @@ func (r *RoomManager) reassertRoom(ctx context.Context, room *rtc.Room, interval
 		}
 		from := owner
 		if err = calls.do(func(ctx context.Context) (err error) {
-			owner, err = r.router.TakeOverRoomNode(ctx, roomName, from)
+			owner, err = r.router.TakeOverRoomNode(ctx, roomName, from, available)
 			return err
 		}); err != nil {
 			return false, err
 		}
 		if owner != self {
+			// The owner changed or confirmed since our observation. Restart grace.
+			r.unconfirmed.Delete(roomName)
 			return false, nil
 		}
 		room.Logger().Infow("took over the room", "fromNodeID", from)

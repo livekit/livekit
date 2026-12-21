@@ -78,7 +78,7 @@ func (r *LocalRouter) ReassertRoomNode(_ context.Context, _ livekit.RoomName) (l
 	return r.currentNode.NodeID(), false, nil
 }
 
-func (r *LocalRouter) TakeOverRoomNode(_ context.Context, _ livekit.RoomName, _ livekit.NodeID) (livekit.NodeID, error) {
+func (r *LocalRouter) TakeOverRoomNode(_ context.Context, _ livekit.RoomName, _ livekit.NodeID, _ bool) (livekit.NodeID, error) {
 	return r.currentNode.NodeID(), nil
 }
 

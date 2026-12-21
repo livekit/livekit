@@ -144,8 +144,9 @@ type Router interface {
 	// record, and returns the node the record names and whether this call recorded it.
 	ReassertRoomNode(ctx context.Context, roomName livekit.RoomName) (livekit.NodeID, bool, error)
 	// TakeOverRoomNode records this node for a room whose record names fromNode, and returns the
-	// node the record names after.
-	TakeOverRoomNode(ctx context.Context, roomName livekit.RoomName, fromNode livekit.NodeID) (livekit.NodeID, error)
+	// node the record names after, or "" if absent. When requireUnconfirmed is set, a
+	// confirmation by fromNode prevents the takeover.
+	TakeOverRoomNode(ctx context.Context, roomName livekit.RoomName, fromNode livekit.NodeID, requireUnconfirmed bool) (livekit.NodeID, error)
 	// ConfirmRoomNode records, for ttl, that this node runs the room its record names it for.
 	ConfirmRoomNode(ctx context.Context, roomName livekit.RoomName, ttl time.Duration) error
 	// ReleaseRoomNode removes this node's confirmation for a room it no longer runs.
