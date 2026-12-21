@@ -86,8 +86,9 @@ func secretFileHasOthersPermission(sd *windows.SECURITY_DESCRIPTOR) (bool, error
 				continue
 			}
 			sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
-			if !sid.Equals(owner) && !sid.IsWellKnown(windows.WinLocalSystemSid) &&
-				!sid.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+			// OWNER RIGHTS stands for the file's current owner, checked above.
+			if !sid.Equals(owner) && !sid.IsWellKnown(windows.WinCreatorOwnerRightsSid) &&
+				!sid.IsWellKnown(windows.WinLocalSystemSid) && !sid.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
 				return true, nil
 			}
 		default:

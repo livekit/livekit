@@ -128,6 +128,8 @@ func TestSecretFileWindowsSecurityDescriptor(t *testing.T) {
 		{name: "users group owner", sddl: "O:BUD:P(A;;FA;;;BU)", others: true},
 		{name: "everyone owner", sddl: "O:WDD:P(A;;FA;;;WD)", others: true},
 		{name: "authenticated users owner", sddl: "O:AUD:P(A;;FA;;;AU)", others: true},
+		{name: "owner rights only", sddl: fmt.Sprintf("O:%sD:P(A;;FR;;;OW)", owner)},
+		{name: "owner rights with a group owner", sddl: "O:BUD:P(A;;FR;;;OW)", others: true},
 		{name: "missing owner", sddl: "D:P(A;;FA;;;SY)", others: true},
 		{name: "missing DACL", sddl: fmt.Sprintf("O:%s", owner), wantError: true},
 		{name: "empty DACL", sddl: fmt.Sprintf("O:%sD:P", owner)},
