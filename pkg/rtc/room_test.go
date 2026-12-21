@@ -383,15 +383,20 @@ func TestPushAndDequeueUpdates(t *testing.T) {
 	}
 }
 
+// Keep the callback and method signatures usable by existing callers.
+var _ interface {
+	Close(types.RoomCloseReason)
+	OnClose(func(types.RoomCloseReason))
+} = (*Room)(nil)
+
 func TestRoomClosure(t *testing.T) {
 	t.Run("room closes after participant leaves", func(t *testing.T) {
 		rm := newRoomWithParticipants(t, testRoomOpts{num: 1})
 		isClosed := false
 		var closeReason types.RoomCloseReason
-		rm.OnClose(func(reason types.RoomCloseReason) error {
+		rm.OnClose(func(reason types.RoomCloseReason) {
 			isClosed = true
 			closeReason = reason
-			return nil
 		})
 		p := rm.GetParticipants()[0]
 		rm.lock.Lock()
@@ -416,9 +421,8 @@ func TestRoomClosure(t *testing.T) {
 	closeDuringRemove := func(t *testing.T, priorDeparture bool) bool {
 		rm := newRoomWithParticipants(t, testRoomOpts{num: 1})
 		var isClosed atomic.Bool
-		rm.OnClose(func(types.RoomCloseReason) error {
+		rm.OnClose(func(types.RoomCloseReason) {
 			isClosed.Store(true)
-			return nil
 		})
 
 		rm.lock.Lock()
@@ -464,10 +468,9 @@ func TestRoomClosure(t *testing.T) {
 		rm := newRoomWithParticipants(t, testRoomOpts{num: 0})
 		isClosed := false
 		var closeReason types.RoomCloseReason
-		rm.OnClose(func(reason types.RoomCloseReason) error {
+		rm.OnClose(func(reason types.RoomCloseReason) {
 			isClosed = true
 			closeReason = reason
-			return nil
 		})
 		require.NotZero(t, rm.protoRoom.EmptyTimeout)
 		rm.CloseIfEmpty()
@@ -479,10 +482,9 @@ func TestRoomClosure(t *testing.T) {
 		rm := newRoomWithParticipants(t, testRoomOpts{num: 0})
 		isClosed := false
 		var closeReason types.RoomCloseReason
-		rm.OnClose(func(reason types.RoomCloseReason) error {
+		rm.OnClose(func(reason types.RoomCloseReason) {
 			isClosed = true
 			closeReason = reason
-			return nil
 		})
 		rm.lock.Lock()
 		rm.protoRoom.EmptyTimeout = 1

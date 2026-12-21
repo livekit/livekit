@@ -146,6 +146,12 @@ type Room struct {
 
 	closed chan struct{}
 
+	// Join can notify the store while holding lock. Admission must not take
+	// that lock or hold a lock across I/O or participant shutdown.
+	storeMu         sync.Mutex
+	storeWrites     int
+	storeWritesDone chan struct{}
+
 	trailer []byte
 
 	onParticipantChanged func(p types.Participant)
@@ -301,6 +307,7 @@ func NewRoom(
 		batchedUpdates:                       make(map[livekit.ParticipantIdentity]*ParticipantUpdate),
 		publisherUpdatesSentAt:               make(map[livekit.ParticipantIdentity]time.Time),
 		closed:                               make(chan struct{}),
+		storeWritesDone:                      make(chan struct{}),
 		trailer:                              []byte(utils.RandomSecret()),
 		disconnectSignalOnResumeParticipants: make(map[livekit.ParticipantIdentity]time.Time),
 		disconnectSignalOnResumeNoMessagesParticipants: make(map[livekit.ParticipantIdentity]*disconnectSignalOnResumeNoMessages),
@@ -823,7 +830,45 @@ func (r *Room) CloseIfEmpty() {
 	}
 }
 
-func (r *Room) Close(reason types.RoomCloseReason) error {
+// PersistIfOpen admits an ordinary store write only while this instance is open.
+func (r *Room) PersistIfOpen(write func()) {
+	if !r.beginStoreWrite() {
+		return
+	}
+	defer r.endStoreWrite()
+	write()
+}
+
+func (r *Room) beginStoreWrite() bool {
+	r.storeMu.Lock()
+	defer r.storeMu.Unlock()
+	if r.IsClosed() {
+		return false
+	}
+	r.storeWrites++
+	return true
+}
+
+func (r *Room) endStoreWrite() {
+	r.storeMu.Lock()
+	defer r.storeMu.Unlock()
+	r.storeWrites--
+	if r.storeWrites == 0 && r.IsClosed() {
+		close(r.storeWritesDone)
+	}
+}
+
+// StoreWritesDone closes once the room has closed and all admitted writes have returned.
+func (r *Room) StoreWritesDone() <-chan struct{} {
+	return r.storeWritesDone
+}
+
+func (r *Room) Close(reason types.RoomCloseReason) {
+	_ = r.CloseWithError(reason)
+}
+
+// CloseWithError reports the synchronous cleanup error to the caller that closes the room.
+func (r *Room) CloseWithError(reason types.RoomCloseReason) error {
 	r.lock.Lock()
 	select {
 	case <-r.closed:
@@ -832,7 +877,12 @@ func (r *Room) Close(reason types.RoomCloseReason) error {
 	default:
 		// fall through
 	}
+	r.storeMu.Lock()
 	close(r.closed)
+	if r.storeWrites == 0 {
+		close(r.storeWritesDone)
+	}
+	r.storeMu.Unlock()
 	r.lock.Unlock()
 
 	r.logger.Infow("closing room", "reason", reason)
@@ -849,7 +899,19 @@ func (r *Room) Close(reason types.RoomCloseReason) error {
 	return nil
 }
 
-func (r *Room) OnClose(f func(types.RoomCloseReason) error) {
+func (r *Room) OnClose(f func(types.RoomCloseReason)) {
+	if f == nil {
+		r.onClose = nil
+		return
+	}
+	r.OnCloseWithError(func(reason types.RoomCloseReason) error {
+		f(reason)
+		return nil
+	})
+}
+
+// OnCloseWithError registers a close callback whose error is returned by CloseWithError.
+func (r *Room) OnCloseWithError(f func(types.RoomCloseReason) error) {
 	r.onClose = f
 }
 
@@ -922,6 +984,10 @@ func (r *Room) AddAgentDispatch(dispatch *livekit.AgentDispatch) (*livekit.Agent
 func (r *Room) DeleteAgentDispatch(dispatchID string) (*livekit.AgentDispatch, error) {
 	r.agentDispatchMu.Lock()
 	defer r.agentDispatchMu.Unlock()
+	if !r.beginStoreWrite() {
+		return nil, ErrRoomClosed
+	}
+	defer r.endStoreWrite()
 
 	r.lock.Lock()
 	ad := r.agentDispatches[dispatchID]
@@ -1950,7 +2016,9 @@ func (r *Room) launchTargetAgents(ads []*agentDispatch, p types.Participant, job
 
 func (r *Room) handleNewJobs(ad *livekit.AgentDispatch, inc *sutils.IncrementalDispatcher[*livekit.Job]) {
 	inc.ForEach(func(job *livekit.Job) {
-		r.agentStore.StoreAgentJob(context.Background(), job)
+		r.PersistIfOpen(func() {
+			r.agentStore.StoreAgentJob(context.Background(), job)
+		})
 		r.lock.Lock()
 		ad.State.Jobs = append(ad.State.Jobs, job)
 		if job.State != nil && job.State.ParticipantIdentity != "" {
@@ -1980,6 +2048,10 @@ func (r *Room) DebugInfo() map[string]any {
 func (r *Room) createAgentDispatch(dispatch *livekit.AgentDispatch) (*agentDispatch, error) {
 	r.agentDispatchMu.Lock()
 	defer r.agentDispatchMu.Unlock()
+	if !r.beginStoreWrite() {
+		return nil, ErrRoomClosed
+	}
+	defer r.endStoreWrite()
 
 	dispatch.State = &livekit.AgentDispatchState{
 		CreatedAt: time.Now().UnixNano(),

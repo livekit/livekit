@@ -39,6 +39,7 @@ import (
 	"github.com/livekit/livekit-server/pkg/routing/routingfakes"
 	"github.com/livekit/livekit-server/pkg/rtc"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
+	"github.com/livekit/livekit-server/pkg/rtc/types/typesfakes"
 	"github.com/livekit/livekit-server/pkg/telemetry/telemetryfakes"
 )
 
@@ -114,6 +115,154 @@ func TestDeleteRoomThroughManager(t *testing.T) {
 			if scenario == "recreated" {
 				require.Equal(t, "replacement", stored.Metadata)
 			}
+		})
+	}
+}
+
+type pausedMetadataStore struct {
+	*LocalStore
+	entered, resume chan struct{}
+	once            sync.Once
+}
+
+func (s *pausedMetadataStore) StoreRoom(ctx context.Context, room *livekit.Room, internal *livekit.RoomInternal) error {
+	if room.Metadata == "in flight" {
+		s.once.Do(func() {
+			close(s.entered)
+			<-s.resume
+		})
+	}
+	return s.LocalStore.StoreRoom(ctx, room, internal)
+}
+
+func TestRoomStoreWritesDuringClose(t *testing.T) {
+	for _, scenario := range []string{"public delete", "same SID replacement", "shutdown", "idle shutdown"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := WithGrants(t.Context(), &auth.ClaimGrants{Video: &auth.VideoGrant{RoomCreate: true}}, "")
+			rm, router, store := reassertTestRoomManager(t, testConfig(t))
+			paused := &pausedMetadataStore{LocalStore: store, entered: make(chan struct{}), resume: make(chan struct{})}
+			rm.roomStore = paused
+			resume := sync.OnceFunc(func() { close(paused.resume) })
+			defer resume()
+			const name = "updating"
+			info, err := rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: name})
+			require.NoError(t, err)
+			old := rm.GetRoom(ctx, name)
+			old.SetMetadata("in flight")
+			select {
+			case <-paused.entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("metadata callback did not reach the store")
+			}
+
+			wait := func(done <-chan error) {
+				t.Helper()
+				select {
+				case err := <-done:
+					require.NoError(t, err)
+				case <-time.After(3 * time.Second):
+					t.Fatal("room operation did not finish")
+				}
+			}
+			done := make(chan error, 1)
+			closeIdle := func() {
+				go func() {
+					old.Close(types.RoomCloseReasonIdleTimeout)
+					done <- nil
+				}()
+				wait(done)
+			}
+			switch scenario {
+			case "public delete":
+				router.CreateRoomReturns(info, nil)
+				client := &rpcfakes.FakeTypedRoomClient{}
+				client.DeleteRoomCalls(func(ctx context.Context, _ rpc.RoomTopic, req *livekit.DeleteRoomRequest, _ ...psrpc.RequestOption) (*livekit.DeleteRoomResponse, error) {
+					return rm.DeleteRoom(ctx, req)
+				})
+				svc := &RoomService{router: router, roomStore: store, roomClient: client, topicFormatter: rpc.NewTopicFormatter()}
+				go func() {
+					_, err := svc.DeleteRoom(ctx, &livekit.DeleteRoomRequest{Room: name})
+					done <- err
+				}()
+				require.Eventually(t, old.IsClosed, time.Second, time.Millisecond)
+				select {
+				case err := <-done:
+					t.Fatalf("delete returned before the write finished: %v", err)
+				case <-time.After(50 * time.Millisecond):
+				}
+				// Waiting for a write during close must not block unrelated rooms.
+				created := make(chan error, 1)
+				go func() {
+					_, err := rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: "other"})
+					created <- err
+				}()
+				wait(created)
+				require.Zero(t, router.ClearRoomStateCallCount())
+				resume()
+				wait(done)
+				require.Equal(t, 1, router.ClearRoomStateCallCount())
+			case "same SID replacement":
+				// Keep cleanup behind a repair so allocation reuses the old SID.
+				unlock := sync.OnceFunc(rm.roomLocks.lock(name))
+				defer unlock()
+				closeIdle()
+				go func() {
+					_, err := rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: name, Metadata: "replacement", SyncStreams: true})
+					done <- err
+				}()
+				select {
+				case err := <-done:
+					t.Fatalf("replacement raced the retiring write: %v", err)
+				case <-time.After(50 * time.Millisecond):
+				}
+				resume()
+				wait(done)
+				unlock()
+				require.Eventually(t, rm.RoomWorkDrained, time.Second, time.Millisecond)
+				next := rm.GetRoom(ctx, name)
+				require.NotNil(t, next)
+				require.NotSame(t, old, next)
+				require.Equal(t, old.ID(), next.ID())
+				// A callback that starts late must not overwrite the replacement.
+				rm.persistRoom(ctx, old, old.ToProto())
+				stored, internal, err := store.LoadRoom(ctx, name, true)
+				require.NoError(t, err)
+				require.Equal(t, "replacement", stored.Metadata)
+				require.True(t, internal.GetSyncStreams())
+
+				p := &typesfakes.FakeParticipant{}
+				p.ToProtoReturns(&livekit.ParticipantInfo{Identity: "alice", Sid: "PA_new"})
+				rm.persistParticipant(ctx, next, p)
+				p.ToProtoReturns(&livekit.ParticipantInfo{Identity: "alice", Sid: "PA_old"})
+				rm.persistParticipant(ctx, old, p)
+				participant, err := store.LoadParticipant(ctx, name, "alice")
+				require.NoError(t, err)
+				require.Equal(t, "PA_new", participant.Sid)
+				_, err = old.AddAgentDispatch(&livekit.AgentDispatch{Room: name, Id: "late"})
+				require.ErrorIs(t, err, rtc.ErrRoomClosed)
+				require.Zero(t, router.ClearRoomStateCallCount())
+				return
+			default:
+				saved := stopCleanupWait
+				stopCleanupWait = 50 * time.Millisecond
+				defer func() { stopCleanupWait = saved }()
+				if scenario == "idle shutdown" {
+					closeIdle()
+				}
+				go func() {
+					rm.Stop()
+					done <- nil
+				}()
+				wait(done)
+				require.Same(t, old, rm.GetRoom(ctx, name))
+				resume()
+				require.Eventually(t, rm.RoomWorkDrained, time.Second, time.Millisecond)
+			}
+
+			require.Nil(t, rm.GetRoom(ctx, name))
+			rooms, err := store.ListRooms(ctx, []livekit.RoomName{name})
+			require.NoError(t, err)
+			require.Empty(t, rooms)
 		})
 	}
 }
