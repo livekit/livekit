@@ -29,17 +29,27 @@ import (
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 )
 
-// A store may complete a repair even after the caller has stopped waiting.
+// A store may complete a write even after the caller has stopped waiting.
 // Hold it on either side of the actual write so the test can order a leave
 // and a replacement against both the write and its completion check.
-type delayedParticipantRepair struct {
+type delayedParticipantStore struct {
 	ObjectStore
 	entered, resume chan struct{}
 	holdAfter       bool
 }
 
-func (s *delayedParticipantRepair) RepairParticipant(ctx context.Context, name livekit.RoomName, observed, p *livekit.ParticipantInfo) error {
-	write := func() error { return s.ObjectStore.RepairParticipant(context.WithoutCancel(ctx), name, observed, p) }
+func (s *delayedParticipantStore) RepairParticipant(ctx context.Context, name livekit.RoomName, observed, p *livekit.ParticipantInfo) error {
+	return s.delay(func() error { return s.ObjectStore.RepairParticipant(context.WithoutCancel(ctx), name, observed, p) })
+}
+
+func (s *delayedParticipantStore) StoreParticipant(ctx context.Context, name livekit.RoomName, p *livekit.ParticipantInfo) error {
+	if p.Metadata != "in flight" {
+		return s.ObjectStore.StoreParticipant(ctx, name, p)
+	}
+	return s.delay(func() error { return s.ObjectStore.StoreParticipant(context.WithoutCancel(ctx), name, p) })
+}
+
+func (s *delayedParticipantStore) delay(write func() error) error {
 	var err error
 	if s.holdAfter {
 		err = write()
@@ -52,6 +62,77 @@ func (s *delayedParticipantRepair) RepairParticipant(ctx context.Context, name l
 	return err
 }
 
+func TestParticipantWriteDuringLeave(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replace=%t", replace), func(t *testing.T) {
+			ctx := t.Context()
+			rm, router, store := reassertTestRoomManager(t, testConfig(t))
+			// Delay the write past leave, or just its reply past a new session's join.
+			gate := &delayedParticipantStore{ObjectStore: store, entered: make(chan struct{}), resume: make(chan struct{}), holdAfter: replace}
+			rm.roomStore = gate
+			resume := sync.OnceFunc(func() { close(gate.resume) })
+			defer resume()
+			const name = "leaving"
+			_, err := rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: name})
+			require.NoError(t, err)
+			room := rm.GetRoom(ctx, name)
+			p := rtc.NewMockParticipant("alice", types.CurrentProtocol, false, false, room.LocalParticipantListener())
+			require.NoError(t, room.Join(p, nil, &rtc.ParticipantOptions{}, nil))
+			got, err := store.LoadParticipant(ctx, name, p.Identity())
+			require.NoError(t, err)
+			require.Equal(t, string(p.ID()), got.Sid)
+
+			p.ToProtoReturns(&livekit.ParticipantInfo{Identity: "alice", Sid: string(p.ID()), Metadata: "in flight"})
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				p.SetMetadata("in flight")
+			}()
+			select {
+			case <-gate.entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("participant update did not reach the store")
+			}
+			p.IsDisconnectedReturns(true)
+			room.RemoveParticipant(p.Identity(), p.ID(), types.ParticipantCloseReasonClientRequestLeave)
+			require.NoError(t, store.DeleteParticipant(ctx, name, p.Identity(), p.ID()))
+			finishWrite := func() {
+				t.Helper()
+				resume()
+				select {
+				case <-done:
+				case <-time.After(3 * time.Second):
+					t.Fatal("participant update did not finish")
+				}
+			}
+			if replace {
+				next := rtc.NewMockParticipant(p.Identity(), types.CurrentProtocol, false, false, room.LocalParticipantListener())
+				require.NoError(t, room.Join(next, nil, &rtc.ParticipantOptions{}, nil))
+				finishWrite()
+				got, err := store.LoadParticipant(ctx, name, p.Identity())
+				require.NoError(t, err)
+				require.Equal(t, string(next.ID()), got.Sid)
+				return
+			}
+
+			// Keep cleanup behind a repair so the next instance retains the store.
+			unlock := sync.OnceFunc(rm.roomLocks.lock(name))
+			defer unlock()
+			room.Close(types.RoomCloseReasonIdleTimeout)
+			finishWrite()
+			next, err := rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: name})
+			require.NoError(t, err)
+			require.Equal(t, string(room.ID()), next.Sid)
+			require.NotSame(t, room, rm.GetRoom(ctx, name))
+			unlock()
+			require.Eventually(t, rm.RoomWorkDrained, time.Second, time.Millisecond)
+			require.Zero(t, router.ClearRoomStateCallCount())
+			_, err = store.LoadParticipant(ctx, name, p.Identity())
+			require.ErrorIs(t, err, ErrParticipantNotFound)
+		})
+	}
+}
+
 func TestParticipantRepairReconcilesBeforeUnlock(t *testing.T) {
 	for _, late := range []bool{false, true} {
 		for _, after := range []bool{false, true} {
@@ -59,7 +140,7 @@ func TestParticipantRepairReconcilesBeforeUnlock(t *testing.T) {
 				t.Run(fmt.Sprintf("late=%t/afterWrite=%t/replace=%t", late, after, replace), func(t *testing.T) {
 					ctx := context.Background()
 					rm, _, store := reassertTestRoomManager(t, testConfig(t))
-					gate := &delayedParticipantRepair{ObjectStore: rm.roomStore, entered: make(chan struct{}), resume: make(chan struct{}), holdAfter: after}
+					gate := &delayedParticipantStore{ObjectStore: rm.roomStore, entered: make(chan struct{}), resume: make(chan struct{}), holdAfter: after}
 					rm.roomStore = gate
 					resume := sync.OnceFunc(func() { close(gate.resume) })
 					defer resume()

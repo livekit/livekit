@@ -849,6 +849,62 @@ func TestBrownoutOfHangingCallsKeepsConfirmingLiveRooms(t *testing.T) {
 	require.Zero(t, unexplained, "live rooms' confirmations lapsed though their own calls answered")
 }
 
+// A room still open at shutdown has no ordinary writes to drain here, but
+// its cleanup must still share Stop's bounded wait for outstanding repairs.
+func TestStopDuringActiveRoomRepair(t *testing.T) {
+	ctx := t.Context()
+	rm, router, store := hookedTestRoomManager(t, testConfig(t))
+	saved := stopCleanupWait
+	stopCleanupWait = 50 * time.Millisecond
+	defer func() { stopCleanupWait = saved }()
+	const name = "active"
+	_, err := rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: name})
+	require.NoError(t, err)
+	router.ReassertRoomNodeReturns(rm.currentNode.NodeID(), true, nil)
+	entered, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
+	store.beforeRepairRoom = func() {
+		close(entered)
+		<-resume
+	}
+	scanned := make(chan struct{})
+	go func() {
+		defer close(scanned)
+		rm.ReassertRooms(ctx, time.Minute)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("repair did not reach the store")
+	}
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		rm.Stop()
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		unblock()
+		<-stopped
+		t.Fatal("Stop waited for the outstanding repair")
+	}
+	check := func() {
+		t.Helper()
+		require.Nil(t, rm.GetRoom(ctx, name))
+		exists, err := store.RoomExists(ctx, name)
+		require.NoError(t, err)
+		require.False(t, exists)
+		require.Equal(t, 1, router.ClearRoomStateCallCount())
+	}
+	check()
+	unblock()
+	<-scanned
+	require.Eventually(t, rm.RoomWorkDrained, time.Second, time.Millisecond)
+	check()
+}
+
 // Stop returns only once every idle room's cleanup has run: it waits for the cleanups, and cleans
 // up itself the rooms whose cleanup is still waiting on a reassertion after stopCleanupWait. Each
 // room's state is deleted once, whichever runs the cleanup.

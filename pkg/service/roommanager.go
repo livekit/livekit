@@ -111,8 +111,8 @@ type RoomManager struct {
 	superseded sync.Map
 	// unconfirmed holds, per room, a record naming a node that hasn't confirmed running it
 	unconfirmed sync.Map
-	// idleCleanups counts asynchronous cleanups, including shutdowns waiting for
-	// outstanding writes. Idle rooms may still close while Stop waits.
+	// idleCleanups counts asynchronous idle and shutdown cleanups.
+	// Idle rooms may still close while Stop waits.
 	idleCleanups atomic.Int64
 	// Room cleanup outlives the create RPC. Stop still makes the initial
 	// cleanup attempt, but does not start another lease after expiry.
@@ -782,12 +782,27 @@ func (r *RoomManager) persistRoom(ctx context.Context, room *rtc.Room, info *liv
 
 func (r *RoomManager) persistParticipant(ctx context.Context, room *rtc.Room, p types.Participant) {
 	room.PersistIfOpen(func() {
-		if !p.IsDisconnected() && !r.isSuperseded(room) {
-			if err := r.roomStore.StoreParticipant(ctx, room.Name(), p.ToProto()); err != nil {
-				room.Logger().Errorw("could not store participant", err)
+		if p.IsClosed() || p.IsDisconnected() || r.isSuperseded(room) {
+			return
+		}
+		if err := r.roomStore.StoreParticipant(ctx, room.Name(), p.ToProto()); err != nil {
+			room.Logger().Errorw("could not store participant", err)
+		}
+		// Even a timed-out write can land after the leave callback's delete.
+		// Reconcile before a replacement room can inherit the store. Join
+		// can hold the room lock here, so check only the participant itself.
+		if p.IsClosed() || p.IsDisconnected() {
+			if err := r.deleteParticipantAfterWrite(ctx, room.Name(), p, 5*time.Second); err != nil {
+				room.Logger().Errorw("could not delete participant", err)
 			}
 		}
 	})
+}
+
+func (r *RoomManager) deleteParticipantAfterWrite(ctx context.Context, name livekit.RoomName, p types.Participant, timeout time.Duration) error {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancel()
+	return r.roomStore.DeleteParticipant(cleanup, name, p.Identity(), p.ID())
 }
 
 // create the actual room object, to be used on RTC node
@@ -859,16 +874,9 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 		r.telemetry.RoomEnded(ctx, roomInfo, reason.ToProto())
 		prometheus.RoomEnded(time.Unix(roomInfo.CreationTime, 0))
 		prometheus.RoomIncludedEnded(roomName)
-		async := reason == types.RoomCloseReasonIdleTimeout
-		if reason == types.RoomCloseReasonServerShutdown {
-			select {
-			case <-newRoom.StoreWritesDone():
-			default:
-				async = true
-			}
-		}
-		if async {
-			// Neither the idle scan nor Stop should block on a slow write.
+		if reason == types.RoomCloseReasonIdleTimeout || reason == types.RoomCloseReasonServerShutdown {
+			// Even after ordinary writes drain, a repair can still hold the
+			// room's lock. Stop waits for both in finishIdleCleanups.
 			r.idleCleanups.Add(1)
 			go func() {
 				defer r.idleCleanups.Add(-1)

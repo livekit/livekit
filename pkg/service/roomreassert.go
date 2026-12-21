@@ -320,9 +320,7 @@ func (r *RoomManager) reassertParticipants(calls *callDeadlines, room *rtc.Room)
 			// Even a write that times out can land after the participant's leave. Reconcile
 			// before releasing the room and its permit, including after the scan moved on.
 			if p.IsClosed() || p.IsDisconnected() || room.GetParticipant(p.Identity()) != p || !r.isLive(room) {
-				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), calls.deadline)
-				defer cancel()
-				return errors.Join(err, r.roomStore.DeleteParticipant(cleanup, roomName, p.Identity(), p.ID()))
+				return errors.Join(err, r.deleteParticipantAfterWrite(ctx, roomName, p, calls.deadline))
 			}
 			return err
 		}); err != nil {
