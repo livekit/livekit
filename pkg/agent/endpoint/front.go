@@ -541,6 +541,7 @@ func (f *Front) bridge(w http.ResponseWriter, a *attempt, reg *Registration) bri
 		if !a.retryable(err) {
 			f.params.Logger.Warnw("agent endpoint request failed", err,
 				"workerID", reg.WorkerID, "path", a.escPath, "requestID", a.requestID)
+			closeIfUnreadUpload(w, a)
 			writeGatewayError(w, err)
 			_ = f.abortRequestWriter(w, a, stream, writeErrCh, "request failed")
 			return bridgeDone
@@ -562,6 +563,7 @@ func (f *Front) bridge(w http.ResponseWriter, a *attempt, reg *Registration) bri
 
 	// a response head arrived: from here every failure is surfaced
 	copyResponseHeaders(w.Header(), resp.Header)
+	closeIfUnreadUpload(w, a)
 	w.WriteHeader(resp.StatusCode)
 	a.committed = true
 
@@ -645,6 +647,21 @@ func (f *Front) abortRequestWriter(w http.ResponseWriter, a *attempt, stream Str
 	return <-writeErrCh
 }
 
+// closeIfUnreadUpload disables HTTP/1.1 keep-alive when a final response head
+// is committed before the request body reaches EOF. On Go 1.26.9,
+// interruptRequestBody's read deadline can cause net/http's post-handler body
+// drain to time out without setting earlyClose, leaving unread upload bytes on
+// a reused connection.
+func closeIfUnreadUpload(w http.ResponseWriter, a *attempt) {
+	if a.req.ProtoMajor == 1 && !a.bodyEOF() {
+		w.Header().Set("Connection", "close")
+	}
+}
+
+// interruptRequestBody unblocks a pending request-body Read. ResponseController
+// handles net/http HTTP/1.1 and HTTP/2 directly (including through negroni via
+// Unwrap); r.Body.Close is only a fallback for writers like ResponseRecorder
+// where SetReadDeadline returns http.ErrNotSupported.
 func interruptRequestBody(w http.ResponseWriter, r *http.Request) {
 	rc := http.NewResponseController(w)
 	if err := rc.SetReadDeadline(time.Now()); errors.Is(err, http.ErrNotSupported) && r.Body != nil {

@@ -940,3 +940,107 @@ func TestBridgeNormalPostFinishesCloseWriteBeforeStreamClose(t *testing.T) {
 	require.True(t, tracked.closedWrite.Load(), "CloseWrite must finish before stream.Close")
 	require.False(t, tracked.abortedWrite.Load(), "normal POST must not abort the request write side")
 }
+
+func TestBridgeEarlyResponseClosesHTTP1Connection(t *testing.T) {
+	scope := NewScope(logger.GetLogger())
+	reg := NewRegistry()
+	m, err := ParseManifest([]*livekit.AgentHttp_AgentEndpoint{
+		{Path: "/upload", Methods: []string{"POST"}, Public: true},
+		{Path: "/ping", Methods: []string{"GET"}, Public: true},
+	})
+	require.NoError(t, err)
+	reg.Register(scope, NewRegistration(RegistrationParams{
+		WorkerID: "w1",
+		Manifest: m,
+		Session: &scriptedSession{script: func(r io.Reader, w *workerSide) {
+			defer w.Close()
+			if _, err := wire.ReadPreamble(r); err != nil {
+				return
+			}
+			req, err := http.ReadRequest(bufio.NewReader(r))
+			if err != nil {
+				return
+			}
+			if req.Method == http.MethodGet {
+				w.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong")
+				return
+			}
+			buf := make([]byte, 4)
+			if _, err := io.ReadFull(req.Body, buf); err != nil {
+				return
+			}
+			if req.ContentLength == 4 {
+				w.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+				return
+			}
+			// Reject before the remaining fixed-length body arrives.
+			w.WriteString("HTTP/1.1 413 Payload Too Large\r\nContent-Length: 9\r\n\r\ntoo large")
+		}},
+	}))
+
+	front := NewFront(FrontParams{ResolveAccess: grantedTo(scope), Logger: logger.GetLogger()})
+	ts := httptest.NewServer(front)
+	t.Cleanup(ts.Close)
+	addr := strings.TrimPrefix(ts.URL, "http://")
+
+	t.Run("partial small upload is not reused", func(t *testing.T) {
+		c, err := net.Dial("tcp", addr)
+		require.NoError(t, err)
+		defer c.Close()
+		require.NoError(t, c.SetDeadline(time.Now().Add(3*time.Second)))
+
+		// Declare 100 bytes (< maxPostHandlerReadBytes) and send only 4 bytes.
+		_, err = io.WriteString(c, "POST "+PathPrefix+"a/d/upload HTTP/1.1\r\nHost: test\r\nContent-Length: 100\r\n\r\npart")
+		require.NoError(t, err)
+
+		br := bufio.NewReader(c)
+		resp, err := http.ReadResponse(br, nil)
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+
+		require.Equal(t, http.StatusRequestEntityTooLarge, resp.StatusCode)
+		require.Equal(t, "too large", string(body))
+		require.True(t, resp.Close, "early HTTP/1.1 response must send Connection: close")
+
+		// Send leftover upload bytes shaped like an HTTP request; the server must
+		// close the connection instead of parsing them as a new request.
+		smuggled := "GET " + PathPrefix + "a/d/ping HTTP/1.1\r\nHost: test\r\n\r\n"
+		smuggled += strings.Repeat("x", 96-len(smuggled))
+		_, _ = io.WriteString(c, smuggled)
+
+		_, err = http.ReadResponse(br, nil)
+		require.Error(t, err, "server must close the connection instead of reusing it")
+	})
+
+	t.Run("completed upload preserves keep-alive", func(t *testing.T) {
+		c, err := net.Dial("tcp", addr)
+		require.NoError(t, err)
+		defer c.Close()
+		require.NoError(t, c.SetDeadline(time.Now().Add(3*time.Second)))
+
+		_, err = io.WriteString(c, "POST "+PathPrefix+"a/d/upload HTTP/1.1\r\nHost: test\r\nContent-Length: 4\r\n\r\nbody")
+		require.NoError(t, err)
+
+		br := bufio.NewReader(c)
+		resp, err := http.ReadResponse(br, nil)
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Equal(t, "ok", string(body))
+		require.False(t, resp.Close, "completed upload must keep HTTP/1.1 keep-alive")
+
+		_, err = io.WriteString(c, "GET "+PathPrefix+"a/d/ping HTTP/1.1\r\nHost: test\r\n\r\n")
+		require.NoError(t, err)
+		resp2, err := http.ReadResponse(br, nil)
+		require.NoError(t, err)
+		body2, err := io.ReadAll(resp2.Body)
+		require.NoError(t, err)
+		_ = resp2.Body.Close()
+		require.Equal(t, http.StatusOK, resp2.StatusCode)
+		require.Equal(t, "pong", string(body2))
+	})
+}
