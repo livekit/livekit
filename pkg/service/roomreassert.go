@@ -316,7 +316,8 @@ func (r *RoomManager) reassertParticipants(calls *callDeadlines, room *rtc.Room)
 			if !r.isLive(room) || room.GetParticipant(p.Identity()) != p || p.IsClosed() || p.IsDisconnected() {
 				return nil
 			}
-			err := r.roomStore.RepairParticipant(ctx, roomName, prev, info)
+			// A concurrent write wins over this scan.
+			_, err := r.roomStore.RepairParticipant(ctx, roomName, prev, info)
 			// Even a write that times out can land after the participant's leave. Reconcile
 			// before releasing the room and its permit, including after the scan moved on.
 			if p.IsClosed() || p.IsDisconnected() || room.GetParticipant(p.Identity()) != p || !r.isLive(room) {

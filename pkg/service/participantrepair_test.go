@@ -52,21 +52,27 @@ func testParticipantRepair(t *testing.T, store service.ObjectStore) {
 		require.NoError(t, err)
 		require.True(t, proto.Equal(want, got), "got %v, want %v", got, want)
 	}
+	repair := func(observed, candidate *livekit.ParticipantInfo, want bool) {
+		t.Helper()
+		stored, err := store.RepairParticipant(ctx, name, observed, candidate)
+		require.NoError(t, err)
+		require.Equal(t, want, stored)
+	}
 	// Fill a missing field and replace a genuinely stale session.
-	require.NoError(t, store.RepairParticipant(ctx, name, nil, old))
+	repair(nil, old, true)
 	check(old)
-	require.NoError(t, store.RepairParticipant(ctx, name, old, current))
+	repair(old, current, true)
 	check(current)
 	// A missing-at-scan observation loses to an already populated field.
-	require.NoError(t, store.RepairParticipant(ctx, name, nil, old))
+	repair(nil, old, false)
 	check(current)
 	// Compare the whole observation, even when just the metadata changed.
 	changed := &livekit.ParticipantInfo{Identity: "p", Sid: "PA_1", Metadata: "updated"}
 	require.NoError(t, store.StoreParticipant(ctx, name, changed))
-	require.NoError(t, store.RepairParticipant(ctx, name, current, old))
+	repair(current, old, false)
 	check(changed)
 	require.NoError(t, store.DeleteParticipant(ctx, name, "p", "PA_1"))
-	require.NoError(t, store.RepairParticipant(ctx, name, changed, old))
+	repair(changed, old, false)
 	_, err := store.LoadParticipant(ctx, name, "p")
 	require.ErrorIs(t, err, service.ErrParticipantNotFound)
 	// The new session must win whether it stores before, after or during
@@ -80,7 +86,7 @@ func testParticipantRepair(t *testing.T, store service.ObjectStore) {
 		start := make(chan struct{})
 		var a, b error
 		var wg sync.WaitGroup
-		wg.Go(func() { <-start; a = store.RepairParticipant(ctx, name, observed, current) })
+		wg.Go(func() { <-start; _, a = store.RepairParticipant(ctx, name, observed, current) })
 		wg.Go(func() { <-start; b = store.StoreParticipant(ctx, name, newer) })
 		close(start)
 		wg.Wait()
@@ -116,7 +122,9 @@ func TestParticipantRepairComparesTheValueAtWriteTime(t *testing.T) {
 	interleaved := service.NewRedisStore(updateDuringRepair{rc, sync.OnceFunc(func() {
 		require.NoError(t, store.StoreParticipant(ctx, name, updated))
 	})})
-	require.NoError(t, interleaved.RepairParticipant(ctx, name, observed, candidate))
+	stored, err := interleaved.RepairParticipant(ctx, name, observed, candidate)
+	require.NoError(t, err)
+	require.False(t, stored)
 	got, err := store.LoadParticipant(ctx, name, "p")
 	require.NoError(t, err)
 	require.True(t, proto.Equal(updated, got), "a repair overwrote a change made after its read")
@@ -194,6 +202,59 @@ func TestParticipantUpdateDuringRejoinOnRedisStore(t *testing.T) {
 			resume()
 			waitForRoomOperation(t, done)
 			check()
+		})
+	}
+}
+
+func TestConcurrentParticipantUpdatesOnRedisStore(t *testing.T) {
+	for _, scenario := range []string{"existing", "missing", "newer first"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			rc := redisClientDocker(t)
+			name := livekit.RoomName(guid.New("RM_"))
+			gate := func(client redis.UniversalClient) *delayedParticipantScript {
+				return &delayedParticipantScript{
+					UniversalClient: client, key: service.RoomParticipantsPrefix + string(name),
+					entered: make(chan struct{}), resume: make(chan struct{}),
+				}
+			}
+			second := gate(rc)
+			first := gate(second)
+			router, id := redisRouterFor(t, rc)
+			room := runningRoom(t, first, router, id, name).GetRoom(ctx, name)
+			store := service.NewRedisStore(rc)
+			p := rtc.NewMockParticipant("alice", types.CurrentProtocol, false, false, room.LocalParticipantListener())
+			require.NoError(t, room.Join(p, nil, &rtc.ParticipantOptions{}, nil))
+			if scenario == "missing" {
+				require.NoError(t, store.DeleteParticipant(ctx, name, p.Identity(), p.ID()))
+			}
+
+			// Pause both scripts after they have observed the same field.
+			update := func(g *delayedParticipantScript, metadata string) func() {
+				p.ToProtoReturns(&livekit.ParticipantInfo{Identity: "alice", Sid: string(p.ID()), Metadata: metadata})
+				g.armed.Store(true)
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					p.SetMetadata(metadata)
+				}()
+				resume := sync.OnceFunc(func() { close(g.resume) })
+				t.Cleanup(resume)
+				waitForRoomOperation(t, g.entered)
+				return func() { resume(); waitForRoomOperation(t, done) }
+			}
+			older := update(first, "older")
+			newer := update(second, "newer")
+			if scenario == "newer first" {
+				newer()
+				older()
+			} else {
+				older()
+				newer()
+			}
+			got, err := store.LoadParticipant(ctx, name, p.Identity())
+			require.NoError(t, err)
+			require.True(t, proto.Equal(p.ToProto(), got), "unexpected participant %v", got)
 		})
 	}
 }

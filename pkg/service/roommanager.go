@@ -808,16 +808,23 @@ func (r *RoomManager) persistParticipant(ctx context.Context, room *rtc.Room, p 
 }
 
 func (r *RoomManager) updateParticipant(ctx context.Context, name livekit.RoomName, p types.Participant) error {
-	observed, err := r.roomStore.LoadParticipant(ctx, name, p.Identity())
-	if err != nil && !errors.Is(err, ErrParticipantNotFound) {
-		return err
+	for range 10 {
+		observed, err := r.roomStore.LoadParticipant(ctx, name, p.Identity())
+		if err != nil && !errors.Is(err, ErrParticipantNotFound) {
+			return err
+		}
+		if p.IsClosed() || p.IsDisconnected() || (observed != nil && observed.Sid != string(p.ID())) {
+			return nil
+		}
+		// A join or another update can win after the read, even for a missing
+		// entry. On conflict, check the SID again and take a fresh snapshot
+		// so an older callback never retries with stale participant state.
+		stored, err := r.roomStore.RepairParticipant(ctx, name, observed, p.ToProto())
+		if err != nil || stored {
+			return err
+		}
 	}
-	if observed != nil && observed.Sid != string(p.ID()) {
-		return nil
-	}
-	// A replacement can join even after the SID check. Compare the entry
-	// atomically at the write, including when filling a missing entry.
-	return r.roomStore.RepairParticipant(ctx, name, observed, p.ToProto())
+	return errors.New("could not update participant: its entry kept changing")
 }
 
 func (r *RoomManager) deleteParticipantAfterWrite(ctx context.Context, name livekit.RoomName, p types.Participant, timeout time.Duration) error {

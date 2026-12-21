@@ -39,21 +39,24 @@ type delayedParticipantStore struct {
 	delayMetadata   string
 }
 
-func (s *delayedParticipantStore) RepairParticipant(ctx context.Context, name livekit.RoomName, observed, p *livekit.ParticipantInfo) error {
+func (s *delayedParticipantStore) RepairParticipant(ctx context.Context, name livekit.RoomName, observed, p *livekit.ParticipantInfo) (bool, error) {
 	if p.Metadata != s.delayMetadata {
 		return s.ObjectStore.RepairParticipant(ctx, name, observed, p)
 	}
-	write := func() error { return s.ObjectStore.RepairParticipant(context.WithoutCancel(ctx), name, observed, p) }
+	write := func() (bool, error) {
+		return s.ObjectStore.RepairParticipant(context.WithoutCancel(ctx), name, observed, p)
+	}
+	var stored bool
 	var err error
 	if s.holdAfter {
-		err = write()
+		stored, err = write()
 	}
 	close(s.entered)
 	<-s.resume
 	if !s.holdAfter {
-		err = write()
+		stored, err = write()
 	}
-	return err
+	return stored, err
 }
 
 func TestParticipantWriteDuringLeave(t *testing.T) {
@@ -264,4 +267,93 @@ func TestReassertionBoundsOutstandingCallsAcrossScansAndRecovers(t *testing.T) {
 	rm.ReassertRooms(ctx, 4*time.Second)
 	require.Equal(t, rooms, router.ConfirmRoomNodeCallCount()-before)
 	t.Logf("peak %d outstanding, all %d rooms confirmed after release", peak.Load(), rooms)
+}
+
+// Both updates read the same entry. Let the older snapshot commit just
+// before the newer one attempts its write, or just after it succeeds.
+func TestConcurrentParticipantUpdatesOnLocalStore(t *testing.T) {
+	for _, olderFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("olderFirst=%t", olderFirst), func(t *testing.T) {
+			ctx := t.Context()
+			const name = "updates"
+			store := NewLocalStore()
+			rm := &RoomManager{roomStore: store}
+			p := rtc.NewMockParticipant("alice", types.CurrentProtocol, false, false, nil)
+			require.NoError(t, store.StoreParticipant(ctx, name, p.ToProto()))
+			older := &livekit.ParticipantInfo{Identity: "alice", Sid: string(p.ID()), Metadata: "older"}
+			newer := &livekit.ParticipantInfo{Identity: "alice", Sid: string(p.ID()), Metadata: "newer"}
+			entered, resume := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			done := make(chan error, 1)
+			p.ToProtoCalls(func() *livekit.ParticipantInfo {
+				close(entered)
+				<-resume
+				return older
+			})
+			go func() { done <- rm.updateParticipant(ctx, name, p) }()
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("first update did not take a snapshot")
+			}
+			p.ToProtoCalls(func() *livekit.ParticipantInfo {
+				p.ToProtoReturns(newer)
+				if olderFirst {
+					release()
+					require.NoError(t, <-done)
+				}
+				return newer
+			})
+			require.NoError(t, rm.updateParticipant(ctx, name, p))
+			if !olderFirst {
+				release()
+				require.NoError(t, <-done)
+			}
+			got, err := store.LoadParticipant(ctx, name, p.Identity())
+			require.NoError(t, err)
+			require.Equal(t, newer.Metadata, got.Metadata)
+		})
+	}
+}
+
+func TestParticipantUpdateConflict(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replace=%t", replace), func(t *testing.T) {
+			ctx := t.Context()
+			const name = "updates"
+			store := NewLocalStore()
+			rm := &RoomManager{roomStore: store}
+			p := rtc.NewMockParticipant("alice", types.CurrentProtocol, false, false, nil)
+			candidate := p.ToProto()
+			require.NoError(t, store.StoreParticipant(ctx, name, candidate))
+			sid := candidate.Sid
+			if replace {
+				// Join can publish a replacement before this callback sees a close.
+				sid = "PA_replacement"
+			}
+			var attempts uint32
+			p.ToProtoCalls(func() *livekit.ParticipantInfo {
+				attempts++
+				require.LessOrEqual(t, attempts, uint32(10))
+				// Change the field after every read, before the conditional write.
+				require.NoError(t, store.StoreParticipant(ctx, name, &livekit.ParticipantInfo{
+					Identity: candidate.Identity, Sid: sid, Version: attempts,
+				}))
+				return candidate
+			})
+			err := rm.updateParticipant(ctx, name, p)
+			if replace {
+				require.NoError(t, err)
+				require.Equal(t, uint32(1), attempts)
+			} else {
+				require.ErrorContains(t, err, "entry kept changing")
+				require.Equal(t, uint32(10), attempts)
+			}
+			got, err := store.LoadParticipant(ctx, name, p.Identity())
+			require.NoError(t, err)
+			require.Equal(t, sid, got.Sid)
+			require.Equal(t, attempts, got.Version)
+		})
+	}
 }

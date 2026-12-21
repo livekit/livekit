@@ -193,13 +193,14 @@ func (s *LocalStore) StoreParticipant(_ context.Context, roomName livekit.RoomNa
 	return nil
 }
 
-func (s *LocalStore) RepairParticipant(_ context.Context, roomName livekit.RoomName, observed, participant *livekit.ParticipantInfo) error {
+func (s *LocalStore) RepairParticipant(_ context.Context, roomName livekit.RoomName, observed, participant *livekit.ParticipantInfo) (bool, error) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
-	if current := s.participants[roomName][livekit.ParticipantIdentity(participant.Identity)]; proto.Equal(current, observed) {
-		s.storeParticipantLocked(roomName, participant)
+	if current := s.participants[roomName][livekit.ParticipantIdentity(participant.Identity)]; !proto.Equal(current, observed) {
+		return false, nil
 	}
-	return nil
+	s.storeParticipantLocked(roomName, participant)
+	return true, nil
 }
 
 func (s *LocalStore) storeParticipantLocked(roomName livekit.RoomName, participant *livekit.ParticipantInfo) {

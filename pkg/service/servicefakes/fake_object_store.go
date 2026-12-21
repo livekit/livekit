@@ -140,7 +140,7 @@ type FakeObjectStore struct {
 		result1 string
 		result2 error
 	}
-	RepairParticipantStub        func(context.Context, livekit.RoomName, *livekit.ParticipantInfo, *livekit.ParticipantInfo) error
+	RepairParticipantStub        func(context.Context, livekit.RoomName, *livekit.ParticipantInfo, *livekit.ParticipantInfo) (bool, error)
 	repairParticipantMutex       sync.RWMutex
 	repairParticipantArgsForCall []struct {
 		arg1 context.Context
@@ -149,10 +149,12 @@ type FakeObjectStore struct {
 		arg4 *livekit.ParticipantInfo
 	}
 	repairParticipantReturns struct {
-		result1 error
+		result1 bool
+		result2 error
 	}
 	repairParticipantReturnsOnCall map[int]struct {
-		result1 error
+		result1 bool
+		result2 error
 	}
 	RepairRoomStub        func(context.Context, livekit.RoomName, service.RoomSnapshot) error
 	repairRoomMutex       sync.RWMutex
@@ -815,7 +817,7 @@ func (fake *FakeObjectStore) LockRoomReturnsOnCall(i int, result1 string, result
 	}{result1, result2}
 }
 
-func (fake *FakeObjectStore) RepairParticipant(arg1 context.Context, arg2 livekit.RoomName, arg3 *livekit.ParticipantInfo, arg4 *livekit.ParticipantInfo) error {
+func (fake *FakeObjectStore) RepairParticipant(arg1 context.Context, arg2 livekit.RoomName, arg3 *livekit.ParticipantInfo, arg4 *livekit.ParticipantInfo) (bool, error) {
 	fake.repairParticipantMutex.Lock()
 	ret, specificReturn := fake.repairParticipantReturnsOnCall[len(fake.repairParticipantArgsForCall)]
 	fake.repairParticipantArgsForCall = append(fake.repairParticipantArgsForCall, struct {
@@ -832,9 +834,9 @@ func (fake *FakeObjectStore) RepairParticipant(arg1 context.Context, arg2 liveki
 		return stub(arg1, arg2, arg3, arg4)
 	}
 	if specificReturn {
-		return ret.result1
+		return ret.result1, ret.result2
 	}
-	return fakeReturns.result1
+	return fakeReturns.result1, fakeReturns.result2
 }
 
 func (fake *FakeObjectStore) RepairParticipantCallCount() int {
@@ -843,7 +845,7 @@ func (fake *FakeObjectStore) RepairParticipantCallCount() int {
 	return len(fake.repairParticipantArgsForCall)
 }
 
-func (fake *FakeObjectStore) RepairParticipantCalls(stub func(context.Context, livekit.RoomName, *livekit.ParticipantInfo, *livekit.ParticipantInfo) error) {
+func (fake *FakeObjectStore) RepairParticipantCalls(stub func(context.Context, livekit.RoomName, *livekit.ParticipantInfo, *livekit.ParticipantInfo) (bool, error)) {
 	fake.repairParticipantMutex.Lock()
 	defer fake.repairParticipantMutex.Unlock()
 	fake.RepairParticipantStub = stub
@@ -856,27 +858,30 @@ func (fake *FakeObjectStore) RepairParticipantArgsForCall(i int) (context.Contex
 	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
 }
 
-func (fake *FakeObjectStore) RepairParticipantReturns(result1 error) {
+func (fake *FakeObjectStore) RepairParticipantReturns(result1 bool, result2 error) {
 	fake.repairParticipantMutex.Lock()
 	defer fake.repairParticipantMutex.Unlock()
 	fake.RepairParticipantStub = nil
 	fake.repairParticipantReturns = struct {
-		result1 error
-	}{result1}
+		result1 bool
+		result2 error
+	}{result1, result2}
 }
 
-func (fake *FakeObjectStore) RepairParticipantReturnsOnCall(i int, result1 error) {
+func (fake *FakeObjectStore) RepairParticipantReturnsOnCall(i int, result1 bool, result2 error) {
 	fake.repairParticipantMutex.Lock()
 	defer fake.repairParticipantMutex.Unlock()
 	fake.RepairParticipantStub = nil
 	if fake.repairParticipantReturnsOnCall == nil {
 		fake.repairParticipantReturnsOnCall = make(map[int]struct {
-			result1 error
+			result1 bool
+			result2 error
 		})
 	}
 	fake.repairParticipantReturnsOnCall[i] = struct {
-		result1 error
-	}{result1}
+		result1 bool
+		result2 error
+	}{result1, result2}
 }
 
 func (fake *FakeObjectStore) RepairRoom(arg1 context.Context, arg2 livekit.RoomName, arg3 service.RoomSnapshot) error {

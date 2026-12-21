@@ -548,33 +548,33 @@ end
 return 0
 `)
 
-func (s *RedisStore) RepairParticipant(_ context.Context, roomName livekit.RoomName, observed, participant *livekit.ParticipantInfo) error {
+func (s *RedisStore) RepairParticipant(_ context.Context, roomName livekit.RoomName, observed, participant *livekit.ParticipantInfo) (bool, error) {
 	key := RoomParticipantsPrefix + string(roomName)
 	data, err := proto.Marshal(participant)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if observed == nil {
-		return repairParticipantScript.Run(s.ctx, s.rc, roomDataKeys(key), participant.Identity, data).Err()
+		return repairParticipantScript.Run(s.ctx, s.rc, roomDataKeys(key), participant.Identity, data).Bool()
 	}
 
-	// Compare the value observed by the scan, then use the exact bytes we read for the
+	// Compare the observed value, then use the exact bytes we read for the
 	// atomic comparison. Re-encoding the same protobuf need not produce identical bytes.
 	raw, err := s.rc.HGet(s.ctx, key, participant.Identity).Result()
 	if err == redis.Nil {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	var current livekit.ParticipantInfo
 	if err := proto.Unmarshal([]byte(raw), &current); err != nil {
-		return err
+		return false, err
 	}
 	if !proto.Equal(&current, observed) {
-		return nil
+		return false, nil
 	}
-	return repairParticipantScript.Run(s.ctx, s.rc, roomDataKeys(key), participant.Identity, data, raw).Err()
+	return repairParticipantScript.Run(s.ctx, s.rc, roomDataKeys(key), participant.Identity, data, raw).Bool()
 }
 
 func (s *RedisStore) LoadParticipant(_ context.Context, roomName livekit.RoomName, identity livekit.ParticipantIdentity) (*livekit.ParticipantInfo, error) {
