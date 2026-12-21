@@ -33,12 +33,12 @@ import (
 	"github.com/livekit/livekit-server/pkg/telemetry/telemetryfakes"
 )
 
-// hookedStore runs beforeStoreRoom, when set, before the room manager stores a room, fails
+// hookedStore runs beforeRepairRoom, when set, before the room manager repairs a room, fails
 // ListParticipants with the error listParticipants returns, when set, and runs roomExists, when
 // set, before RoomExists.
 type hookedStore struct {
 	*LocalStore
-	beforeStoreRoom  func()
+	beforeRepairRoom func()
 	listParticipants func(livekit.RoomName) error
 	// roomExists, when set, runs before RoomExists, ignoring its context as RedisStore does
 	roomExists func(livekit.RoomName)
@@ -60,11 +60,14 @@ func (s *hookedStore) ListParticipants(ctx context.Context, roomName livekit.Roo
 	return s.LocalStore.ListParticipants(ctx, roomName)
 }
 
-func (s *hookedStore) StoreRoom(ctx context.Context, room *livekit.Room, internal *livekit.RoomInternal) error {
-	if s.beforeStoreRoom != nil {
-		s.beforeStoreRoom()
-	}
-	return s.LocalStore.StoreRoom(ctx, room, internal)
+func (s *hookedStore) RepairRoom(ctx context.Context, name livekit.RoomName, snapshot RoomSnapshot) error {
+	return s.LocalStore.RepairRoom(ctx, name, func() (*livekit.Room, *livekit.RoomInternal, error) {
+		room, internal, err := snapshot()
+		if s.beforeRepairRoom != nil {
+			s.beforeRepairRoom()
+		}
+		return room, internal, err
+	})
 }
 
 // reassertTestRoomManager is a room manager on a local store with a fake router.
@@ -147,7 +150,7 @@ func TestReassertionWritesDoNotOutliveARoomDeletedMeanwhile(t *testing.T) {
 
 	deleted := make(chan struct{})
 	var once sync.Once
-	store.beforeStoreRoom = func() {
+	store.beforeRepairRoom = func() {
 		once.Do(func() {
 			go func() {
 				defer close(deleted)

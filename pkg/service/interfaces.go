@@ -23,6 +23,9 @@ import (
 
 //go:generate go run github.com/maxbrunsfeld/counterfeiter/v6 -generate
 
+// RoomSnapshot returns nil for a room that has closed or been replaced.
+type RoomSnapshot func() (*livekit.Room, *livekit.RoomInternal, error)
+
 // encapsulates CRUD operations for room settings
 //
 //counterfeiter:generate . ObjectStore
@@ -36,6 +39,10 @@ type ObjectStore interface {
 	UnlockRoom(ctx context.Context, roomName livekit.RoomName, uid string) error
 
 	StoreRoom(ctx context.Context, room *livekit.Room, internal *livekit.RoomInternal) error
+
+	// RepairRoom takes the snapshot after establishing a write condition. A store
+	// or delete since then takes precedence, even if the room SID is unchanged.
+	RepairRoom(ctx context.Context, roomName livekit.RoomName, snapshot RoomSnapshot) error
 
 	StoreParticipant(ctx context.Context, roomName livekit.RoomName, participant *livekit.ParticipantInfo) error
 	// RepairParticipant stores participant only if its entry still matches observed. A nil

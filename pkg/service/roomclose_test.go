@@ -819,15 +819,18 @@ func TestStopWaitsForCleanupsBehindAReassertionsWrites(t *testing.T) {
 	}
 }
 
-// namedStoreHook runs before, with the room's name, ahead of each StoreRoom.
+// namedStoreHook runs before, with the room's name, ahead of each RepairRoom.
 type namedStoreHook struct {
 	*hookedStore
 	before func(roomName string)
 }
 
-func (s *namedStoreHook) StoreRoom(ctx context.Context, room *livekit.Room, internal *livekit.RoomInternal) error {
-	s.before(room.Name)
-	return s.hookedStore.StoreRoom(ctx, room, internal)
+func (s *namedStoreHook) RepairRoom(ctx context.Context, name livekit.RoomName, snapshot RoomSnapshot) error {
+	return s.hookedStore.RepairRoom(ctx, name, func() (*livekit.Room, *livekit.RoomInternal, error) {
+		room, internal, err := snapshot()
+		s.before(string(name))
+		return room, internal, err
+	})
 }
 
 // confirmWatch records, per room, the longest time between confirmations until end is set.
@@ -987,7 +990,7 @@ func TestWriteRunningPastItsDeadlineLandsBeforeTheCleanup(t *testing.T) {
 		hold := interval + time.Duration(j.rng.Int64N(int64(2*interval)))
 		writing := make(chan struct{})
 		var once sync.Once
-		store.beforeStoreRoom = func() {
+		store.beforeRepairRoom = func() {
 			once.Do(func() {
 				close(writing)
 				time.Sleep(hold)
@@ -997,7 +1000,7 @@ func TestWriteRunningPastItsDeadlineLandsBeforeTheCleanup(t *testing.T) {
 		rm.ReassertRooms(ctx, interval)
 		took := time.Since(start)
 		<-writing
-		store.beforeStoreRoom = nil
+		store.beforeRepairRoom = nil
 		require.Less(t, took, hold, "the scan waited for a write running past its deadline")
 
 		// a second scan skips the room, as the write still holds its lock

@@ -141,6 +141,19 @@ type FakeObjectStore struct {
 	repairParticipantReturnsOnCall map[int]struct {
 		result1 error
 	}
+	RepairRoomStub        func(context.Context, livekit.RoomName, service.RoomSnapshot) error
+	repairRoomMutex       sync.RWMutex
+	repairRoomArgsForCall []struct {
+		arg1 context.Context
+		arg2 livekit.RoomName
+		arg3 service.RoomSnapshot
+	}
+	repairRoomReturns struct {
+		result1 error
+	}
+	repairRoomReturnsOnCall map[int]struct {
+		result1 error
+	}
 	RoomExistsStub        func(context.Context, livekit.RoomName) (bool, error)
 	roomExistsMutex       sync.RWMutex
 	roomExistsArgsForCall []struct {
@@ -786,6 +799,69 @@ func (fake *FakeObjectStore) RepairParticipantReturnsOnCall(i int, result1 error
 		})
 	}
 	fake.repairParticipantReturnsOnCall[i] = struct {
+		result1 error
+	}{result1}
+}
+
+func (fake *FakeObjectStore) RepairRoom(arg1 context.Context, arg2 livekit.RoomName, arg3 service.RoomSnapshot) error {
+	fake.repairRoomMutex.Lock()
+	ret, specificReturn := fake.repairRoomReturnsOnCall[len(fake.repairRoomArgsForCall)]
+	fake.repairRoomArgsForCall = append(fake.repairRoomArgsForCall, struct {
+		arg1 context.Context
+		arg2 livekit.RoomName
+		arg3 service.RoomSnapshot
+	}{arg1, arg2, arg3})
+	stub := fake.RepairRoomStub
+	fakeReturns := fake.repairRoomReturns
+	fake.recordInvocation("RepairRoom", []interface{}{arg1, arg2, arg3})
+	fake.repairRoomMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2, arg3)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *FakeObjectStore) RepairRoomCallCount() int {
+	fake.repairRoomMutex.RLock()
+	defer fake.repairRoomMutex.RUnlock()
+	return len(fake.repairRoomArgsForCall)
+}
+
+func (fake *FakeObjectStore) RepairRoomCalls(stub func(context.Context, livekit.RoomName, service.RoomSnapshot) error) {
+	fake.repairRoomMutex.Lock()
+	defer fake.repairRoomMutex.Unlock()
+	fake.RepairRoomStub = stub
+}
+
+func (fake *FakeObjectStore) RepairRoomArgsForCall(i int) (context.Context, livekit.RoomName, service.RoomSnapshot) {
+	fake.repairRoomMutex.RLock()
+	defer fake.repairRoomMutex.RUnlock()
+	argsForCall := fake.repairRoomArgsForCall[i]
+	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+}
+
+func (fake *FakeObjectStore) RepairRoomReturns(result1 error) {
+	fake.repairRoomMutex.Lock()
+	defer fake.repairRoomMutex.Unlock()
+	fake.RepairRoomStub = nil
+	fake.repairRoomReturns = struct {
+		result1 error
+	}{result1}
+}
+
+func (fake *FakeObjectStore) RepairRoomReturnsOnCall(i int, result1 error) {
+	fake.repairRoomMutex.Lock()
+	defer fake.repairRoomMutex.Unlock()
+	fake.RepairRoomStub = nil
+	if fake.repairRoomReturnsOnCall == nil {
+		fake.repairRoomReturnsOnCall = make(map[int]struct {
+			result1 error
+		})
+	}
+	fake.repairRoomReturnsOnCall[i] = struct {
 		result1 error
 	}{result1}
 }

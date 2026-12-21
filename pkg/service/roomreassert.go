@@ -267,7 +267,17 @@ func (r *RoomManager) reassertRoom(ctx context.Context, room *rtc.Room, interval
 	if recorded {
 		room.Logger().Infow("room's record or store entry was missing, storing it again")
 		if err := calls.do(func(ctx context.Context) error {
-			return r.roomStore.StoreRoom(ctx, room.ToProto(), room.Internal())
+			return r.roomStore.RepairRoom(ctx, roomName, func() (*livekit.Room, *livekit.RoomInternal, error) {
+				// The reservation itself may have stalled while the room changed
+				// hands, closed, or was recreated with the same SID.
+				if !r.isLive(room) {
+					return nil, nil, nil
+				}
+				if err := r.router.ConfirmRoomNode(ctx, roomName, confirmedIntervals*interval); err != nil {
+					return nil, nil, err
+				}
+				return room.ToProto(), room.Internal(), nil
+			})
 		}); err != nil {
 			return true, err
 		}

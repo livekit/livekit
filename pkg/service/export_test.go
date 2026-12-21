@@ -23,3 +23,8 @@ func SetNoSubscriberRetry(timeout, interval time.Duration) func() {
 	noSubscriberRetryTimeout, noSubscriberRetryInterval = timeout, interval
 	return func() { noSubscriberRetryTimeout, noSubscriberRetryInterval = prevTimeout, prevInterval }
 }
+
+// RoomWorkDrained includes calls still running after the scan returned.
+func (r *RoomManager) RoomWorkDrained() bool {
+	return len(r.reassertSlots) == 0 && r.idleCleanups.Load() == 0
+}

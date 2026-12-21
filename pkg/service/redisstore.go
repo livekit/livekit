@@ -124,7 +124,46 @@ func (s *RedisStore) Stop() {
 	}
 }
 
+// The public and internal hashes occupy different Cluster slots. Reserve each
+// field before taking a snapshot, then check and consume its reservation in
+// the same slot as the write. Ordinary writes and deletes revoke reservations,
+// including for absent fields. Expiry only discards stalled work.
+func roomRepairKey(hash, name string) string {
+	return "{" + hash + "}:repair:" + name
+}
+
+func (s *RedisStore) RepairRoom(ctx context.Context, name livekit.RoomName, snapshot RoomSnapshot) error {
+	token := guid.New("REPAIR")
+	pp := s.rc.Pipeline()
+	for _, hash := range []string{RoomsKey, RoomInternalKey} {
+		pp.Set(ctx, roomRepairKey(hash, string(name)), token, time.Minute)
+	}
+	if _, err := pp.Exec(ctx); err != nil {
+		return err
+	}
+	room, internal, err := snapshot()
+	if err != nil || room == nil {
+		return err
+	}
+	return s.storeRoom(ctx, room, internal, token)
+}
+
 func (s *RedisStore) StoreRoom(_ context.Context, room *livekit.Room, internal *livekit.RoomInternal) error {
+	return s.storeRoom(s.ctx, room, internal, "")
+}
+
+const storeRoomField = `
+if ARGV[2] ~= "" and redis.call("get", KEYS[2]) ~= ARGV[2] then
+	return 0
+end
+redis.call("del", KEYS[2])
+if ARGV[3] then
+	return redis.call("hset", KEYS[1], ARGV[1], ARGV[3])
+end
+return redis.call("hdel", KEYS[1], ARGV[1])
+`
+
+func (s *RedisStore) storeRoom(ctx context.Context, room *livekit.Room, internal *livekit.RoomInternal, token string) error {
 	if room.CreationTime == 0 {
 		now := time.Now()
 		room.CreationTime = now.Unix()
@@ -137,7 +176,8 @@ func (s *RedisStore) StoreRoom(_ context.Context, room *livekit.Room, internal *
 	}
 
 	pp := s.rc.Pipeline()
-	pp.HSet(s.ctx, RoomsKey, room.Name, roomData)
+	pp.Eval(ctx, storeRoomField, []string{RoomsKey, roomRepairKey(RoomsKey, room.Name)}, room.Name, token, roomData)
+	keys := []string{RoomInternalKey, roomRepairKey(RoomInternalKey, room.Name)}
 
 	var internalData []byte
 	if internal != nil {
@@ -145,12 +185,12 @@ func (s *RedisStore) StoreRoom(_ context.Context, room *livekit.Room, internal *
 		if err != nil {
 			return err
 		}
-		pp.HSet(s.ctx, RoomInternalKey, room.Name, internalData)
+		pp.Eval(ctx, storeRoomField, keys, room.Name, token, internalData)
 	} else {
-		pp.HDel(s.ctx, RoomInternalKey, room.Name)
+		pp.Eval(ctx, storeRoomField, keys, room.Name, token)
 	}
 
-	if _, err = pp.Exec(s.ctx); err != nil {
+	if _, err = pp.Exec(ctx); err != nil {
 		return errors.Wrap(err, "could not create room")
 	}
 	return nil
@@ -252,20 +292,16 @@ func (s *RedisStore) ListRooms(_ context.Context, roomNames []livekit.RoomName) 
 	return rooms, nil
 }
 
-func (s *RedisStore) DeleteRoom(ctx context.Context, roomName livekit.RoomName) error {
-	_, _, err := s.LoadRoom(ctx, roomName, false)
-	if err == ErrRoomNotFound {
-		return nil
-	}
-
+func (s *RedisStore) DeleteRoom(_ context.Context, roomName livekit.RoomName) error {
 	pp := s.rc.Pipeline()
-	pp.HDel(s.ctx, RoomsKey, string(roomName))
-	pp.HDel(s.ctx, RoomInternalKey, string(roomName))
+	for _, hash := range []string{RoomsKey, RoomInternalKey} {
+		pp.Eval(s.ctx, storeRoomField, []string{hash, roomRepairKey(hash, string(roomName))}, string(roomName), "")
+	}
 	pp.Del(s.ctx, RoomParticipantsPrefix+string(roomName))
 	pp.Del(s.ctx, AgentDispatchPrefix+string(roomName))
 	pp.Del(s.ctx, AgentJobPrefix+string(roomName))
 
-	_, err = pp.Exec(s.ctx)
+	_, err := pp.Exec(s.ctx)
 	return err
 }
 
