@@ -32,6 +32,7 @@ import (
 
 	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/routing"
+	"github.com/livekit/livekit-server/pkg/routing/routingfakes"
 	"github.com/livekit/livekit-server/pkg/rtc"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/service"
@@ -291,5 +292,111 @@ func TestRoomReclaimDuringCleanup(t *testing.T) {
 			next.ReassertRooms(ctx, time.Minute)
 			check()
 		})
+	}
+}
+
+// Closing the last instance must finish even if Redis took longer than
+// the lease to return from clearing the route.
+func TestIdleRoomCleanupAfterExpiry(t *testing.T) {
+	ctx := t.Context()
+	rc := redisClientDocker(t)
+	router, id := redisRouterFor(t, rc)
+	name := livekit.RoomName(guid.New("RM_"))
+	a := &afterClearRouter{Router: router}
+	rm := runningRoom(t, rc, a, id, name)
+	store := service.NewRedisStore(rc)
+	require.NoError(t, router.SetNodeForRoom(ctx, name, id))
+	require.NoError(t, store.StoreParticipant(ctx, name, &livekit.ParticipantInfo{Identity: "alice", Sid: "PA_a"}))
+	require.NoError(t, store.StoreAgentDispatch(ctx, &livekit.AgentDispatch{Room: string(name), Id: "D"}))
+	require.NoError(t, store.StoreAgentJob(ctx, &livekit.Job{Room: &livekit.Room{Name: string(name)}, DispatchId: "D", Id: "J"}))
+
+	cleared, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
+	a.afterClear = func() { close(cleared); <-resume }
+	rm.GetRoom(ctx, name).Close(types.RoomCloseReasonIdleTimeout)
+	waitForRoomOperation(t, cleared)
+	lock := service.RoomLockPrefix + string(name)
+	require.Eventually(t, func() bool { return rc.Get(ctx, lock).Err() == redis.Nil }, 8*time.Second, 10*time.Millisecond)
+	unblock()
+	require.Eventually(t, rm.RoomWorkDrained, 3*time.Second, time.Millisecond)
+	require.Nil(t, rm.GetRoom(ctx, name))
+	for _, hash := range []string{routing.NodeRoomKey, service.RoomsKey, service.RoomInternalKey} {
+		require.ErrorIs(t, rc.HGet(ctx, hash, string(name)).Err(), redis.Nil, hash)
+	}
+	for _, prefix := range []string{service.RoomParticipantsPrefix, service.AgentDispatchPrefix, service.AgentJobPrefix} {
+		count, err := rc.Exists(ctx, prefix+string(name)).Result()
+		require.NoError(t, err)
+		require.Zero(t, count, prefix)
+	}
+}
+
+func TestRoomCleanupRetry(t *testing.T) {
+	rc := redisClientDocker(t)
+	for _, scenario := range []string{"one slot expired", "same SID", "new placement"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			name := livekit.RoomName(guid.New("RM_") + "{tag}")
+			router, id := redisRouterFor(t, rc)
+			a := &afterClearRouter{Router: router}
+			rm := runningRoom(t, rc, a, id, name)
+			store := service.NewRedisStore(rc)
+			require.NoError(t, router.SetNodeForRoom(ctx, name, id))
+			sid := string(rm.GetRoom(ctx, name).ID())
+			a.afterClear = func() {
+				// Expire one slot independently of the others.
+				key := "{" + service.RoomInternalKey + "}:delete:" + string(name)
+				require.True(t, rc.PExpire(ctx, key, 0).Val())
+				switch scenario {
+				case "same SID":
+					require.NoError(t, store.StoreRoom(ctx, &livekit.Room{Name: string(name), Sid: sid, Metadata: "replacement"}, &livekit.RoomInternal{SyncStreams: true}))
+					require.NoError(t, store.StoreParticipant(ctx, name, &livekit.ParticipantInfo{Identity: "alice", Sid: "PA_new"}))
+					require.NoError(t, store.StoreAgentDispatch(ctx, &livekit.AgentDispatch{Room: string(name), Id: "D"}))
+					require.NoError(t, store.StoreAgentJob(ctx, &livekit.Job{Room: &livekit.Room{Name: string(name)}, DispatchId: "D", Id: "J"}))
+				case "new placement":
+					require.NoError(t, router.SetNodeForRoom(ctx, name, id))
+				}
+			}
+			_, err := rm.DeleteRoom(ctx, &livekit.DeleteRoomRequest{Room: string(name)})
+			require.NoError(t, err)
+			switch scenario {
+			case "one slot expired":
+				require.ErrorIs(t, rc.HGet(ctx, service.RoomInternalKey, string(name)).Err(), redis.Nil)
+				require.ErrorIs(t, rc.HGet(ctx, service.RoomsKey, string(name)).Err(), redis.Nil)
+			case "same SID":
+				room, internal, err := store.LoadRoom(ctx, name, true)
+				require.NoError(t, err)
+				require.Equal(t, sid, room.Sid)
+				require.Equal(t, "replacement", room.Metadata)
+				require.True(t, internal.GetSyncStreams())
+				p, err := store.LoadParticipant(ctx, name, "alice")
+				require.NoError(t, err)
+				require.Equal(t, "PA_new", p.Sid)
+				require.True(t, rc.HExists(ctx, service.AgentDispatchPrefix+string(name), "D").Val())
+				require.True(t, rc.HExists(ctx, service.AgentJobPrefix+string(name), "J").Val())
+			case "new placement":
+				require.Equal(t, string(id), rc.HGet(ctx, routing.NodeRoomKey, string(name)).Val())
+				require.True(t, rc.HExists(ctx, service.RoomInternalKey, string(name)).Val())
+			}
+		})
+	}
+}
+
+func TestRoomCleanupRetryStopsAtShutdown(t *testing.T) {
+	rc := redisClientDocker(t)
+	for _, shutdown := range []bool{false, true} {
+		name := livekit.RoomName(guid.New("RM_"))
+		router := &routingfakes.FakeRouter{}
+		router.ClearRoomStateReturnsOnCall(0, routing.ErrRoomCleanupExpired)
+		rm := runningRoom(t, rc, router, "ND_test", name)
+		if shutdown {
+			rm.Stop()
+			require.Equal(t, 1, router.ClearRoomStateCallCount())
+		} else {
+			_, err := rm.DeleteRoom(t.Context(), &livekit.DeleteRoomRequest{Room: string(name)})
+			require.NoError(t, err)
+			require.Equal(t, 2, router.ClearRoomStateCallCount())
+			require.ErrorIs(t, rc.HGet(t.Context(), service.RoomsKey, string(name)).Err(), redis.Nil)
+		}
 	}
 }

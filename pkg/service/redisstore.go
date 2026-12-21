@@ -133,6 +133,14 @@ func roomRepairKey(hash, name string) string {
 	return "{" + hash + "}:repair:" + name
 }
 
+func roomPendingDeleteKey(hash, name string) string {
+	return "{" + hash + "}:pending-delete:" + name
+}
+
+func roomFieldKeys(hash, name string) []string {
+	return []string{hash, roomRepairKey(hash, name), roomPendingDeleteKey(hash, name)}
+}
+
 func (s *RedisStore) RepairRoom(ctx context.Context, name livekit.RoomName, snapshot RoomSnapshot) error {
 	token := guid.New("REPAIR")
 	pp := s.rc.Pipeline()
@@ -157,7 +165,7 @@ const storeRoomField = `
 if ARGV[2] ~= "" and redis.call("get", KEYS[2]) ~= ARGV[2] then
 	return 0
 end
-redis.call("del", KEYS[2])
+redis.call("del", KEYS[2], KEYS[3])
 if ARGV[3] then
 	return redis.call("hset", KEYS[1], ARGV[1], ARGV[3])
 end
@@ -177,8 +185,8 @@ func (s *RedisStore) storeRoom(ctx context.Context, room *livekit.Room, internal
 	}
 
 	pp := s.rc.Pipeline()
-	pp.Eval(ctx, storeRoomField, []string{RoomsKey, roomRepairKey(RoomsKey, room.Name)}, room.Name, token, roomData)
-	keys := []string{RoomInternalKey, roomRepairKey(RoomInternalKey, room.Name)}
+	pp.Eval(ctx, storeRoomField, roomFieldKeys(RoomsKey, room.Name), room.Name, token, roomData)
+	keys := roomFieldKeys(RoomInternalKey, room.Name)
 
 	var internalData []byte
 	if internal != nil {
@@ -296,7 +304,7 @@ func (s *RedisStore) ListRooms(_ context.Context, roomNames []livekit.RoomName) 
 func (s *RedisStore) DeleteRoom(_ context.Context, roomName livekit.RoomName) error {
 	pp := s.rc.Pipeline()
 	for _, hash := range []string{RoomsKey, RoomInternalKey} {
-		pp.Eval(s.ctx, storeRoomField, []string{hash, roomRepairKey(hash, string(roomName))}, string(roomName), "")
+		pp.Eval(s.ctx, storeRoomField, roomFieldKeys(hash, string(roomName)), string(roomName), "")
 	}
 	pp.Del(s.ctx, RoomParticipantsPrefix+string(roomName))
 	pp.Del(s.ctx, AgentDispatchPrefix+string(roomName))
@@ -311,7 +319,10 @@ func (s *RedisStore) DeleteRoom(_ context.Context, roomName livekit.RoomName) er
 // Thus even a delete stalled beyond the lease has already lost permission
 // when the route can be reclaimed. Each script consumes its permission, so
 // retries cannot delete a subsequent owner's data.
-const cleanupLease = 5 * time.Second
+const (
+	cleanupLease     = 5 * time.Second
+	cleanupMarkerTTL = time.Minute
+)
 
 var renewRoomLock = redis.NewScript(`
 if redis.call("get", KEYS[1]) ~= ARGV[1] then
@@ -320,13 +331,26 @@ end
 return redis.call("pexpire", KEYS[1], ARGV[2])
 `)
 
-const deleteRoomEntry = `
-if redis.call("get", KEYS[2]) ~= ARGV[1] then
+// The longer-lived marker proves continuity across attempts. It cannot
+// authorize a delete by itself. Writes revoke it in the data's own slot,
+// including writes of identical values. Keep it through partial success so
+// a retry can check all five slots before issuing any more deletes.
+const reserveRoomDelete = `
+if ARGV[1] ~= "" and redis.call("get", KEYS[1]) ~= ARGV[1] then
 	return 0
 end
-redis.call("del", KEYS[2])
+redis.call("psetex", KEYS[1], ARGV[3], ARGV[2])
+redis.call("psetex", KEYS[2], ARGV[4], ARGV[2])
+return 1
+`
+
+const deleteRoomEntry = `
+if redis.call("get", KEYS[2]) ~= ARGV[1] or redis.call("get", KEYS[3]) ~= ARGV[1] then
+	return 0
+end
+redis.call("del", KEYS[3])
 if ARGV[2] then
-	redis.call("del", KEYS[3])
+	redis.call("del", KEYS[4])
 	redis.call("hdel", KEYS[1], ARGV[2])
 else
 	redis.call("del", KEYS[1])
@@ -334,11 +358,60 @@ end
 return 1
 `
 
+// Redis Cluster's CRC16 starts at zero. Prefixing a zero byte preserves
+// the slot of an existing key, even with arbitrary braces in a room name.
+func roomDataKeys(key string) []string {
+	return []string{key, "\x00\x00" + key}
+}
+
 func (s *RedisStore) DeleteRoomIfOwner(ctx context.Context, roomName livekit.RoomName, clear func(string) error) error {
-	token, err := s.LockRoom(ctx, roomName, cleanupLease)
-	if err != nil {
-		return err
+	name := string(roomName)
+	var entries [][]string
+	for _, hash := range []string{RoomsKey, RoomInternalKey} {
+		entries = append(entries, []string{hash, roomPendingDeleteKey(hash, name), "{" + hash + "}:delete:" + name, roomRepairKey(hash, name)})
 	}
+	for _, prefix := range []string{RoomParticipantsPrefix, AgentDispatchPrefix, AgentJobPrefix} {
+		key := prefix + name
+		entries = append(entries, append(roomDataKeys(key), "\x00"+key))
+	}
+
+	// After a successful clear, even a placement on this same node is
+	// new. Check for an absent record under the new gate instead of
+	// clearing the route a second time.
+	cleared := false
+	clearIfOwner := func(token string) error {
+		if !cleared {
+			err := clear(token)
+			cleared = err == nil
+			return err
+		}
+		exists, err := s.rc.HExists(s.ctx, routing.NodeRoomKey, name).Result()
+		if err != nil {
+			return err
+		}
+		if exists {
+			return routing.ErrRoomNotOnThisNode
+		}
+		return nil
+	}
+
+	var previous string
+	for range maxRetries {
+		token, err := s.LockRoom(ctx, roomName, cleanupLease)
+		if err != nil {
+			return err
+		}
+		started := time.Now()
+		err = s.deleteRoomAttempt(ctx, roomName, entries, previous, token, clearIfOwner)
+		if !errors.Is(err, routing.ErrRoomCleanupExpired) || ctx.Err() != nil || time.Since(started) >= cleanupMarkerTTL {
+			return err
+		}
+		previous = token
+	}
+	return routing.ErrRoomCleanupExpired
+}
+
+func (s *RedisStore) deleteRoomAttempt(ctx context.Context, roomName livekit.RoomName, entries [][]string, previous, token string, clear func(string) error) error {
 	// If the delete pipeline fails, commands may still be in flight. Leave
 	// both leases to expire after the delete permissions in that case.
 	release := true
@@ -349,24 +422,19 @@ func (s *RedisStore) DeleteRoomIfOwner(ctx context.Context, roomName livekit.Roo
 	}()
 
 	name := string(roomName)
-	entries := [][]string{
-		{RoomsKey, "{" + RoomsKey + "}:delete:" + name, roomRepairKey(RoomsKey, name)},
-		{RoomInternalKey, "{" + RoomInternalKey + "}:delete:" + name, roomRepairKey(RoomInternalKey, name)},
-	}
-	for _, prefix := range []string{RoomParticipantsPrefix, AgentDispatchPrefix, AgentJobPrefix} {
-		key := prefix + name
-		// These existing keys can contain arbitrary braces. Redis Cluster's
-		// CRC16 starts at zero, so a leading zero byte preserves the slot
-		// both with and without a hash tag in the room name.
-		entries = append(entries, []string{key, "\x00" + key})
-	}
-
 	pp := s.rc.Pipeline()
 	for _, keys := range entries {
-		pp.Set(s.ctx, keys[1], token, cleanupLease)
+		pp.Eval(s.ctx, reserveRoomDelete, keys[1:3], previous, token, cleanupMarkerTTL.Milliseconds(), cleanupLease.Milliseconds())
 	}
-	if _, err := pp.Exec(s.ctx); err != nil {
+	reservations, err := pp.Exec(s.ctx)
+	if err != nil {
 		return err
+	}
+	for _, cmd := range reservations {
+		if cmd.(*redis.Cmd).Val() != int64(1) {
+			// A write or a different cleanup superseded this one.
+			return routing.ErrRoomNotOnThisNode
+		}
 	}
 	gate := routing.RoomCleanupKey(roomName)
 	locked, err := s.rc.SetNX(s.ctx, gate, token, cleanupLease).Result()
@@ -386,6 +454,8 @@ func (s *RedisStore) DeleteRoomIfOwner(ctx context.Context, roomName livekit.Roo
 		return err
 	}
 	if renewed == 0 {
+		// The first reservations may have landed after losing the lock.
+		// They cannot establish ownership for a fresh attempt.
 		return ErrRoomLockFailed
 	}
 	if err := clear(token); err != nil {
@@ -393,7 +463,7 @@ func (s *RedisStore) DeleteRoomIfOwner(ctx context.Context, roomName livekit.Roo
 	}
 
 	for _, keys := range entries {
-		if len(keys) == 3 {
+		if len(keys) == 4 {
 			pp.Eval(s.ctx, deleteRoomEntry, keys, token, name)
 		} else {
 			pp.Eval(s.ctx, deleteRoomEntry, keys, token)
@@ -452,6 +522,11 @@ func (s *RedisStore) UnlockRoom(_ context.Context, roomName livekit.RoomName, ui
 	return nil
 }
 
+var storeRoomDataScript = redis.NewScript(`
+redis.call("del", KEYS[2])
+return redis.call("hset", KEYS[1], ARGV[1], ARGV[2])
+`)
+
 func (s *RedisStore) StoreParticipant(_ context.Context, roomName livekit.RoomName, participant *livekit.ParticipantInfo) error {
 	key := RoomParticipantsPrefix + string(roomName)
 
@@ -460,12 +535,14 @@ func (s *RedisStore) StoreParticipant(_ context.Context, roomName livekit.RoomNa
 		return err
 	}
 
-	return s.rc.HSet(s.ctx, key, participant.Identity, data).Err()
+	return storeRoomDataScript.Run(s.ctx, s.rc, roomDataKeys(key), participant.Identity, data).Err()
 }
 
 var repairParticipantScript = redis.NewScript(`
-if redis.call("hget", KEYS[1], ARGV[1]) == ARGV[2] then
-	redis.call("hset", KEYS[1], ARGV[1], ARGV[3])
+local observed = redis.call("hget", KEYS[1], ARGV[1])
+if (not ARGV[3] and not observed) or (ARGV[3] and observed == ARGV[3]) then
+	redis.call("del", KEYS[2])
+	redis.call("hset", KEYS[1], ARGV[1], ARGV[2])
 	return 1
 end
 return 0
@@ -478,7 +555,7 @@ func (s *RedisStore) RepairParticipant(_ context.Context, roomName livekit.RoomN
 		return err
 	}
 	if observed == nil {
-		return s.rc.HSetNX(s.ctx, key, participant.Identity, data).Err()
+		return repairParticipantScript.Run(s.ctx, s.rc, roomDataKeys(key), participant.Identity, data).Err()
 	}
 
 	// Compare the value observed by the scan, then use the exact bytes we read for the
@@ -497,7 +574,7 @@ func (s *RedisStore) RepairParticipant(_ context.Context, roomName livekit.RoomN
 	if !proto.Equal(&current, observed) {
 		return nil
 	}
-	return repairParticipantScript.Run(s.ctx, s.rc, []string{key}, participant.Identity, raw, data).Err()
+	return repairParticipantScript.Run(s.ctx, s.rc, roomDataKeys(key), participant.Identity, data, raw).Err()
 }
 
 func (s *RedisStore) LoadParticipant(_ context.Context, roomName livekit.RoomName, identity livekit.ParticipantIdentity) (*livekit.ParticipantInfo, error) {
@@ -1099,7 +1176,7 @@ func (s *RedisStore) StoreAgentDispatch(_ context.Context, dispatch *livekit.Age
 		return err
 	}
 
-	return s.rc.HSet(s.ctx, key, di.Id, data).Err()
+	return storeRoomDataScript.Run(s.ctx, s.rc, roomDataKeys(key), di.Id, data).Err()
 }
 
 // This will not delete the jobs created by the dispatch
@@ -1165,7 +1242,7 @@ func (s *RedisStore) StoreAgentJob(_ context.Context, job *livekit.Job) error {
 		return err
 	}
 
-	return s.rc.HSet(s.ctx, key, job.Id, data).Err()
+	return storeRoomDataScript.Run(s.ctx, s.rc, roomDataKeys(key), job.Id, data).Err()
 }
 
 func (s *RedisStore) DeleteAgentJob(_ context.Context, job *livekit.Job) error {

@@ -183,12 +183,10 @@ func (s *RoomService) DeleteRoom(ctx context.Context, req *livekit.DeleteRoomReq
 		return nil, err
 	}
 
-	if os, ok := s.roomStore.(OSSServiceStore); ok {
-		err = os.DeleteRoom(ctx, livekit.RoomName(req.Room))
-	}
-	res := &livekit.DeleteRoomResponse{}
+	// The manager already cleaned up the instance it closed. A room with
+	// this name may have been created again before the RPC returned.
 	RecordResponse(ctx, room)
-	return res, err
+	return &livekit.DeleteRoomResponse{}, nil
 }
 
 func (s *RoomService) ListParticipants(ctx context.Context, req *livekit.ListParticipantsRequest) (res *livekit.ListParticipantsResponse, err error) {

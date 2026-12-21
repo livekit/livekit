@@ -150,7 +150,7 @@ type Room struct {
 
 	onParticipantChanged func(p types.Participant)
 	onRoomUpdated        func()
-	onClose              func(types.RoomCloseReason)
+	onClose              func(types.RoomCloseReason) error
 
 	simulationLock                                 sync.Mutex
 	simulatedSpeakerUpdates                        map[livekit.ParticipantID]struct{}
@@ -823,12 +823,12 @@ func (r *Room) CloseIfEmpty() {
 	}
 }
 
-func (r *Room) Close(reason types.RoomCloseReason) {
+func (r *Room) Close(reason types.RoomCloseReason) error {
 	r.lock.Lock()
 	select {
 	case <-r.closed:
 		r.lock.Unlock()
-		return
+		return nil
 	default:
 		// fall through
 	}
@@ -844,11 +844,12 @@ func (r *Room) Close(reason types.RoomCloseReason) {
 	r.protoProxy.Stop()
 
 	if r.onClose != nil {
-		r.onClose(reason)
+		return r.onClose(reason)
 	}
+	return nil
 }
 
-func (r *Room) OnClose(f func(types.RoomCloseReason)) {
+func (r *Room) OnClose(f func(types.RoomCloseReason) error) {
 	r.onClose = f
 }
 

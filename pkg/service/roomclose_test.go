@@ -16,6 +16,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"runtime"
@@ -27,7 +28,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/livekit/mediatransportutil/pkg/rtcconfig"
+	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/rpc"
+	"github.com/livekit/protocol/rpc/rpcfakes"
 	"github.com/livekit/protocol/utils"
 	"github.com/livekit/psrpc"
 
@@ -56,6 +60,62 @@ func (j *jitter) sleep(max time.Duration) {
 	d := time.Duration(j.rng.Int64N(int64(max)))
 	j.mu.Unlock()
 	time.Sleep(d)
+}
+
+func TestDeleteRoomThroughManager(t *testing.T) {
+	for _, scenario := range []string{"recreated", "stored only", "cleanup failed", "other owner"} {
+		t.Run(scenario, func(t *testing.T) {
+			rm, router, store := reassertTestRoomManager(t, testConfig(t))
+			ctx := WithGrants(t.Context(), &auth.ClaimGrants{Video: &auth.VideoGrant{RoomCreate: true}}, "")
+			const name = "delete"
+			room := &livekit.Room{Name: name, Sid: "RM_stored"}
+			if scenario == "stored only" {
+				require.NoError(t, store.StoreRoom(ctx, room, nil))
+			} else {
+				var err error
+				room, err = rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: name})
+				require.NoError(t, err)
+			}
+			failure := errors.New("could not clear route")
+			switch scenario {
+			case "cleanup failed":
+				router.ClearRoomStateReturns(failure)
+			case "other owner":
+				router.ClearRoomStateReturns(routing.ErrRoomNotOnThisNode)
+			}
+
+			router.CreateRoomReturns(room, nil)
+			client := &rpcfakes.FakeTypedRoomClient{}
+			client.DeleteRoomCalls(func(ctx context.Context, _ rpc.RoomTopic, req *livekit.DeleteRoomRequest, _ ...psrpc.RequestOption) (*livekit.DeleteRoomResponse, error) {
+				res, err := rm.DeleteRoom(ctx, req)
+				if scenario == "recreated" {
+					require.NoError(t, err)
+					require.NoError(t, store.StoreRoom(ctx, &livekit.Room{Name: name, Sid: room.Sid, Metadata: "replacement"}, nil))
+				}
+				return res, err
+			})
+			svc := &RoomService{router: router, roomStore: store, roomClient: client, topicFormatter: rpc.NewTopicFormatter()}
+			res, err := svc.DeleteRoom(ctx, &livekit.DeleteRoomRequest{Room: name})
+			if scenario == "cleanup failed" {
+				require.ErrorIs(t, err, failure)
+				require.Nil(t, res)
+			} else {
+				require.NoError(t, err)
+				require.NotNil(t, res)
+			}
+			require.Equal(t, 1, router.ClearRoomStateCallCount())
+			stored, _, err := store.LoadRoom(ctx, name, false)
+			if scenario == "stored only" {
+				require.ErrorIs(t, err, ErrRoomNotFound)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, room.Sid, stored.Sid)
+			if scenario == "recreated" {
+				require.Equal(t, "replacement", stored.Metadata)
+			}
+		})
+	}
 }
 
 // A join that finds a room closed, before the room's close cleanup has run, makes a newer instance
@@ -729,8 +789,8 @@ func TestStopFallbackAndOwnCleanupDontSplitTheSupersededMark(t *testing.T) {
 		_, err := rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: string(roomName)})
 		require.NoError(t, err)
 		room := rm.GetRoom(ctx, roomName)
-		room.OnClose(func(types.RoomCloseReason) {}) // the two cleanups are run by hand below
-		rm.superseded.Store(room, struct{}{})        // found superseded, then closed as idle
+		room.OnClose(nil)                     // the two cleanups are run by hand below
+		rm.superseded.Store(room, struct{}{}) // found superseded, then closed as idle
 		room.Close(types.RoomCloseReasonIdleTimeout)
 		j.mu.Lock()
 		spinOwn, spinStop := j.rng.IntN(4), j.rng.IntN(4)
