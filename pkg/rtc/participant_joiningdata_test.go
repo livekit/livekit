@@ -72,6 +72,20 @@ func waitForJoiningReplay(t *testing.T, done <-chan struct{}) {
 	}
 }
 
+func TestJoiningDataBudgetEmptyMessages(t *testing.T) {
+	budget := newJoiningDataBudget(2 * joiningReliableMessageBytes)
+	require.True(t, budget.acquire(nil))
+	require.True(t, budget.acquire([]byte{}))
+	require.False(t, budget.acquire(nil))
+	require.Equal(t, budget.maxBytes, budget.heldBytes())
+
+	budget.release(nil)
+	require.Equal(t, joiningReliableMessageBytes, budget.heldBytes())
+	budget.release([]byte{})
+	require.Zero(t, budget.heldBytes())
+	require.Empty(t, budget.refs)
+}
+
 func TestReliableReplayAfterRoomCacheEviction(t *testing.T) {
 	p := newParticipantForTest("joining")
 	defer p.Close(false, types.ParticipantCloseReasonNone, false)
@@ -108,7 +122,8 @@ func TestReliableDataReplayReconnect(t *testing.T) {
 			p.AddOnClose("test", func(types.LocalParticipant) { closes.Inc() })
 
 			// Replay a migration backlog, the held messages and an overflow recovered from cache.
-			budget, unsequenced := newJoiningDataBudget(2), newJoiningDataBudget(1)
+			budget := newJoiningDataBudget(joiningReliableMessageBytes + 2)
+			unsequenced := newJoiningDataBudget(joiningReliableMessageBytes + 1)
 			p.reliableDataInfo.joiningBudget = budget
 			p.reliableDataInfo.joiningUnsequencedBudget = unsequenced
 			p.reliableDataInfo.joiningMessageFirstSeqs["a"] = 1
@@ -119,8 +134,8 @@ func TestReliableDataReplayReconnect(t *testing.T) {
 			require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a2"), "a", 2))
 			require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("u"), "", 0))
 			require.ErrorIs(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a3"), "a", 3), ErrDataChannelUnavailable)
-			require.Equal(t, 2, budget.heldBytes())
-			require.Equal(t, 1, unsequenced.heldBytes())
+			require.Equal(t, budget.maxBytes, budget.heldBytes())
+			require.Equal(t, unsequenced.maxBytes, unsequenced.heldBytes())
 
 			var writes []string
 			done := startJoiningReplay(p, func(data string) error {
@@ -160,7 +175,7 @@ func TestReliableDataReplayReconnect(t *testing.T) {
 func TestReliableDataReplayConcurrentClose(t *testing.T) {
 	p := newParticipantForTest("joiner")
 	p.params.ReconnectOnDataChannelError = true
-	budget := newJoiningDataBudget(1)
+	budget := newJoiningDataBudget(joiningReliableMessageBytes + 1)
 	p.reliableDataInfo.joiningBudget = budget
 	var closes atomic.Int32
 	p.AddOnClose("test", func(types.LocalParticipant) { closes.Inc() })

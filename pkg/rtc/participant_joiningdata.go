@@ -17,6 +17,7 @@ package rtc
 import (
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/livekit/livekit-server/pkg/telemetry/prometheus"
 )
@@ -24,6 +25,7 @@ import (
 const (
 	// reliable data held for participants still joining, across the node
 	cMaxJoiningReliableNodeBytes = 64_000_000
+	joiningReliableMessageBytes  = int(unsafe.Sizeof(joiningReliableMessage{}))
 
 	// at most one log per reason in this interval across the node
 	joiningDropLogInterval = 10 * time.Second
@@ -54,9 +56,15 @@ type joiningDataKey struct {
 	len   int
 }
 
-// joiningDataBudget bounds the reliable data held for joining participants. A buffer held by
-// several participants, a broadcast's, is counted once. It also counts what is dropped and limits
-// how often that is logged.
+func joiningKey(data []byte) joiningDataKey {
+	if len(data) == 0 {
+		return joiningDataKey{}
+	}
+	return joiningDataKey{first: &data[0], len: len(data)}
+}
+
+// joiningDataBudget counts each queue entry and each distinct payload buffer once across
+// joining participants. It also counts drops and limits how often they are logged.
 type joiningDataBudget struct {
 	lock     sync.Mutex
 	maxBytes int
@@ -104,45 +112,40 @@ func (b *joiningDataBudget) droppedCount(reason string) int {
 	return b.dropped[reason]
 }
 
-// acquire counts data as held, false if it is not held already and does not fit
+// acquire reserves an entry and, for the first recipient, the payload.
 func (b *joiningDataBudget) acquire(data []byte) bool {
-	if len(data) == 0 {
-		return true
-	}
-
-	key := joiningDataKey{first: &data[0], len: len(data)}
+	key := joiningKey(data)
 	b.lock.Lock()
 	defer b.lock.Unlock()
 
-	if n, ok := b.refs[key]; ok {
-		b.refs[key] = n + 1
-		return true
+	n := b.refs[key]
+	cost := joiningReliableMessageBytes
+	if n == 0 {
+		cost += len(data)
 	}
-	if b.bytes+len(data) > b.maxBytes {
+	if cost > b.maxBytes-b.bytes {
 		return false
 	}
-	b.refs[key] = 1
-	b.bytes += len(data)
+	b.refs[key] = n + 1
+	b.bytes += cost
 	return true
 }
 
 func (b *joiningDataBudget) release(data []byte) {
-	if len(data) == 0 {
-		return
-	}
-
-	key := joiningDataKey{first: &data[0], len: len(data)}
+	key := joiningKey(data)
 	b.lock.Lock()
 	defer b.lock.Unlock()
 
 	switch n := b.refs[key]; n {
 	case 0:
+		return
 	case 1:
 		delete(b.refs, key)
 		b.bytes -= len(data)
 	default:
 		b.refs[key] = n - 1
 	}
+	b.bytes -= joiningReliableMessageBytes
 }
 
 func (b *joiningDataBudget) heldBytes() int {

@@ -1753,47 +1753,73 @@ func TestReliableDataBufferedWhileJoining(t *testing.T) {
 }
 
 func TestReliableDataHeldAgainstNodeBudget(t *testing.T) {
-	t.Run("a broadcast is held once for every joiner", func(t *testing.T) {
-		dp := &livekit.DataPacket{
-			ParticipantSid: "PA_s",
-			Sequence:       1,
-			Value:          &livekit.DataPacket_User{User: &livekit.UserPacket{Payload: make([]byte, 1000)}},
-		}
-		marshalled, err := proto.Marshal(dp)
-		require.NoError(t, err)
+	for _, tc := range []struct {
+		name   string
+		sender livekit.ParticipantID
+		seq    uint32
+	}{
+		{"sequenced broadcast", "PA_s", 1},
+		{"unsequenced broadcast", "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dp := &livekit.DataPacket{
+				ParticipantSid: string(tc.sender),
+				Sequence:       tc.seq,
+				Value:          &livekit.DataPacket_User{User: &livekit.UserPacket{Payload: []byte("sample")}},
+			}
+			marshalled, err := proto.Marshal(dp)
+			require.NoError(t, err)
 
-		// room for one copy, not two
-		budget := newJoiningDataBudget(len(marshalled) * 3 / 2)
-		var joiners []types.LocalParticipant
-		for i := range 3 {
-			p := newParticipantForTest(livekit.ParticipantIdentity(fmt.Sprintf("joiner%d", i)))
-			p.reliableDataInfo.joiningBudget = budget
-			joiners = append(joiners, p)
-		}
-		room := &typesfakes.FakeRoom{}
-		room.GetLocalParticipantsReturns(joiners)
+			// Room for one shared payload and exactly two recipients.
+			budget := newJoiningDataBudget(len(marshalled) + 2*joiningReliableMessageBytes)
+			newJoiner := func(identity livekit.ParticipantIdentity) *ParticipantImpl {
+				p := newParticipantForTest(identity)
+				t.Cleanup(func() { p.Close(false, types.ParticipantCloseReasonNone, false) })
+				if tc.sender == "" {
+					p.reliableDataInfo.joiningUnsequencedBudget = budget
+				} else {
+					p.reliableDataInfo.joiningBudget = budget
+				}
+				return p
+			}
+			joiners := []types.LocalParticipant{newJoiner("one"), newJoiner("two"), newJoiner("three")}
+			room := &typesfakes.FakeRoom{}
+			room.GetLocalParticipantsReturns(joiners)
+			BroadcastDataPacketForRoom(room, nil, livekit.DataPacket_RELIABLE, dp, logger.GetLogger())
 
-		BroadcastDataPacketForRoom(room, nil, livekit.DataPacket_RELIABLE, dp, logger.GetLogger())
+			var held []*ParticipantImpl
+			for _, op := range joiners {
+				p := op.(*ParticipantImpl)
+				if len(p.reliableDataInfo.joiningMessages) != 0 {
+					require.Len(t, p.reliableDataInfo.joiningMessages, 1)
+					held = append(held, p)
+				}
+			}
+			require.Len(t, held, 2)
+			data := held[0].reliableDataInfo.joiningMessages[0].data
+			require.Equal(t, marshalled, data)
+			require.Same(t, &data[0], &held[1].reliableDataInfo.joiningMessages[0].data[0])
+			require.Equal(t, budget.maxBytes, budget.heldBytes())
+			require.Equal(t, 2, budget.refs[joiningKey(data)])
 
-		var held [][]byte
-		for _, op := range joiners {
-			p := op.(*ParticipantImpl)
-			require.Len(t, p.reliableDataInfo.joiningMessages, 1)
-			held = append(held, p.reliableDataInfo.joiningMessages[0].data)
-		}
-		require.Equal(t, marshalled, held[0])
-		require.Same(t, &held[0][0], &held[1][0])
-		require.Same(t, &held[0][0], &held[2][0])
-		require.Equal(t, len(marshalled), budget.heldBytes())
+			waitForJoiningReplay(t, startJoiningReplay(held[0], func(string) error { return nil }))
+			require.Equal(t, len(data)+joiningReliableMessageBytes, budget.heldBytes())
+			require.Equal(t, 1, budget.refs[joiningKey(data)])
 
-		for _, op := range joiners {
-			op.(*ParticipantImpl).replayJoiningReliableMessages()
-		}
-		require.Zero(t, budget.heldBytes())
-	})
+			// Reuse the freed entry while the other recipient still holds the payload.
+			next := newJoiner("next")
+			require.NoError(t, next.SendDataMessage(livekit.DataPacket_RELIABLE, data, tc.sender, tc.seq))
+			require.Equal(t, budget.maxBytes, budget.heldBytes())
+			require.NoError(t, held[1].Close(false, types.ParticipantCloseReasonJoinTimeout, false))
+			require.Equal(t, len(data)+joiningReliableMessageBytes, budget.heldBytes())
+			require.NoError(t, next.Close(false, types.ParticipantCloseReasonJoinTimeout, false))
+			require.Zero(t, budget.heldBytes())
+			require.Empty(t, budget.refs)
+		})
+	}
 
 	t.Run("past the budget the cache alone fills in", func(t *testing.T) {
-		budget := newJoiningDataBudget(100)
+		budget := newJoiningDataBudget(100 + 2*joiningReliableMessageBytes)
 		p1 := newParticipantForTest("joiner1")
 		p1.reliableDataInfo.joiningBudget = budget
 		p2 := newParticipantForTest("joiner2")
@@ -1809,7 +1835,7 @@ func TestReliableDataHeldAgainstNodeBudget(t *testing.T) {
 		// would fit, refused to keep the stream in order
 		require.Error(t, p2.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("b2"), "PA_b", 2))
 		require.Empty(t, p2.reliableDataInfo.joiningMessages)
-		require.Equal(t, 60, budget.heldBytes())
+		require.Equal(t, 60+joiningReliableMessageBytes, budget.heldBytes())
 
 		// unsequenced data has a node budget of its own
 		require.NoError(t, p2.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("u"), "", 0))
@@ -1822,7 +1848,7 @@ func TestReliableDataHeldAgainstNodeBudget(t *testing.T) {
 
 	t.Run("unsequenced data has a node budget of its own", func(t *testing.T) {
 		budget := newJoiningDataBudget(cMaxJoiningReliableNodeBytes)
-		unsequencedBudget := newJoiningDataBudget(100)
+		unsequencedBudget := newJoiningDataBudget(100 + 2*joiningReliableMessageBytes)
 		p1 := newParticipantForTest("joiner1")
 		p1.reliableDataInfo.joiningUnsequencedBudget = unsequencedBudget
 		p2 := newParticipantForTest("joiner2")
@@ -1834,7 +1860,7 @@ func TestReliableDataHeldAgainstNodeBudget(t *testing.T) {
 		require.Equal(t, 1, budget.droppedCount(joiningDropReasonNodeLimit))
 		// each server send stands alone, a refusal doesn't hold back the next
 		require.NoError(t, p2.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("u"), "", 0))
-		require.Equal(t, 61, unsequencedBudget.heldBytes())
+		require.Equal(t, 61+2*joiningReliableMessageBytes, unsequencedBudget.heldBytes())
 
 		p1.replayJoiningReliableMessages()
 		p2.replayJoiningReliableMessages()
@@ -1842,12 +1868,12 @@ func TestReliableDataHeldAgainstNodeBudget(t *testing.T) {
 	})
 
 	t.Run("close frees what is held and holds nothing more", func(t *testing.T) {
-		budget := newJoiningDataBudget(100)
+		budget := newJoiningDataBudget(2 + joiningReliableMessageBytes)
 		p := newParticipantForTest("joiner")
 		p.reliableDataInfo.joiningBudget = budget
 
 		require.NoError(t, p.SendDataMessage(livekit.DataPacket_RELIABLE, []byte("a1"), "PA_a", 1))
-		require.Equal(t, 2, budget.heldBytes())
+		require.Equal(t, budget.maxBytes, budget.heldBytes())
 
 		require.NoError(t, p.Close(false, types.ParticipantCloseReasonJoinTimeout, false))
 		require.Zero(t, budget.heldBytes())
