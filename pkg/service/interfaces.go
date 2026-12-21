@@ -38,6 +38,10 @@ type ObjectStore interface {
 	LockRoom(ctx context.Context, roomName livekit.RoomName, duration time.Duration) (string, error)
 	UnlockRoom(ctx context.Context, roomName livekit.RoomName, uid string) error
 
+	// DeleteRoomIfOwner clears the route and deletes the room while holding the
+	// allocation lock. A failed clear leaves the stored room untouched.
+	DeleteRoomIfOwner(ctx context.Context, roomName livekit.RoomName, clear func(token string) error) error
+
 	StoreRoom(ctx context.Context, room *livekit.Room, internal *livekit.RoomInternal) error
 
 	// RepairRoom takes the snapshot after establishing a write condition. A store

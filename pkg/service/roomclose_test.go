@@ -284,7 +284,7 @@ func TestSupersededDecisionsRacingClosesLeaveNoMarks(t *testing.T) {
 		mu.Unlock()
 		return true, nil
 	})
-	router.ClearRoomStateCalls(func(_ context.Context, roomName livekit.RoomName) error {
+	router.ClearRoomStateCalls(func(_ context.Context, roomName livekit.RoomName, _ string) error {
 		mu.Lock()
 		cleared[roomName] = true
 		mu.Unlock()
@@ -677,7 +677,7 @@ func TestStopFinishesPendingIdleCleanups(t *testing.T) {
 	})
 	var mu sync.Mutex
 	cleared := map[livekit.RoomName]int{}
-	router.ClearRoomStateCalls(func(_ context.Context, roomName livekit.RoomName) error {
+	router.ClearRoomStateCalls(func(_ context.Context, roomName livekit.RoomName, _ string) error {
 		mu.Lock()
 		cleared[roomName]++
 		mu.Unlock()

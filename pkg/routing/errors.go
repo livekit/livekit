@@ -28,6 +28,7 @@ var (
 	ErrInvalidRouterMessage = errors.New("invalid router message")
 	ErrChannelClosed        = errors.New("channel closed")
 	ErrChannelFull          = errors.New("channel is full")
+	ErrRoomCleanupExpired   = errors.New("room cleanup expired")
 	ErrRoomNotOnThisNode    = errors.New("room is recorded on another node")
 
 	// errors when starting signal connection

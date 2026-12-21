@@ -251,27 +251,14 @@ func (r *RoomManager) GetRoom(_ context.Context, roomName livekit.RoomName) *rtc
 // If the record belongs to another node, leave its record and store entries alone.
 func (r *RoomManager) deleteRoom(ctx context.Context, roomName livekit.RoomName) error {
 	logger.Infow("deleting room state", "room", roomName)
-	// Once the record is cleared, a join can place the room on another node, which stores the
-	// room under this lock (StandardRoomAllocator.CreateRoom). Holding it from the clear through
-	// the store delete keeps that node's entries from being deleted here.
-	token, err := r.roomStore.LockRoom(ctx, roomName, 5*time.Second)
-	if err != nil {
-		return err
+	err := r.roomStore.DeleteRoomIfOwner(ctx, roomName, func(token string) error {
+		return r.router.ClearRoomState(ctx, roomName, token)
+	})
+	if errors.Is(err, routing.ErrRoomNotOnThisNode) {
+		logger.Infow("room is recorded on another node, keeping its state", "room", roomName)
+		return nil
 	}
-	defer func() {
-		_ = r.roomStore.UnlockRoom(ctx, roomName, token)
-	}()
-
-	// clear routing information
-	if err := r.router.ClearRoomState(ctx, roomName); err != nil {
-		if errors.Is(err, routing.ErrRoomNotOnThisNode) {
-			logger.Infow("room is recorded on another node, keeping its state", "room", roomName)
-			return nil
-		}
-		return err
-	}
-	// also delete room from db
-	return r.roomStore.DeleteRoom(ctx, roomName)
+	return err
 }
 
 // cleanUpClosedRoom removes a closed room instance from the room map, and deletes the room's

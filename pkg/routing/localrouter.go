@@ -70,7 +70,7 @@ func (r *LocalRouter) CompareAndSetNodeForRoom(_ context.Context, _ livekit.Room
 	return nodeID, nil
 }
 
-func (r *LocalRouter) ClearRoomState(_ context.Context, _ livekit.RoomName) error {
+func (r *LocalRouter) ClearRoomState(_ context.Context, _ livekit.RoomName, _ string) error {
 	return nil
 }
 

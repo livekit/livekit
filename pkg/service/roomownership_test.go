@@ -32,6 +32,7 @@ import (
 
 	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/routing"
+	"github.com/livekit/livekit-server/pkg/rtc"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/service"
 	"github.com/livekit/livekit-server/pkg/telemetry/telemetryfakes"
@@ -215,4 +216,80 @@ func TestRoomRepairYieldsToWritesAndDeletes(t *testing.T) {
 	}
 	t.Run("local", func(t *testing.T) { test(t, service.NewLocalStore()) })
 	t.Run("redis", func(t *testing.T) { test(t, service.NewRedisStore(redisClientDocker(t))) })
+}
+
+// A scan must defer while the previous owner clears its route and store.
+// If cleanup outlives its lease, its delayed deletes must all be harmless.
+func TestRoomReclaimDuringCleanup(t *testing.T) {
+	for _, scenario := range []string{"during-lock", "expired-lock"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			rc := redisClientDocker(t)
+			name := livekit.RoomName(guid.New("RM_"))
+			if scenario == "expired-lock" {
+				name += "{tag}"
+			}
+			router, id := redisRouterFor(t, rc)
+			a := &afterClearRouter{Router: router}
+			first := runningRoom(t, rc, a, id, name)
+			b, nextID := redisRouterFor(t, rc)
+			next := runningRoom(t, rc, b, nextID, name)
+			require.NoError(t, a.SetNodeForRoom(ctx, name, id))
+			room := next.GetRoom(ctx, name)
+			room.OnParticipantChanged(func(types.Participant) {})
+			p := rtc.NewMockParticipant("b", types.CurrentProtocol, false, false, room.LocalParticipantListener())
+			require.NoError(t, room.Join(p, nil, &rtc.ParticipantOptions{}, nil))
+			require.NoError(t, rc.HDel(ctx, service.RoomParticipantsPrefix+string(name), "b").Err())
+
+			cleared, resume, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(resume) })
+			defer unblock()
+			a.afterClear = func() { close(cleared); <-resume }
+			go func() {
+				defer close(done)
+				first.GetRoom(ctx, name).Close(types.RoomCloseReasonAPIDelete)
+			}()
+			waitForRoomOperation(t, cleared)
+			lock := service.RoomLockPrefix + string(name)
+			token, err := rc.Get(ctx, lock).Result()
+			require.NoError(t, err)
+			next.ReassertRooms(ctx, time.Minute)
+			require.ErrorIs(t, rc.HGet(ctx, routing.NodeRoomKey, string(name)).Err(), redis.Nil)
+			require.Equal(t, token, rc.Get(ctx, lock).Val())
+
+			if scenario == "during-lock" {
+				unblock()
+				waitForRoomOperation(t, done)
+				require.ErrorIs(t, rc.HGet(ctx, service.RoomsKey, string(name)).Err(), redis.Nil)
+			} else {
+				require.Eventually(t, func() bool { return rc.Get(ctx, lock).Err() == redis.Nil }, 8*time.Second, 10*time.Millisecond)
+			}
+			next.ReassertRooms(ctx, time.Minute)
+			store := service.NewRedisStore(rc)
+			require.NoError(t, store.StoreAgentDispatch(ctx, &livekit.AgentDispatch{Room: string(name), Id: "D"}))
+			require.NoError(t, store.StoreAgentJob(ctx, &livekit.Job{Room: &livekit.Room{Name: string(name)}, DispatchId: "D", Id: "J"}))
+			check := func() {
+				t.Helper()
+				require.Equal(t, string(nextID), rc.HGet(ctx, routing.NodeRoomKey, string(name)).Val())
+				ok, err := b.IsRoomNodeConfirmed(ctx, name, nextID)
+				require.NoError(t, err)
+				require.True(t, ok)
+				stored, internal, err := store.LoadRoom(ctx, name, true)
+				require.NoError(t, err)
+				require.Equal(t, string(room.ID()), stored.Sid)
+				require.NotNil(t, internal)
+				participant, err := store.LoadParticipant(ctx, name, p.Identity())
+				require.NoError(t, err)
+				require.Equal(t, string(p.ID()), participant.Sid)
+				require.True(t, rc.HExists(ctx, service.AgentDispatchPrefix+string(name), "D").Val())
+				require.True(t, rc.HExists(ctx, service.AgentJobPrefix+string(name), "J").Val())
+			}
+			check()
+			unblock()
+			waitForRoomOperation(t, done)
+			check()
+			next.ReassertRooms(ctx, time.Minute)
+			check()
+		})
+	}
 }

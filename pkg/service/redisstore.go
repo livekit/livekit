@@ -34,6 +34,7 @@ import (
 	"github.com/livekit/protocol/utils/guid"
 	"github.com/livekit/psrpc"
 
+	"github.com/livekit/livekit-server/pkg/routing"
 	"github.com/livekit/livekit-server/version"
 )
 
@@ -303,6 +304,112 @@ func (s *RedisStore) DeleteRoom(_ context.Context, roomName livekit.RoomName) er
 
 	_, err := pp.Exec(s.ctx)
 	return err
+}
+
+// Reserve deletes in each data slot first. Only once all five reservations
+// exist do we block scans in the route slot and renew the allocation lock.
+// Thus even a delete stalled beyond the lease has already lost permission
+// when the route can be reclaimed. Each script consumes its permission, so
+// retries cannot delete a subsequent owner's data.
+const cleanupLease = 5 * time.Second
+
+var renewRoomLock = redis.NewScript(`
+if redis.call("get", KEYS[1]) ~= ARGV[1] then
+	return 0
+end
+return redis.call("pexpire", KEYS[1], ARGV[2])
+`)
+
+const deleteRoomEntry = `
+if redis.call("get", KEYS[2]) ~= ARGV[1] then
+	return 0
+end
+redis.call("del", KEYS[2])
+if ARGV[2] then
+	redis.call("del", KEYS[3])
+	redis.call("hdel", KEYS[1], ARGV[2])
+else
+	redis.call("del", KEYS[1])
+end
+return 1
+`
+
+func (s *RedisStore) DeleteRoomIfOwner(ctx context.Context, roomName livekit.RoomName, clear func(string) error) error {
+	token, err := s.LockRoom(ctx, roomName, cleanupLease)
+	if err != nil {
+		return err
+	}
+	// If the delete pipeline fails, commands may still be in flight. Leave
+	// both leases to expire after the delete permissions in that case.
+	release := true
+	defer func() {
+		if release {
+			_ = s.UnlockRoom(ctx, roomName, token)
+		}
+	}()
+
+	name := string(roomName)
+	entries := [][]string{
+		{RoomsKey, "{" + RoomsKey + "}:delete:" + name, roomRepairKey(RoomsKey, name)},
+		{RoomInternalKey, "{" + RoomInternalKey + "}:delete:" + name, roomRepairKey(RoomInternalKey, name)},
+	}
+	for _, prefix := range []string{RoomParticipantsPrefix, AgentDispatchPrefix, AgentJobPrefix} {
+		key := prefix + name
+		// These existing keys can contain arbitrary braces. Redis Cluster's
+		// CRC16 starts at zero, so a leading zero byte preserves the slot
+		// both with and without a hash tag in the room name.
+		entries = append(entries, []string{key, "\x00" + key})
+	}
+
+	pp := s.rc.Pipeline()
+	for _, keys := range entries {
+		pp.Set(s.ctx, keys[1], token, cleanupLease)
+	}
+	if _, err := pp.Exec(s.ctx); err != nil {
+		return err
+	}
+	gate := routing.RoomCleanupKey(roomName)
+	locked, err := s.rc.SetNX(s.ctx, gate, token, cleanupLease).Result()
+	if err != nil {
+		return err
+	}
+	if !locked {
+		return ErrRoomLockFailed
+	}
+	defer func() {
+		if release {
+			_ = s.unlockScript.Run(s.ctx, s.rc, []string{gate}, token).Err()
+		}
+	}()
+	renewed, err := renewRoomLock.Run(s.ctx, s.rc, []string{RoomLockPrefix + name}, token, cleanupLease.Milliseconds()).Int()
+	if err != nil {
+		return err
+	}
+	if renewed == 0 {
+		return ErrRoomLockFailed
+	}
+	if err := clear(token); err != nil {
+		return err
+	}
+
+	for _, keys := range entries {
+		if len(keys) == 3 {
+			pp.Eval(s.ctx, deleteRoomEntry, keys, token, name)
+		} else {
+			pp.Eval(s.ctx, deleteRoomEntry, keys, token)
+		}
+	}
+	cmds, err := pp.Exec(s.ctx)
+	if err != nil {
+		release = false
+		return err
+	}
+	for _, cmd := range cmds {
+		if cmd.(*redis.Cmd).Val() != int64(1) {
+			return routing.ErrRoomCleanupExpired
+		}
+	}
+	return nil
 }
 
 func (s *RedisStore) LockRoom(_ context.Context, roomName livekit.RoomName, duration time.Duration) (string, error) {

@@ -199,6 +199,9 @@ func (r *RoomManager) reassertRoom(ctx context.Context, room *rtc.Room, interval
 		// it closed during the call; its cleanup, waiting for the lock, deletes the record
 		return false, nil
 	}
+	if owner == "" {
+		return false, errRoomBusy
+	}
 	if owner != self {
 		available, err := r.nodeAvailable(calls, owner)
 		if err != nil {

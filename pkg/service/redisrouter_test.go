@@ -89,15 +89,15 @@ func TestClearRoomStateClearsOnlyThisNodesRecord(t *testing.T) {
 	b := redisRouterOn(t, rc, "ND_b")
 
 	require.NoError(t, rc.HSet(ctx, routing.NodeRoomKey, string(room), "ND_b").Err())
-	require.ErrorIs(t, a.ClearRoomState(ctx, room), routing.ErrRoomNotOnThisNode)
+	require.ErrorIs(t, a.ClearRoomState(ctx, room, ""), routing.ErrRoomNotOnThisNode)
 	recorded, err := rc.HGet(ctx, routing.NodeRoomKey, string(room)).Result()
 	require.NoError(t, err)
 	require.Equal(t, "ND_b", recorded, "another node's record was changed")
 
-	require.NoError(t, b.ClearRoomState(ctx, room))
+	require.NoError(t, b.ClearRoomState(ctx, room, ""))
 	require.Equal(t, redis.Nil, rc.HGet(ctx, routing.NodeRoomKey, string(room)).Err(), "this node's record was kept")
 
-	require.NoError(t, a.ClearRoomState(ctx, room), "clearing an absent record")
+	require.NoError(t, a.ClearRoomState(ctx, room, ""), "clearing an absent record")
 }
 
 func TestTakeoverAndConfirmationAreOrdered(t *testing.T) {
@@ -128,7 +128,7 @@ func TestTakeoverAndConfirmationAreOrdered(t *testing.T) {
 	require.False(t, confirmed)
 
 	// Neither takeover path may recreate a record cleared during cleanup.
-	require.NoError(t, b.ClearRoomState(ctx, room))
+	require.NoError(t, b.ClearRoomState(ctx, room, ""))
 	for _, grace := range []bool{true, false} {
 		owner, err = a.TakeOverRoomNode(ctx, room, "ND_b", grace)
 		require.NoError(t, err)

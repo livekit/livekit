@@ -166,6 +166,15 @@ func (s *LocalStore) DeleteRoom(_ context.Context, roomName livekit.RoomName) er
 	return nil
 }
 
+func (s *LocalStore) DeleteRoomIfOwner(ctx context.Context, name livekit.RoomName, clear func(string) error) error {
+	s.globalLock.Lock()
+	defer s.globalLock.Unlock()
+	if err := clear(""); err != nil {
+		return err
+	}
+	return s.DeleteRoom(ctx, name)
+}
+
 func (s *LocalStore) LockRoom(_ context.Context, _ livekit.RoomName, _ time.Duration) (string, error) {
 	// local rooms lock & unlock globally
 	s.globalLock.Lock()

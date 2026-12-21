@@ -139,9 +139,11 @@ type Router interface {
 	CompareAndSetNodeForRoom(ctx context.Context, roomName livekit.RoomName, expected livekit.NodeID, nodeId livekit.NodeID) (livekit.NodeID, error)
 	// ClearRoomState removes the room's node record when it names this node. When the record
 	// names another node, it is left as it is and ErrRoomNotOnThisNode is returned.
-	ClearRoomState(ctx context.Context, roomName livekit.RoomName) error
+	// A nonempty token must still own the cleanup reservation.
+	ClearRoomState(ctx context.Context, roomName livekit.RoomName, token string) error
 	// ReassertRoomNode records this node for a room it runs, unless the room already has a
 	// record, and returns the node the record names and whether this call recorded it.
+	// An empty node means a cleanup is in progress. Retry on the next scan.
 	ReassertRoomNode(ctx context.Context, roomName livekit.RoomName) (livekit.NodeID, bool, error)
 	// TakeOverRoomNode records this node for a room whose record names fromNode, and returns the
 	// node the record names after, or "" if absent. When requireUnconfirmed is set, a

@@ -42,8 +42,8 @@ type afterClearRouter struct {
 	afterClear func()
 }
 
-func (r *afterClearRouter) ClearRoomState(ctx context.Context, roomName livekit.RoomName) error {
-	err := r.Router.ClearRoomState(ctx, roomName)
+func (r *afterClearRouter) ClearRoomState(ctx context.Context, roomName livekit.RoomName, token string) error {
+	err := r.Router.ClearRoomState(ctx, roomName, token)
 	if r.afterClear != nil {
 		r.afterClear()
 	}
