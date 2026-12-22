@@ -97,6 +97,8 @@ func (s *snapshotLite) MarshalLogObject(e zapcore.ObjectEncoder) error {
 
 type RTPStatsParams struct {
 	IsRTX bool
+	// OnStart is called once by RTPStatsSender on the first packet with payload, with the stats lock held
+	OnStart func()
 }
 
 type rtpStatsBaseLite struct {
