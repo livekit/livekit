@@ -471,3 +471,26 @@ func TestReceiverRejectsOutOfRangeSpatialLayer(t *testing.T) {
 		r.streamTrackerManager.Close()
 	}
 }
+
+type firstPacketBuffer struct {
+	buffer.BufferProvider
+	at time.Time
+}
+
+func (b *firstPacketBuffer) GetFirstPacketTime() time.Time { return b.at }
+
+func TestReceiverStartTimesUseEarliestLayer(t *testing.T) {
+	r := NewReceiverBase(ReceiverBaseParams{Kind: webrtc.RTPCodecTypeVideo, Logger: logger.GetLogger()}, &livekit.TrackInfo{Type: livekit.TrackType_VIDEO}, ReceiverCodecStateNormal)
+	defer r.streamTrackerManager.Close()
+
+	readyAt, firstPacketAt := r.GetStartTimes()
+	require.NotZero(t, readyAt)
+	require.Zero(t, firstPacketAt)
+
+	first := readyAt.Add(time.Second)
+	for layer, at := range []time.Time{first.Add(time.Second), {}, first} {
+		r.buffers[layer] = &firstPacketBuffer{at: at}
+	}
+	_, firstPacketAt = r.GetStartTimes()
+	require.Equal(t, first, firstPacketAt)
+}

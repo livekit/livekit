@@ -397,6 +397,8 @@ type RTPStatsSender struct {
 	publisherClockRate         float64
 	isPublisherClockRateKnown  bool
 	publisherClockRateOffCount int
+
+	onStart func()
 }
 
 func NewRTPStatsSender(params RTPStatsParams, cacheSize int) *RTPStatsSender {
@@ -407,6 +409,14 @@ func NewRTPStatsSender(params RTPStatsParams, cacheSize int) *RTPStatsSender {
 	}
 	r.rtpStatsBase.init(params)
 	return r
+}
+
+// OnStart sets the callback for the first packet with payload, nil clears it.
+func (r *RTPStatsSender) OnStart(f func()) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+
+	r.onStart = f
 }
 
 func (r *RTPStatsSender) Seed(from *RTPStatsSender) {
@@ -540,8 +550,9 @@ func (r *RTPStatsSender) Update(
 			"rtp sender stream start",
 			"rtpStats", lockedRTPStatsSenderLogEncoder{r},
 		)
-		if r.params.OnStart != nil {
-			r.params.OnStart()
+		if r.onStart != nil {
+			// not under the stats lock, the callback can read the stats
+			go r.onStart()
 		}
 	}
 	if !isOutOfOrder && r.firstTime == 0 {

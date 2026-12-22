@@ -42,6 +42,7 @@ import (
 	"github.com/livekit/livekit-server/pkg/sfu/rtpstats"
 	"github.com/livekit/livekit-server/pkg/sfu/utils"
 	"github.com/livekit/protocol/codecs/mime"
+	"github.com/livekit/protocol/utils/mono"
 )
 
 var h265Codec = webrtc.RTPCodecParameters{
@@ -1103,6 +1104,40 @@ func TestHandleIncomingPacketStreamGeneration(t *testing.T) {
 	n, err = b.GetPacketForStream(buf, esn, generation)
 	require.NoError(t, err)
 	require.Equal(t, raw, buf[:n])
+}
+
+func TestFirstPacketTime(t *testing.T) {
+	for _, isRestarted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restarted=%v", isRestarted), func(t *testing.T) {
+			b := NewBuffer(123, 100, 100)
+			b.OnRtcpFeedback(func([]rtcp.Packet) {})
+			require.NoError(t, b.Bind(webrtc.RTPParameters{Codecs: []webrtc.RTPCodecParameters{opusCodec}}, opusCodec.RTPCodecCapability, 0))
+			t.Cleanup(func() { b.Close() })
+
+			handle := func(sn uint16) {
+				raw, err := (&rtp.Packet{
+					Header:  rtp.Header{Version: 2, PayloadType: 111, SSRC: 123, SequenceNumber: sn, Timestamp: 90000},
+					Payload: []byte{1},
+				}).Marshal()
+				require.NoError(t, err)
+				_, _, err = b.HandleIncomingPacket(raw, nil, time.Now().UnixNano(), false, false, nil, 0)
+				require.NoError(t, err)
+			}
+
+			require.Zero(t, b.GetFirstPacketTime())
+			before := mono.Now()
+			handle(6000)
+			after := mono.Now()
+
+			// the restart comes before any read of the time
+			time.Sleep(time.Millisecond)
+			if isRestarted {
+				b.RestartStream("test")
+			}
+			handle(6001)
+			require.WithinRange(t, b.GetFirstPacketTime(), before, after)
+		})
+	}
 }
 
 func TestTemporalLayerFpsRejectsNegativeSpatial(t *testing.T) {

@@ -97,8 +97,6 @@ func (s *snapshotLite) MarshalLogObject(e zapcore.ObjectEncoder) error {
 
 type RTPStatsParams struct {
 	IsRTX bool
-	// OnStart is called once by RTPStatsSender on the first packet with payload, with the stats lock held
-	OnStart func()
 }
 
 type rtpStatsBaseLite struct {
@@ -225,6 +223,17 @@ func (r *rtpStatsBaseLite) IsActive() bool {
 	defer r.lock.Unlock()
 
 	return r.initialized && r.endTime == 0
+}
+
+// StartTime returns the mono time of the first packet, zero if there is none.
+func (r *rtpStatsBaseLite) StartTime() time.Time {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+
+	if r.startTime == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, r.startTime)
 }
 
 func (r *rtpStatsBaseLite) UpdateNack(nackCount uint32) {

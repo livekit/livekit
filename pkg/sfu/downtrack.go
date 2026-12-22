@@ -383,8 +383,6 @@ type DownTrack struct {
 
 	createdAt     int64
 	lastUnmutedAt atomic.Time
-	// media was already forwarded before this down track was seeded
-	isStreamResumed atomic.Bool
 }
 
 // NewDownTrack returns a DownTrack.
@@ -429,9 +427,8 @@ func NewDownTrack(params DownTrackParams) (*DownTrack, error) {
 	} else {
 		mdCacheSize, mdCacheSizeRTX = 8192, 1024
 	}
-	d.rtpStats = rtpstats.NewRTPStatsSender(rtpstats.RTPStatsParams{
-		OnStart: d.handleStreamStart,
-	}, mdCacheSize)
+	d.rtpStats = rtpstats.NewRTPStatsSender(rtpstats.RTPStatsParams{}, mdCacheSize)
+	d.rtpStats.OnStart(d.handleStreamStart)
 	// clock rate will be set on bind or codec change with matching codec's clock rate
 	d.rtpStats.SetLogger(d.params.Logger.WithValues("stream", "primary"))
 	d.deltaStatsSenderSnapshotId = d.rtpStats.NewSenderSnapshotId()
@@ -1684,10 +1681,9 @@ func (d *DownTrack) SeedState(state DownTrackState) {
 
 		d.rtxSequenceNumber.Store(d.rtpStatsRTX.ExtHighestSequenceNumber())
 	}
-	// a migrating stream seeds only the forwarder, so the stats start again on this node.
-	// A forwarder with a pre-start time and no reference layer has sent only padding.
-	if fs := state.ForwarderState; fs.GetStarted() && (fs.GetPreStartTime() == 0 || fs.GetReferenceLayerSpatial() != buffer.InvalidLayerSpatial) {
-		d.isStreamResumed.Store(true)
+	// a migrating stream seeds only the forwarder, so the stats start again on this node
+	if state.ForwarderState.GetStarted() {
+		d.rtpStats.OnStart(nil)
 	}
 	d.forwarder.SeedState(state.ForwarderState)
 	d.seedFECState(state.FECState)
@@ -2800,11 +2796,11 @@ func (d *DownTrack) GetNackStats() (totalPackets uint32, totalRepeatedNACKs uint
 	return
 }
 
-// called with the stats lock held, so report on a different goroutine
+// handleStreamStart reports the wait for the first packet with payload, it runs in its own goroutine without the stats lock.
 func (d *DownTrack) handleStreamStart() {
 	writableAt := d.writableAt.Load()
 	lastUnmutedAt := d.lastUnmutedAt.Load()
-	if d.isStreamResumed.Load() || writableAt.IsZero() || lastUnmutedAt.IsZero() {
+	if writableAt.IsZero() || lastUnmutedAt.IsZero() {
 		return
 	}
 
@@ -2812,23 +2808,35 @@ func (d *DownTrack) handleStreamStart() {
 	if writableAt.After(lastUnmutedAt) {
 		anchorTo = writableAt
 	}
-	latency := time.Since(anchorTo)
-	go func() {
-		d.params.Listener.OnStreamStarted(latency)
-		if latency > time.Second {
-			d.params.Logger.Debugw(
-				"stream start high latency",
-				"latency", latency,
-				"createdAt", time.Unix(0, d.createdAt),
-				"sinceCreate", time.Since(time.Unix(0, d.createdAt)),
-				"writableAt", writableAt,
-				"sinceWritable", time.Since(writableAt),
-				"lastUnmutedAt", lastUnmutedAt,
-				"sinceLastUnmute", time.Since(lastUnmutedAt),
-				"rtpStats", d.rtpStats,
-			)
-		}
-	}()
+	latency := max(0, time.Since(anchorTo)-d.publisherIdle(anchorTo))
+	d.params.Listener.OnStreamStarted(latency)
+	if latency > time.Second {
+		d.params.Logger.Debugw(
+			"stream start high latency",
+			"latency", latency,
+			"createdAt", time.Unix(0, d.createdAt),
+			"sinceCreate", time.Since(time.Unix(0, d.createdAt)),
+			"writableAt", writableAt,
+			"sinceWritable", time.Since(writableAt),
+			"lastUnmutedAt", lastUnmutedAt,
+			"sinceLastUnmute", time.Since(lastUnmutedAt),
+			"rtpStats", d.rtpStats,
+		)
+	}
+}
+
+// publisherIdle returns how long after since the receiver was ready, but the publisher had sent nothing.
+// The first video packet can wait for a layer to resume, so video has no idle time.
+func (d *DownTrack) publisherIdle(since time.Time) time.Duration {
+	if d.kind != webrtc.RTPCodecTypeAudio {
+		return 0
+	}
+
+	idleFrom, firstPacketAt := d.Receiver().GetStartTimes()
+	if from := mono.FromTime(since); from.After(idleFrom) {
+		idleFrom = from
+	}
+	return max(0, firstPacketAt.Sub(idleFrom))
 }
 
 func (d *DownTrack) onBindAndConnectedChange() {
