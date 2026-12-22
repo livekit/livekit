@@ -540,6 +540,9 @@ func (r *RTPStatsSender) Update(
 			"rtp sender stream start",
 			"rtpStats", lockedRTPStatsSenderLogEncoder{r},
 		)
+		if r.params.OnStart != nil {
+			r.params.OnStart()
+		}
 	}
 	if !isOutOfOrder && r.firstTime == 0 {
 		// do not set first packet time if packet is out-of-order,

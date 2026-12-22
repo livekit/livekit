@@ -186,6 +186,7 @@ var (
 type downTrackHarness struct {
 	dt       *DownTrack
 	receiver *sfufakes.FakeTrackReceiver
+	listener *sfufakes.FakeDownTrackListener
 	pacer    pacer.Pacer
 	capture  *packetCapture
 	sender   *webrtc.PeerConnection
@@ -197,6 +198,13 @@ type downTrackHarness struct {
 func newBoundDownTrack(t *testing.T, h *vnettest.Hosts, factory *buffer.Factory, codecParams webrtc.RTPCodecParameters, p pacer.Pacer, meCfg vnettest.MediaEngineConfig, rcvOpts ...func(*sfufakes.FakeTrackReceiver)) *downTrackHarness {
 	t.Helper()
 
+	return newSeededDownTrack(t, h, factory, codecParams, p, meCfg, DownTrackState{}, rcvOpts...)
+}
+
+// newSeededDownTrack is newBoundDownTrack with state seeded before the DownTrack becomes writable.
+func newSeededDownTrack(t *testing.T, h *vnettest.Hosts, factory *buffer.Factory, codecParams webrtc.RTPCodecParameters, p pacer.Pacer, meCfg vnettest.MediaEngineConfig, state DownTrackState, rcvOpts ...func(*sfufakes.FakeTrackReceiver)) *downTrackHarness {
+	t.Helper()
+
 	sender := vnettest.NewPeerConnection(t, vnettest.PCConfig{Net: h.OfferNet, MediaEngine: meCfg, BufferFactory: factory.GetOrNew})
 	sub := vnettest.NewPeerConnection(t, vnettest.PCConfig{Net: h.AnswerNet, MediaEngine: meCfg, BufferFactory: factory.GetOrNew})
 	capture := captureTrack(sub)
@@ -205,13 +213,14 @@ func newBoundDownTrack(t *testing.T, h *vnettest.Hosts, factory *buffer.Factory,
 	for _, opt := range rcvOpts {
 		opt(rcv)
 	}
+	listener := &sfufakes.FakeDownTrackListener{}
 	dt, err := NewDownTrack(DownTrackParams{
 		Codecs:        []webrtc.RTPCodecParameters{codecParams},
 		Receiver:      rcv,
 		BufferFactory: factory,
 		Pacer:         p,
 		Logger:        logger.GetLogger(),
-		Listener:      &sfufakes.FakeDownTrackListener{},
+		Listener:      listener,
 		StreamID:      "fake-stream",
 		SubID:         "fake-sub",
 		MaxTrack:      500,
@@ -223,6 +232,7 @@ func newBoundDownTrack(t *testing.T, h *vnettest.Hosts, factory *buffer.Factory,
 	dt.SetTransceiver(tr)
 
 	vnettest.SignalPair(t, sender, sub)
+	dt.SeedState(state)
 	dt.SetConnected()
 
 	require.Eventually(t, func() bool {
@@ -232,6 +242,7 @@ func newBoundDownTrack(t *testing.T, h *vnettest.Hosts, factory *buffer.Factory,
 	return &downTrackHarness{
 		dt:       dt,
 		receiver: rcv,
+		listener: listener,
 		pacer:    p,
 		capture:  capture,
 		sender:   sender,
@@ -365,6 +376,61 @@ func TestDownTrackForwardsMedia(t *testing.T) {
 	// numbers must be contiguous.
 	for want := uint16(23333); want < 23333+numPackets; want++ {
 		require.True(t, seen[want], "sequence number %d was not forwarded", want)
+	}
+}
+
+func TestDownTrackReportsStreamStart(t *testing.T) {
+	h := vnettest.NewHosts(t)
+	factory := buffer.NewFactoryOfBufferFactory(500, 500).CreateBufferFactory()
+	p := discardPacer{pacer.NewPassThrough(logger.GetLogger(), newNullBWE())}
+	t.Cleanup(p.Stop)
+
+	sn := uint16(1000)
+	write := func(t *testing.T, dt *DownTrack, payloadSize int) int32 {
+		t.Helper()
+		ep, err := testutils.GetTestExtPacket(&testutils.TestExtPacketParams{
+			SequenceNumber: sn,
+			Timestamp:      uint32(sn) * 960,
+			SSRC:           0x12345678,
+			PayloadType:    111,
+			PayloadSize:    payloadSize,
+		})
+		require.NoError(t, err)
+		sn++
+		return dt.WriteRTP(ep, 0)
+	}
+	neverReports := func(t *testing.T, listener *sfufakes.FakeDownTrackListener, count int) {
+		t.Helper()
+		require.Never(t, func() bool { return listener.OnStreamStartedCallCount() > count }, 100*time.Millisecond, 10*time.Millisecond)
+	}
+
+	dh := newBoundDownTrack(t, h, factory, opusCodecParams, p, vnettest.MediaEngineConfig{})
+
+	require.Zero(t, write(t, dh.dt, 0))
+	neverReports(t, dh.listener, 0)
+
+	// time before the unmute is not part of the latency
+	const muted = 500 * time.Millisecond
+	dh.dt.Mute(true)
+	time.Sleep(muted)
+	dh.dt.Mute(false)
+
+	require.EqualValues(t, 1, write(t, dh.dt, 40))
+	require.Eventually(t, func() bool { return dh.listener.OnStreamStartedCallCount() == 1 }, time.Second, time.Millisecond)
+	latency := dh.listener.OnStreamStartedArgsForCall(0)
+	require.GreaterOrEqual(t, latency, time.Duration(0))
+	require.Less(t, latency, muted)
+
+	require.EqualValues(t, 1, write(t, dh.dt, 40))
+	neverReports(t, dh.listener, 1)
+
+	// migration seeds the forwarder, but not the stats. A publisher restart clears the reference layer.
+	for _, referenceLayer := range []int32{0, buffer.InvalidLayerSpatial} {
+		state := DownTrackState{ForwarderState: dh.dt.GetState().ForwarderState}
+		state.ForwarderState.ReferenceLayerSpatial = referenceLayer
+		migrated := newSeededDownTrack(t, vnettest.NewHosts(t), factory, opusCodecParams, p, vnettest.MediaEngineConfig{}, state)
+		require.EqualValues(t, 1, write(t, migrated.dt, 40))
+		neverReports(t, migrated.listener, 0)
 	}
 }
 

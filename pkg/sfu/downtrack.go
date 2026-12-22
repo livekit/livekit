@@ -383,6 +383,8 @@ type DownTrack struct {
 
 	createdAt     int64
 	lastUnmutedAt atomic.Time
+	// media was already forwarded before this down track was seeded
+	isStreamResumed atomic.Bool
 }
 
 // NewDownTrack returns a DownTrack.
@@ -427,7 +429,9 @@ func NewDownTrack(params DownTrackParams) (*DownTrack, error) {
 	} else {
 		mdCacheSize, mdCacheSizeRTX = 8192, 1024
 	}
-	d.rtpStats = rtpstats.NewRTPStatsSender(rtpstats.RTPStatsParams{}, mdCacheSize)
+	d.rtpStats = rtpstats.NewRTPStatsSender(rtpstats.RTPStatsParams{
+		OnStart: d.handleStreamStart,
+	}, mdCacheSize)
 	// clock rate will be set on bind or codec change with matching codec's clock rate
 	d.rtpStats.SetLogger(d.params.Logger.WithValues("stream", "primary"))
 	d.deltaStatsSenderSnapshotId = d.rtpStats.NewSenderSnapshotId()
@@ -1249,11 +1253,8 @@ func (d *DownTrack) WriteRTP(extPkt *buffer.ExtPacket, layer int32) int32 {
 		)
 	}
 
-	if tp.isSwitching || tp.isStarting || tp.isResuming {
-		d.setFECMeasurementLayer()
-	}
-
 	if tp.isSwitching {
+		d.setFECMeasurementLayer()
 		d.postMaxLayerNotifierEvent("switching")
 		// the current layer moved on the packet path, so the layer lock may have changed
 		d.postKeyFrameRequestEvent()
@@ -1265,30 +1266,6 @@ func (d *DownTrack) WriteRTP(extPkt *buffer.ExtPacket, layer int32) int32 {
 		}
 	}
 
-	if tp.isStarting {
-		writableAt := d.writableAt.Load()
-		lastUnmutedAt := d.lastUnmutedAt.Load()
-		anchorTo := lastUnmutedAt
-		if !writableAt.IsZero() && !lastUnmutedAt.IsZero() {
-			if writableAt.After(lastUnmutedAt) {
-				anchorTo = writableAt
-			}
-			d.params.Listener.OnStreamStarted(time.Since(anchorTo))
-			if time.Since(anchorTo) > time.Second {
-				d.params.Logger.Debugw(
-					"stream start high latency",
-					"latency", time.Since(anchorTo),
-					"createdAt", time.Unix(0, d.createdAt),
-					"sinceCreate", time.Since(time.Unix(0, d.createdAt)),
-					"writableAt", writableAt,
-					"sinceWritable", time.Since(writableAt),
-					"lastUnmutedAt", lastUnmutedAt,
-					"sinceLastUnmute", time.Since(lastUnmutedAt),
-					"rtpStats", d.rtpStats,
-				)
-			}
-		}
-	}
 	return 1
 }
 
@@ -1706,6 +1683,11 @@ func (d *DownTrack) SeedState(state DownTrackState) {
 		d.deltaStatsRTXSenderSnapshotId = state.DeltaStatsRTXSenderSnapshotId
 
 		d.rtxSequenceNumber.Store(d.rtpStatsRTX.ExtHighestSequenceNumber())
+	}
+	// a migrating stream seeds only the forwarder, so the stats start again on this node.
+	// A forwarder with a pre-start time and no reference layer has sent only padding.
+	if fs := state.ForwarderState; fs.GetStarted() && (fs.GetPreStartTime() == 0 || fs.GetReferenceLayerSpatial() != buffer.InvalidLayerSpatial) {
+		d.isStreamResumed.Store(true)
 	}
 	d.forwarder.SeedState(state.ForwarderState)
 	d.seedFECState(state.FECState)
@@ -2816,6 +2798,37 @@ func (d *DownTrack) GetNackStats() (totalPackets uint32, totalRepeatedNACKs uint
 	totalPackets = uint32(d.rtpStats.GetPacketsSeenMinusPadding())
 	totalRepeatedNACKs = d.totalRepeatedNACKs.Load()
 	return
+}
+
+// called with the stats lock held, so report on a different goroutine
+func (d *DownTrack) handleStreamStart() {
+	writableAt := d.writableAt.Load()
+	lastUnmutedAt := d.lastUnmutedAt.Load()
+	if d.isStreamResumed.Load() || writableAt.IsZero() || lastUnmutedAt.IsZero() {
+		return
+	}
+
+	anchorTo := lastUnmutedAt
+	if writableAt.After(lastUnmutedAt) {
+		anchorTo = writableAt
+	}
+	latency := time.Since(anchorTo)
+	go func() {
+		d.params.Listener.OnStreamStarted(latency)
+		if latency > time.Second {
+			d.params.Logger.Debugw(
+				"stream start high latency",
+				"latency", latency,
+				"createdAt", time.Unix(0, d.createdAt),
+				"sinceCreate", time.Since(time.Unix(0, d.createdAt)),
+				"writableAt", writableAt,
+				"sinceWritable", time.Since(writableAt),
+				"lastUnmutedAt", lastUnmutedAt,
+				"sinceLastUnmute", time.Since(lastUnmutedAt),
+				"rtpStats", d.rtpStats,
+			)
+		}
+	}()
 }
 
 func (d *DownTrack) onBindAndConnectedChange() {
