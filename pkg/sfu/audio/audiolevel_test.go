@@ -125,6 +125,128 @@ func TestAudioLevel(t *testing.T) {
 	})
 }
 
+// rtpAudio feeds 20 ms packets with RTP timestamps at 48 kHz.
+type rtpAudio struct {
+	a     *AudioLevel
+	ts    uint32
+	clock time.Time
+}
+
+func newRTPAudio() *rtpAudio {
+	return &rtpAudio{
+		a:     createAudioLevel(defaultActiveLevel, defaultPercentile, defaultObserveDuration),
+		ts:    uint32(rand.Intn(1 << 20)),
+		clock: time.Now(),
+	}
+}
+
+// send sends count packets at level and returns the highest level seen and whether any was active.
+func (r *rtpAudio) send(level uint8, count int) (float64, bool) {
+	maxLevel, anyActive := 0.0, false
+	for range count {
+		r.ts += 960
+		r.clock = r.clock.Add(20 * time.Millisecond)
+		r.a.ObserveWithRTPTimestamp(level, r.ts, r.clock.UnixNano())
+		l, active := r.a.GetLevel(r.clock.UnixNano())
+		maxLevel = max(maxLevel, l)
+		anyActive = anyActive || active
+	}
+	return maxLevel, anyActive
+}
+
+// pause stops sending for d while the RTP timestamp keeps advancing, as while a track is muted.
+func (r *rtpAudio) pause(d time.Duration) {
+	r.ts += uint32(d.Milliseconds() * 48)
+	r.clock = r.clock.Add(d)
+}
+
+func TestAudioLevelAfterRTPTimestampGap(t *testing.T) {
+	// A publisher that stops sending while muted keeps advancing its RTP timestamps, so the first
+	// packet after unmuting follows a large timestamp gap. 100 s also overflows a 32-bit
+	// millisecond computation at 48 kHz. Gaps here are longer than the stale threshold
+	// (2 * update interval), and 12 packets leave the window before the gap partly filled.
+	for _, gap := range []time.Duration{2 * time.Second, 30 * time.Second, 100 * time.Second} {
+		for _, prefill := range []int{0, 12} {
+			r := newRTPAudio()
+			steadyLevel, _ := r.send(25, 100)
+			require.Greater(t, steadyLevel, 0.0)
+			r.send(25, prefill)
+
+			r.pause(gap)
+			level, active := r.send(25, 1)
+			require.Zero(t, level, "gap %s, prefill %d: first packet after the gap", gap, prefill)
+			require.False(t, active, "gap %s, prefill %d: first packet after the gap", gap, prefill)
+
+			levelAfterGap, _ := r.send(25, 100)
+			require.InDelta(t, steadyLevel, levelAfterGap, 1e-9, "gap %s, prefill %d", gap, prefill)
+		}
+	}
+}
+
+func TestAudioLevelLoudPacketAfterRTPTimestampGap(t *testing.T) {
+	// one loud packet after a pause must not be credited with the pause
+	r := newRTPAudio()
+	r.send(127, 50)
+	r.pause(30 * time.Second)
+	_, active := r.send(0, 1)
+	require.False(t, active)
+	_, active = r.send(127, 50)
+	require.False(t, active)
+}
+
+func TestAudioLevelAfterShortRTPTimestampGap(t *testing.T) {
+	// A gap between one and two update intervals is credited with at most one update interval,
+	// so the first window can hold at most twice the activity of a full window (+6 dB), as the
+	// first speech packet after Opus DTX silence can.
+	r := newRTPAudio()
+	steadyLevel, _ := r.send(25, 100)
+	r.pause(700 * time.Millisecond)
+	levelAfterGap, _ := r.send(25, 100)
+	require.LessOrEqual(t, levelAfterGap, 1.0)
+	require.Less(t, levelAfterGap, steadyLevel*2)
+}
+
+func TestAudioLevelWithOpusDTX(t *testing.T) {
+	// With DTX, Opus sends one packet per 400 ms of silence. Each of those must still complete
+	// an update window, so that speech is detected and released as quickly as without DTX.
+	a := NewAudioLevel(AudioLevelParams{ClockRate: 48000})
+	a.SetConfig(DefaultAudioLevelConfig)
+	ts := uint32(rand.Intn(1 << 20))
+	clock := time.Now()
+	send := func(level uint8, durationMs int) bool {
+		ts += uint32(durationMs * 48)
+		clock = clock.Add(time.Duration(durationMs) * time.Millisecond)
+		a.ObserveWithRTPTimestamp(level, ts, clock.UnixNano())
+		_, active := a.GetLevel(clock.UnixNano())
+		return active
+	}
+
+	for range 3 {
+		// speech
+		active := false
+		for range 100 {
+			active = send(25, 20)
+		}
+		require.True(t, active)
+
+		// silence: 200 ms of hangover frames, then DTX packets
+		for range 10 {
+			send(127, 20)
+		}
+		releasedAfter := -1
+		for i := range 5 {
+			if !send(127, 400) {
+				releasedAfter = i + 1
+				break
+			}
+		}
+		require.Equal(t, 1, releasedAfter, "DTX packets to release the speaker")
+
+		// speech resumes after a DTX gap
+		require.True(t, send(25, 400), "first speech packet after DTX")
+	}
+}
+
 func createAudioLevel(activeLevel uint8, minPercentile uint8, observeDuration uint32) *AudioLevel {
 	al := NewAudioLevel(AudioLevelParams{
 		ClockRate: 48000,

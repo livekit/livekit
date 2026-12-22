@@ -153,7 +153,20 @@ func (l *AudioLevel) ObserveWithRTPTimestamp(level uint8, ts uint32, arrivalTime
 	}
 
 	if (ts - l.highestRTPTimestamp) < (1 << 31) {
-		durationMs := (ts - l.highestRTPTimestamp) * 1e3 / l.params.ClockRate
+		// The RTP timestamp keeps advancing while a publisher sends nothing, for example while its
+		// track is muted, so the time since the last packet is not always this packet's duration.
+		// Computed in 64 bits so long gaps do not overflow.
+		gapMs := uint64(ts-l.highestRTPTimestamp) * 1e3 / uint64(l.params.ClockRate)
+		var durationMs uint32
+		if gapMs > 2*uint64(l.config.UpdateInterval) {
+			// Nothing was sent for longer than GetLevel waits before treating the level as stale:
+			// start a new window instead of crediting the pause to this packet.
+			l.resetLocked(0.0)
+		} else {
+			// A packet counts for at most one update interval, which still lets each Opus DTX
+			// packet (one per 400 ms of silence) complete a window.
+			durationMs = uint32(min(gapMs, uint64(l.config.UpdateInterval)))
+		}
 		l.observeLocked(level, durationMs, arrivalTime)
 
 		l.highestRTPTimestamp = ts
