@@ -1929,7 +1929,6 @@ func (p *ParticipantImpl) SetMigrateState(s types.MigrateState) {
 				p.reliableDataInfo.migrateInPubDataCache.Store(NewMigrationDataCache(p.params.LastPubReliableSeq, time.Now().Add(migrationWaitContinuousMsgDuration)))
 			}
 		}
-		p.TransportManager.ProcessPendingPublisherDataChannels()
 		p.migrationCompleteFuse.Break()
 		go p.cacheForwarderState()
 	}
