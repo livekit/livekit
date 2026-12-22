@@ -15,6 +15,7 @@
 package audio
 
 import (
+	"fmt"
 	"math/rand"
 	"testing"
 	"time"
@@ -195,9 +196,9 @@ func TestAudioLevelLoudPacketAfterRTPTimestampGap(t *testing.T) {
 }
 
 func TestAudioLevelAfterShortRTPTimestampGap(t *testing.T) {
-	// A gap between one and two update intervals is credited with at most one update interval,
-	// so the first window can hold at most twice the activity of a full window (+6 dB), as the
-	// first speech packet after Opus DTX silence can.
+	// A gap shorter than the reset limit is credited with at most one update interval (and at
+	// most one Opus DTX interval), so the first window can hold at most twice the activity of a
+	// full window (+6 dB), as the first speech packet after Opus DTX silence can.
 	r := newRTPAudio()
 	steadyLevel, _ := r.send(25, 100)
 	r.pause(700 * time.Millisecond)
@@ -206,11 +207,13 @@ func TestAudioLevelAfterShortRTPTimestampGap(t *testing.T) {
 	require.Less(t, levelAfterGap, steadyLevel*2)
 }
 
-func TestAudioLevelWithOpusDTX(t *testing.T) {
-	// With DTX, Opus sends one packet per 400 ms of silence. Each of those must still complete
-	// an update window, so that speech is detected and released as quickly as without DTX.
+func TestAudioLevelLoudPacketAfterGapWithLongUpdateInterval(t *testing.T) {
+	// With a long update interval, a pause shorter than the reset limit is still credited with
+	// at most one Opus DTX interval, not with a whole window.
+	config := DefaultAudioLevelConfig
+	config.UpdateInterval = 2000
 	a := NewAudioLevel(AudioLevelParams{ClockRate: 48000})
-	a.SetConfig(DefaultAudioLevelConfig)
+	a.SetConfig(config)
 	ts := uint32(rand.Intn(1 << 20))
 	clock := time.Now()
 	send := func(level uint8, durationMs int) bool {
@@ -221,29 +224,60 @@ func TestAudioLevelWithOpusDTX(t *testing.T) {
 		return active
 	}
 
-	for range 3 {
-		// speech
-		active := false
-		for range 100 {
-			active = send(25, 20)
-		}
-		require.True(t, active)
+	for range 100 {
+		send(127, 20)
+	}
+	require.False(t, send(0, 3000), "loud packet after the pause")
+	for range 100 {
+		require.False(t, send(127, 20))
+	}
+}
 
-		// silence: 200 ms of hangover frames, then DTX packets
-		for range 10 {
-			send(127, 20)
-		}
-		releasedAfter := -1
-		for i := range 5 {
-			if !send(127, 400) {
-				releasedAfter = i + 1
-				break
+func TestAudioLevelWithOpusDTX(t *testing.T) {
+	// With DTX, Opus sends one packet per 400 ms of silence. Each of those must still complete
+	// an update window, so that speech is detected and released as quickly as without DTX,
+	// including with update intervals shorter than half the DTX interval.
+	for _, updateInterval := range []uint32{100, 180, 400} {
+		t.Run(fmt.Sprintf("update interval %d ms", updateInterval), func(t *testing.T) {
+			config := DefaultAudioLevelConfig
+			config.UpdateInterval = updateInterval
+			a := NewAudioLevel(AudioLevelParams{ClockRate: 48000})
+			a.SetConfig(config)
+			ts := uint32(rand.Intn(1 << 20))
+			clock := time.Now()
+			send := func(level uint8, durationMs int) bool {
+				ts += uint32(durationMs * 48)
+				clock = clock.Add(time.Duration(durationMs) * time.Millisecond)
+				a.ObserveWithRTPTimestamp(level, ts, clock.UnixNano())
+				_, active := a.GetLevel(clock.UnixNano())
+				return active
 			}
-		}
-		require.Equal(t, 1, releasedAfter, "DTX packets to release the speaker")
 
-		// speech resumes after a DTX gap
-		require.True(t, send(25, 400), "first speech packet after DTX")
+			for range 3 {
+				// speech
+				active := false
+				for range 100 {
+					active = send(25, 20)
+				}
+				require.True(t, active)
+
+				// silence: 200 ms of hangover frames, then DTX packets
+				for range 10 {
+					send(127, 20)
+				}
+				releasedAfter := -1
+				for i := range 5 {
+					if !send(127, 400) {
+						releasedAfter = i + 1
+						break
+					}
+				}
+				require.Equal(t, 1, releasedAfter, "DTX packets to release the speaker")
+
+				// speech resumes after a DTX gap
+				require.True(t, send(25, 400), "first speech packet after DTX")
+			}
+		})
 	}
 }
 

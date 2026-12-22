@@ -22,6 +22,9 @@ import (
 const (
 	silentAudioLevel = 127
 	negInv20         = -1.0 / 20
+
+	// During silence, Opus DTX sends one packet every 400 ms.
+	opusDTXIntervalMs = 400
 )
 
 // --------------------------------------
@@ -158,14 +161,15 @@ func (l *AudioLevel) ObserveWithRTPTimestamp(level uint8, ts uint32, arrivalTime
 		// Computed in 64 bits so long gaps do not overflow.
 		gapMs := uint64(ts-l.highestRTPTimestamp) * 1e3 / uint64(l.params.ClockRate)
 		var durationMs uint32
-		if gapMs > 2*uint64(l.config.UpdateInterval) {
-			// Nothing was sent for longer than GetLevel waits before treating the level as stale:
-			// start a new window instead of crediting the pause to this packet.
+		if gapMs > 2*uint64(max(l.config.UpdateInterval, opusDTXIntervalMs)) {
+			// The pause is longer than both GetLevel's stale limit (two update intervals) and
+			// two Opus DTX intervals, so it is not DTX: start a new window instead of crediting
+			// the pause to this packet.
 			l.resetLocked(0.0)
 		} else {
-			// A packet counts for at most one update interval, which still lets each Opus DTX
-			// packet (one per 400 ms of silence) complete a window.
-			durationMs = uint32(min(gapMs, uint64(l.config.UpdateInterval)))
+			// A packet counts for at most one Opus DTX interval and one update interval, which
+			// still lets each DTX packet (one per 400 ms of silence) complete a window.
+			durationMs = uint32(min(gapMs, uint64(l.config.UpdateInterval), opusDTXIntervalMs))
 		}
 		l.observeLocked(level, durationMs, arrivalTime)
 
