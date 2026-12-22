@@ -2796,7 +2796,7 @@ func (d *DownTrack) GetNackStats() (totalPackets uint32, totalRepeatedNACKs uint
 	return
 }
 
-// called with the stats lock held, so report on a different goroutine
+// handleStreamStart reports the wait for the first packet with payload, it runs in its own goroutine without the stats lock.
 func (d *DownTrack) handleStreamStart() {
 	writableAt := d.writableAt.Load()
 	lastUnmutedAt := d.lastUnmutedAt.Load()
