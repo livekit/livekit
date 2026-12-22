@@ -596,13 +596,39 @@ func TestInformationalClientWritesHaveIdleDeadlines(t *testing.T) {
 
 type trackingBody struct {
 	io.ReadCloser
-	active *atomic.Int32
+	active     *atomic.Int32
+	reads      atomic.Int32
+	secondRead chan struct{}
 }
 
 func (b *trackingBody) Read(p []byte) (int, error) {
 	b.active.Add(1)
 	defer b.active.Add(-1)
+	if b.secondRead != nil && b.reads.Add(1) == 2 {
+		close(b.secondRead)
+	}
 	return b.ReadCloser.Read(p)
+}
+
+// waitForSecondBodyRead reads n bytes from req.Body, drains the rest of br so
+// chunk framing never stalls on an unbuffered net.Pipe, and waits until the
+// request writer has re-entered r.Body.Read and blocked.
+func waitForSecondBodyRead(br *bufio.Reader, req *http.Request, n int, secondRead <-chan struct{}) error {
+	if n > 0 {
+		buf := make([]byte, n)
+		if _, err := io.ReadFull(req.Body, buf); err != nil {
+			return err
+		}
+	}
+	go func() {
+		_, _ = io.Copy(io.Discard, br)
+	}()
+	select {
+	case <-secondRead:
+		return nil
+	case <-time.After(2 * time.Second):
+		return errors.New("timed out waiting for second request body read")
+	}
 }
 
 func readHeadAndPrefix(r io.Reader, n int) error {
@@ -621,6 +647,18 @@ func readHeadAndPrefix(r io.Reader, n int) error {
 	return nil
 }
 
+func readHeadAndBlockInSecondRead(r io.Reader, n int, secondRead <-chan struct{}) error {
+	if _, err := wire.ReadPreamble(r); err != nil {
+		return err
+	}
+	br := bufio.NewReader(r)
+	req, err := http.ReadRequest(br)
+	if err != nil {
+		return err
+	}
+	return waitForSecondBodyRead(br, req, n, secondRead)
+}
+
 func TestBridgeEarlyResponseJoinsStreamingRequestWriter(t *testing.T) {
 	run := func(t *testing.T, http2 bool) {
 		t.Helper()
@@ -631,6 +669,8 @@ func TestBridgeEarlyResponseJoinsStreamingRequestWriter(t *testing.T) {
 			{Path: "/ping", Methods: []string{"GET"}, Public: true},
 		})
 		require.NoError(t, err)
+		secondRead := make(chan struct{})
+		workerErr := make(chan error, 1)
 		reg.Register(scope, NewRegistration(RegistrationParams{
 			WorkerID: "w1",
 			Manifest: m,
@@ -639,7 +679,8 @@ func TestBridgeEarlyResponseJoinsStreamingRequestWriter(t *testing.T) {
 				if _, err := wire.ReadPreamble(r); err != nil {
 					return
 				}
-				req, err := http.ReadRequest(bufio.NewReader(r))
+				br := bufio.NewReader(r)
+				req, err := http.ReadRequest(br)
 				if err != nil {
 					return
 				}
@@ -647,10 +688,11 @@ func TestBridgeEarlyResponseJoinsStreamingRequestWriter(t *testing.T) {
 					w.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong")
 					return
 				}
-				buf := make([]byte, 4)
-				if _, err := io.ReadFull(req.Body, buf); err != nil {
+				if err := waitForSecondBodyRead(br, req, 4, secondRead); err != nil {
+					workerErr <- err
 					return
 				}
+				workerErr <- nil
 				// Answer immediately without reading the rest of the streaming body.
 				w.WriteString("HTTP/1.1 413 Payload Too Large\r\nContent-Length: 9\r\n\r\ntoo large")
 			}},
@@ -662,7 +704,7 @@ func TestBridgeEarlyResponseJoinsStreamingRequestWriter(t *testing.T) {
 		mw := negroni.New()
 		mw.UseHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodPost {
-				r.Body = &trackingBody{ReadCloser: r.Body, active: &activeReads}
+				r.Body = &trackingBody{ReadCloser: r.Body, active: &activeReads, secondRead: secondRead}
 				defer func() {
 					uploadReturned <- activeReads.Load()
 				}()
@@ -706,6 +748,7 @@ func TestBridgeEarlyResponseJoinsStreamingRequestWriter(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("timed out waiting for early 413 response")
 		}
+		require.NoError(t, <-workerErr)
 		require.NoError(t, res.err)
 		defer res.resp.Body.Close()
 		require.Equal(t, http.StatusRequestEntityTooLarge, res.resp.StatusCode)
@@ -748,43 +791,46 @@ func (w *failingWriteRecorder) Write([]byte) (int, error) {
 func TestBridgeFailurePathsJoinRequestWriter(t *testing.T) {
 	cases := []struct {
 		name      string
-		script    func(r io.Reader, w *workerSide)
+		script    func(r io.Reader, w *workerSide, secondRead <-chan struct{}) error
 		writer    func() http.ResponseWriter
 		wantPanic any
 		wantCode  int
 	}{
 		{
 			name: "non-retryable readResponse error",
-			script: func(r io.Reader, w *workerSide) {
-				if err := readHeadAndPrefix(r, 4); err != nil {
-					return
+			script: func(r io.Reader, w *workerSide, secondRead <-chan struct{}) error {
+				if err := readHeadAndBlockInSecondRead(r, 4, secondRead); err != nil {
+					return err
 				}
 				w.Reset(livekit.AgentHttp_HSR_INTERNAL)
+				return nil
 			},
 			writer:   func() http.ResponseWriter { return httptest.NewRecorder() },
 			wantCode: http.StatusBadGateway,
 		},
 		{
 			name: "aborted committed response",
-			script: func(r io.Reader, w *workerSide) {
+			script: func(r io.Reader, w *workerSide, secondRead <-chan struct{}) error {
 				defer w.Close()
-				if err := readHeadAndPrefix(r, 4); err != nil {
-					return
+				if err := readHeadAndBlockInSecondRead(r, 4, secondRead); err != nil {
+					return err
 				}
 				w.WriteString(chunkedHead)
 				w.WriteString("64\r\nshort")
+				return nil
 			},
 			writer:    func() http.ResponseWriter { return httptest.NewRecorder() },
 			wantPanic: http.ErrAbortHandler,
 		},
 		{
 			name: "client write failure",
-			script: func(r io.Reader, w *workerSide) {
+			script: func(r io.Reader, w *workerSide, secondRead <-chan struct{}) error {
 				defer w.Close()
-				if err := readHeadAndPrefix(r, 4); err != nil {
-					return
+				if err := readHeadAndBlockInSecondRead(r, 4, secondRead); err != nil {
+					return err
 				}
 				w.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+				return nil
 			},
 			writer: func() http.ResponseWriter {
 				return &failingWriteRecorder{
@@ -802,10 +848,14 @@ func TestBridgeFailurePathsJoinRequestWriter(t *testing.T) {
 			reg := NewRegistry()
 			m, err := ParseManifest([]*livekit.AgentHttp_AgentEndpoint{{Path: "/stream", Methods: []string{"POST"}, Public: true}})
 			require.NoError(t, err)
+			secondRead := make(chan struct{})
+			workerErr := make(chan error, 1)
 			reg.Register(scope, NewRegistration(RegistrationParams{
 				WorkerID: "w1",
 				Manifest: m,
-				Session:  &scriptedSession{script: tc.script},
+				Session: &scriptedSession{script: func(r io.Reader, w *workerSide) {
+					workerErr <- tc.script(r, w, secondRead)
+				}},
 			}))
 			f := NewFront(FrontParams{ResolveAccess: grantedTo(scope), Logger: logger.GetLogger()})
 
@@ -815,6 +865,7 @@ func TestBridgeFailurePathsJoinRequestWriter(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, PathPrefix+"a/d/stream", &trackingBody{
 				ReadCloser: pr,
 				active:     &activeReads,
+				secondRead: secondRead,
 			})
 
 			go func() {
@@ -836,6 +887,7 @@ func TestBridgeFailurePathsJoinRequestWriter(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("ServeHTTP did not join blocked request writer")
 			}
+			require.NoError(t, <-workerErr)
 			require.Zero(t, activeReads.Load(), "request writer must exit r.Body.Read before ServeHTTP returns")
 			if tc.wantPanic == nil {
 				if rec, ok := rw.(*httptest.ResponseRecorder); ok {
