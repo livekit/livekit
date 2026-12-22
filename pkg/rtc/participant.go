@@ -358,6 +358,7 @@ type ParticipantImpl struct {
 
 	migrateState                atomic.Value // types.MigrateState
 	migratedTracksPublishedFuse core.Fuse
+	migrationCompleteFuse       core.Fuse
 
 	onClose            map[string]func(types.LocalParticipant)
 	onClaimsChanged    func(participant types.LocalParticipant)
@@ -1915,6 +1916,9 @@ func (p *ParticipantImpl) SetMigrateState(s types.MigrateState) {
 
 	switch s {
 	case types.MigrateStateSync:
+		// create the data channels before the offer can start SCTP, the client can send on them as soon as
+		// SCTP is up and the first message on a stream without a data channel is lost
+		p.TransportManager.ProcessPendingPublisherDataChannels()
 		p.TransportManager.ProcessPendingPublisherOffer()
 
 	case types.MigrateStateComplete:
@@ -1926,6 +1930,7 @@ func (p *ParticipantImpl) SetMigrateState(s types.MigrateState) {
 			}
 		}
 		p.TransportManager.ProcessPendingPublisherDataChannels()
+		p.migrationCompleteFuse.Break()
 		go p.cacheForwarderState()
 	}
 
@@ -2229,14 +2234,17 @@ func (h PublisherTransportHandler) OnInitialConnected() {
 }
 
 func (h PublisherTransportHandler) OnDataMessage(kind livekit.DataPacket_Kind, data []byte) {
+	h.p.waitForMigrationComplete()
 	h.p.onReceivedDataMessage(kind, data)
 }
 
 func (h PublisherTransportHandler) OnDataMessageUnlabeled(data []byte) {
+	h.p.waitForMigrationComplete()
 	h.p.onReceivedDataMessageUnlabeled(data)
 }
 
 func (h PublisherTransportHandler) OnDataTrackMessage(data []byte, arrivalTime int64) {
+	h.p.waitForMigrationComplete()
 	h.p.onReceivedDataTrackMessage(data, arrivalTime)
 }
 
@@ -2674,6 +2682,18 @@ func (p *ParticipantImpl) handlePendingRemoteTracks() {
 	p.pendingTracksLock.Unlock()
 	for _, rt := range pendingTracks {
 		p.onMediaTrack(rt.track, rt.receiver)
+	}
+}
+
+// waitForMigrationComplete holds data received from a migrating in participant till the migration completes
+func (p *ParticipantImpl) waitForMigrationComplete() {
+	if !p.params.Migration {
+		return
+	}
+
+	select {
+	case <-p.migrationCompleteFuse.Watch():
+	case <-p.disconnected:
 	}
 }
 

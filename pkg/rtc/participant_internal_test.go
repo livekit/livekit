@@ -2789,3 +2789,136 @@ func promSum(t *testing.T, name string, labels map[string]string) float64 {
 	}
 	return sum
 }
+
+func TestMigratedPublisherDataBeforeMigrationComplete(t *testing.T) {
+	const lastSeq = 10
+
+	p := newParticipantForTestWithOpts("test", &participantOpts{
+		permissions:     &livekit.ParticipantPermission{CanPublish: true, CanPublishData: true, CanSubscribe: true},
+		protocolVersion: types.CurrentProtocol,
+		clientInfo:      &livekit.ClientInfo{},
+		migration:       true,
+	})
+	defer p.Close(false, types.ParticipantCloseReasonNone, false)
+	p.params.LastPubReliableSeq = lastSeq
+
+	// connect over loopback, a host firewall can drop checks to an ICE Lite agent as it never sends first
+	var loopbackOnly webrtc.SettingEngine
+	loopbackOnly.SetIncludeLoopbackCandidate(true)
+	loopbackOnly.SetIPFilter(net.IP.IsLoopback)
+	publisherParams := p.TransportManager.publisher.params
+	publisherParams.Config = &WebRTCConfig{}
+	publisherParams.Config.SettingEngine = loopbackOnly
+	p.TransportManager.publisher.Close()
+	publisher, err := NewPCTransport(publisherParams)
+	require.NoError(t, err)
+	p.TransportManager.publisher = publisher
+
+	answers := make(chan *livekit.SessionDescription, 1)
+	candidates := make(chan *livekit.TrickleRequest, 100)
+	p.params.Sink.(*routingfakes.FakeMessageSink).WriteMessageCalls(func(msg proto.Message) error {
+		res := msg.(*livekit.SignalResponse)
+		if answer := res.GetAnswer(); answer != nil {
+			answers <- answer
+		}
+		if trickle := res.GetTrickle(); trickle != nil && trickle.Target == livekit.SignalTarget_PUBLISHER {
+			candidates <- trickle
+		}
+		return nil
+	})
+
+	require.NoError(t, p.HandleReconnectAndSendResponse(&livekit.ReconnectResponse{}, nil, 0))
+
+	received := make(chan uint32, 10)
+	p.listener().(*typesfakes.FakeLocalParticipantListener).OnDataMessageCalls(
+		func(_ types.LocalParticipant, _ livekit.DataPacket_Kind, dp *livekit.DataPacket) {
+			received <- dp.Sequence
+		},
+	)
+
+	client, err := webrtc.NewAPI(webrtc.WithSettingEngine(loopbackOnly)).NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	defer client.Close()
+
+	// a client keeps its data channels across a migration, so it does not send an open for them again
+	negotiated := true
+	reliableID := uint16(0)
+	dc, err := client.CreateDataChannel(ReliableDataChannel, &webrtc.DataChannelInit{Negotiated: &negotiated, ID: &reliableID})
+	require.NoError(t, err)
+	sent := make(chan error, 1)
+	dc.OnOpen(func() {
+		data, err := proto.Marshal(&livekit.DataPacket{
+			Sequence: lastSeq + 1,
+			Value:    &livekit.DataPacket_User{User: &livekit.UserPacket{Payload: []byte("first")}},
+		})
+		if err == nil {
+			err = dc.Send(data)
+		}
+		sent <- err
+	})
+
+	offer, err := client.CreateOffer(nil)
+	require.NoError(t, err)
+	gathered := webrtc.GatheringCompletePromise(client)
+	require.NoError(t, client.SetLocalDescription(offer))
+	<-gathered
+	require.NoError(t, p.HandleOffer(signalling.ToProtoSessionDescription(*client.LocalDescription(), 1, nil)))
+
+	p.TransportManager.pendingDataChannelsPublisher = []*livekit.DataChannelInfo{
+		{Label: ReliableDataChannel, Id: uint32(reliableID), Target: livekit.SignalTarget_PUBLISHER},
+	}
+	p.SetMigrateState(types.MigrateStateSync)
+
+	var answer *livekit.SessionDescription
+	select {
+	case answer = <-answers:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no answer")
+	}
+
+	// migration completion needs this lock, hold it so that the data arrives first
+	p.pendingTracksLock.Lock()
+	unlock := sync.OnceFunc(p.pendingTracksLock.Unlock)
+	defer unlock()
+
+	sd, _, _ := signalling.FromProtoSessionDescription(answer)
+	require.NoError(t, client.SetRemoteDescription(sd))
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		for {
+			select {
+			case trickle := <-candidates:
+				if ci, err := signalling.FromProtoTrickle(trickle); err == nil {
+					_ = client.AddICECandidate(ci)
+				}
+			case <-done:
+				return
+			}
+		}
+	}()
+
+	select {
+	case err := <-sent:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("client data channel did not open")
+	}
+	// the message is acknowledged once it has reached the server
+	require.Eventually(t, func() bool { return dc.BufferedAmount() == 0 }, 10*time.Second, 10*time.Millisecond)
+
+	select {
+	case seq := <-received:
+		t.Fatalf("message %d forwarded before migration completed", seq)
+	case <-time.After(200 * time.Millisecond):
+	}
+	require.Equal(t, types.MigrateStateSync, p.MigrateState())
+
+	unlock()
+	select {
+	case seq := <-received:
+		require.EqualValues(t, lastSeq+1, seq)
+	case <-time.After(5 * time.Second):
+		t.Fatal("first message after migration was lost")
+	}
+}
