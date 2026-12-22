@@ -756,6 +756,10 @@ func TestIdleRoomsCloseWhileAReassertionStoreCallIsSlow(t *testing.T) {
 	}
 }
 
+// Leave time to scan 320 rooms with race and lock checking enabled. The fake
+// router's delays, call deadlines and confirmation lifetime all scale with this interval.
+const routerBrownoutInterval = 300 * time.Millisecond
+
 // Under a brownout in which 5% of calls hang until their deadline rather than failing fast, every
 // scan still calls every room, and no live room goes a confirmation's lifetime unconfirmed unless
 // its own calls hung scan after scan.
@@ -809,7 +813,7 @@ func TestBrownoutOfHangingCallsKeepsConfirmingLiveRooms(t *testing.T) {
 		return nil
 	})
 
-	const interval = 100 * time.Millisecond
+	const interval = routerBrownoutInterval
 	const scans = 30
 	done := make(chan struct{})
 	go func() {
@@ -1192,7 +1196,7 @@ func TestStoreCallsHangingPastTheirDeadlineKeepConfirmingLiveRooms(t *testing.T)
 // ignoring their context, as go-redis's blocked reads can. A room whose own call hung may lapse;
 // no other room does.
 func TestRecordCallsHangingPastTheirDeadlineKeepConfirmingLiveRooms(t *testing.T) {
-	const rooms, interval, scans = 320, 100 * time.Millisecond, 30
+	const rooms, interval, scans = 320, routerBrownoutInterval, 30
 	ctx := context.Background()
 	rm, router, _ := hookedTestRoomManager(t, testConfig(t))
 	for i := range rooms {
