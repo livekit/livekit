@@ -425,13 +425,17 @@ func TestDownTrackReportsStreamStart(t *testing.T) {
 	require.EqualValues(t, 1, write(t, dh.dt, 40))
 	neverReports(t, dh.listener, 1)
 
-	// migration seeds the forwarder, but not the stats. A publisher restart clears the reference layer.
-	for _, referenceLayer := range []int32{0, buffer.InvalidLayerSpatial} {
-		state := DownTrackState{ForwarderState: dh.dt.GetState().ForwarderState}
-		state.ForwarderState.ReferenceLayerSpatial = referenceLayer
-		migrated := newSeededDownTrack(t, vnettest.NewHosts(t), factory, opusCodecParams, p, vnettest.MediaEngineConfig{}, state)
-		require.EqualValues(t, 1, write(t, migrated.dt, 40))
-		neverReports(t, migrated.listener, 0)
+	seeded := func(state DownTrackState) *downTrackHarness {
+		return newSeededDownTrack(t, vnettest.NewHosts(t), factory, opusCodecParams, p, vnettest.MediaEngineConfig{}, state)
+	}
+	reattached := seeded(dh.dt.GetState())
+	// migration seeds the forwarder, but not the stats
+	migrated := seeded(DownTrackState{ForwarderState: dh.dt.GetState().ForwarderState})
+	// the stats are still empty when it moves again
+	migratedAndReattached := seeded(migrated.dt.GetState())
+	for _, moved := range []*downTrackHarness{reattached, migrated, migratedAndReattached} {
+		require.EqualValues(t, 1, write(t, moved.dt, 40))
+		neverReports(t, moved.listener, 0)
 	}
 }
 

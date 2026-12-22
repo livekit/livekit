@@ -1681,9 +1681,8 @@ func (d *DownTrack) SeedState(state DownTrackState) {
 
 		d.rtxSequenceNumber.Store(d.rtpStatsRTX.ExtHighestSequenceNumber())
 	}
-	// a migrating stream seeds only the forwarder, so the stats start again on this node.
-	// A forwarder with a pre-start time and no reference layer has sent only padding.
-	if fs := state.ForwarderState; fs.GetStarted() && (fs.GetPreStartTime() == 0 || fs.GetReferenceLayerSpatial() != buffer.InvalidLayerSpatial) {
+	// a migrating stream seeds only the forwarder, so the stats start again on this node
+	if state.ForwarderState.GetStarted() {
 		d.rtpStats.OnStart(nil)
 	}
 	d.forwarder.SeedState(state.ForwarderState)
