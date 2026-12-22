@@ -1089,8 +1089,11 @@ func TestHandleIncomingPacketStreamGeneration(t *testing.T) {
 	}
 
 	buf := make([]byte, 1500)
+	require.Zero(t, b.GetFirstPacketTime())
 	oldESN, oldGeneration, raw := handle(6000)
 	require.NotZero(t, oldGeneration)
+	firstPacketTime := b.GetFirstPacketTime()
+	require.NotZero(t, firstPacketTime)
 	n, err := b.GetPacketForStream(buf, oldESN, oldGeneration)
 	require.NoError(t, err)
 	require.Equal(t, raw, buf[:n])
@@ -1098,6 +1101,7 @@ func TestHandleIncomingPacketStreamGeneration(t *testing.T) {
 	b.RestartStream("test")
 	esn, generation, raw := handle(6000)
 	require.NotEqual(t, oldGeneration, generation)
+	require.Equal(t, firstPacketTime, b.GetFirstPacketTime())
 	_, err = b.GetPacketForStream(buf, oldESN, oldGeneration)
 	require.ErrorIs(t, err, bucket.ErrPacketMismatch)
 	n, err = b.GetPacketForStream(buf, esn, generation)

@@ -2814,6 +2814,7 @@ func (d *DownTrack) handleStreamStart() {
 	}
 	latency := time.Since(anchorTo)
 	go func() {
+		latency = max(0, latency-d.publisherIdle(anchorTo))
 		d.params.Listener.OnStreamStarted(latency)
 		if latency > time.Second {
 			d.params.Logger.Debugw(
@@ -2829,6 +2830,20 @@ func (d *DownTrack) handleStreamStart() {
 			)
 		}
 	}()
+}
+
+// publisherIdle returns how long after since the receiver was ready, but the publisher had sent nothing.
+// The first video packet can wait for a layer to resume, so video has no idle time.
+func (d *DownTrack) publisherIdle(since time.Time) time.Duration {
+	if d.kind != webrtc.RTPCodecTypeAudio {
+		return 0
+	}
+
+	idleFrom, firstPacketAt := d.Receiver().GetStartTimes()
+	if from := mono.FromTime(since); from.After(idleFrom) {
+		idleFrom = from
+	}
+	return max(0, firstPacketAt.Sub(idleFrom))
 }
 
 func (d *DownTrack) onBindAndConnectedChange() {

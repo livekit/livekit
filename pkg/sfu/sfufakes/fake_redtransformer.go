@@ -3,6 +3,7 @@ package sfufakes
 
 import (
 	"sync"
+	"time"
 
 	"github.com/livekit/livekit-server/pkg/sfu"
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
@@ -155,6 +156,18 @@ type FakeREDTransformer struct {
 	}
 	getRedReceiverReturnsOnCall map[int]struct {
 		result1 sfu.TrackReceiver
+	}
+	GetStartTimesStub        func() (time.Time, time.Time)
+	getStartTimesMutex       sync.RWMutex
+	getStartTimesArgsForCall []struct {
+	}
+	getStartTimesReturns struct {
+		result1 time.Time
+		result2 time.Time
+	}
+	getStartTimesReturnsOnCall map[int]struct {
+		result1 time.Time
+		result2 time.Time
 	}
 	GetTemporalLayerFpsForSpatialStub        func(int32) []float32
 	getTemporalLayerFpsForSpatialMutex       sync.RWMutex
@@ -1069,6 +1082,62 @@ func (fake *FakeREDTransformer) GetRedReceiverReturnsOnCall(i int, result1 sfu.T
 	fake.getRedReceiverReturnsOnCall[i] = struct {
 		result1 sfu.TrackReceiver
 	}{result1}
+}
+
+func (fake *FakeREDTransformer) GetStartTimes() (time.Time, time.Time) {
+	fake.getStartTimesMutex.Lock()
+	ret, specificReturn := fake.getStartTimesReturnsOnCall[len(fake.getStartTimesArgsForCall)]
+	fake.getStartTimesArgsForCall = append(fake.getStartTimesArgsForCall, struct {
+	}{})
+	stub := fake.GetStartTimesStub
+	fakeReturns := fake.getStartTimesReturns
+	fake.recordInvocation("GetStartTimes", []interface{}{})
+	fake.getStartTimesMutex.Unlock()
+	if stub != nil {
+		return stub()
+	}
+	if specificReturn {
+		return ret.result1, ret.result2
+	}
+	return fakeReturns.result1, fakeReturns.result2
+}
+
+func (fake *FakeREDTransformer) GetStartTimesCallCount() int {
+	fake.getStartTimesMutex.RLock()
+	defer fake.getStartTimesMutex.RUnlock()
+	return len(fake.getStartTimesArgsForCall)
+}
+
+func (fake *FakeREDTransformer) GetStartTimesCalls(stub func() (time.Time, time.Time)) {
+	fake.getStartTimesMutex.Lock()
+	defer fake.getStartTimesMutex.Unlock()
+	fake.GetStartTimesStub = stub
+}
+
+func (fake *FakeREDTransformer) GetStartTimesReturns(result1 time.Time, result2 time.Time) {
+	fake.getStartTimesMutex.Lock()
+	defer fake.getStartTimesMutex.Unlock()
+	fake.GetStartTimesStub = nil
+	fake.getStartTimesReturns = struct {
+		result1 time.Time
+		result2 time.Time
+	}{result1, result2}
+}
+
+func (fake *FakeREDTransformer) GetStartTimesReturnsOnCall(i int, result1 time.Time, result2 time.Time) {
+	fake.getStartTimesMutex.Lock()
+	defer fake.getStartTimesMutex.Unlock()
+	fake.GetStartTimesStub = nil
+	if fake.getStartTimesReturnsOnCall == nil {
+		fake.getStartTimesReturnsOnCall = make(map[int]struct {
+			result1 time.Time
+			result2 time.Time
+		})
+	}
+	fake.getStartTimesReturnsOnCall[i] = struct {
+		result1 time.Time
+		result2 time.Time
+	}{result1, result2}
 }
 
 func (fake *FakeREDTransformer) GetTemporalLayerFpsForSpatial(arg1 int32) []float32 {

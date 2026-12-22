@@ -61,6 +61,7 @@ import (
 	"github.com/livekit/protocol/codecs/mime"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
+	"github.com/livekit/protocol/utils/mono"
 
 	. "github.com/livekit/livekit-server/pkg/sfu"
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
@@ -431,6 +432,62 @@ func TestDownTrackReportsStreamStart(t *testing.T) {
 		migrated := newSeededDownTrack(t, vnettest.NewHosts(t), factory, opusCodecParams, p, vnettest.MediaEngineConfig{}, state)
 		require.EqualValues(t, 1, write(t, migrated.dt, 40))
 		neverReports(t, migrated.listener, 0)
+	}
+}
+
+func TestDownTrackStreamStartLatencyExcludesPublisherIdle(t *testing.T) {
+	const wait = 300 * time.Millisecond
+	long := -time.Hour
+	at := func(d time.Duration) *time.Duration { return &d }
+
+	// times are relative to the DownTrack becoming writable, the first packet is written after two waits
+	tests := []struct {
+		name          string
+		codec         webrtc.RTPCodecParameters
+		readyAt       *time.Duration
+		firstPacketAt *time.Duration
+		want          time.Duration
+	}{
+		{"publisher silent on a ready receiver", opusCodecParams, at(long), at(2 * wait), 0},
+		{"receiver ready late, publisher silent after", opusCodecParams, at(wait), at(2 * wait), wait},
+		{"receiver ready late, publisher already sending", opusCodecParams, at(2 * wait), at(2 * wait), 2 * wait},
+		{"publisher sent before the subscriber", opusCodecParams, at(long), at(long), 2 * wait},
+		{"first packet not known", opusCodecParams, at(long), nil, 2 * wait},
+		{"video", vp8CodecParams, at(long), at(2 * wait), 2 * wait},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			p := discardPacer{pacer.NewPassThrough(logger.GetLogger(), newNullBWE())}
+			t.Cleanup(p.Stop)
+			factory := buffer.NewFactoryOfBufferFactory(500, 500).CreateBufferFactory()
+			isVideo := mime.IsMimeTypeStringVideo(test.codec.MimeType)
+			dh := newBoundDownTrack(t, vnettest.NewHosts(t), factory, test.codec, p, vnettest.MediaEngineConfig{Video: isVideo})
+
+			writable := mono.Now()
+			resolve := func(offset *time.Duration) time.Time {
+				if offset == nil {
+					return time.Time{}
+				}
+				return writable.Add(*offset)
+			}
+			dh.receiver.GetStartTimesReturns(resolve(test.readyAt), resolve(test.firstPacketAt))
+			time.Sleep(2 * wait)
+
+			params := &testutils.TestExtPacketParams{SequenceNumber: 1000, Timestamp: 5000, SSRC: 0x12345678, PayloadType: 111, PayloadSize: 40}
+			ep, err := testutils.GetTestExtPacket(params)
+			if isVideo {
+				dh.dt.ForceForwardLayerForTest(buffer.VideoLayer{Spatial: 0, Temporal: 0})
+				params.PayloadType = 96
+				params.IsKeyFrame = true
+				ep, err = testutils.GetTestExtPacketVP8(params, &codec.VP8{FirstByte: 0x10, S: true, PictureID: 1, IsKeyFrame: true})
+			}
+			require.NoError(t, err)
+			require.EqualValues(t, 1, dh.dt.WriteRTP(ep, 0))
+			require.Eventually(t, func() bool { return dh.listener.OnStreamStartedCallCount() == 1 }, time.Second, time.Millisecond)
+			latency := dh.listener.OnStreamStartedArgsForCall(0)
+			require.GreaterOrEqual(t, latency, test.want)
+			require.Less(t, latency, test.want+wait)
+		})
 	}
 }
 
