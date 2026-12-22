@@ -102,6 +102,32 @@ func testConfig(t *testing.T) *config.Config {
 	return conf
 }
 
+func TestRoomLocksWhileCallOutlivesWorker(t *testing.T) {
+	var locks roomLocks
+	finish, ok := locks.tryLock("slow")
+	require.True(t, ok)
+
+	// The worker moves on while the outstanding call still owns the first room.
+	unlock, ok := locks.tryLock("next")
+	require.True(t, ok)
+	unlock()
+
+	// A later scan skips the busy room without keeping a reference to it.
+	acquired := make(chan bool, 1)
+	go func() {
+		_, ok := locks.tryLock("slow")
+		acquired <- ok
+	}()
+	select {
+	case ok := <-acquired:
+		require.False(t, ok)
+	case <-time.After(time.Second):
+		t.Fatal("scan waited for the outstanding call")
+	}
+	finish()
+	require.Empty(t, locks.locks)
+}
+
 // A room deleted while its reassertion is in flight stays deleted: the reassertion's writes
 // don't bring back its record or store entry.
 func TestReassertionDoesNotBringBackADeletedRoom(t *testing.T) {

@@ -454,25 +454,9 @@ type roomLock struct {
 	refs int
 }
 
-func (l *roomLocks) lock(roomName livekit.RoomName) (unlock func()) {
-	l.mu.Lock()
-	if l.locks == nil {
-		l.locks = make(map[livekit.RoomName]*roomLock)
-	}
-	rl := l.locks[roomName]
-	if rl == nil {
-		rl = &roomLock{}
-		l.locks[roomName] = rl
-	}
-	rl.refs++
-	l.mu.Unlock()
-
-	rl.Lock()
-	return l.unlocker(roomName, rl)
-}
-
-// tryLock is lock, but returns at once, with ok false, when the room's lock is held.
-func (l *roomLocks) tryLock(roomName livekit.RoomName) (unlock func(), ok bool) {
+// Pin the entry so neither Lock nor TryLock needs to run under the map lock.
+// A worker can return to the map while a timed-out call still holds a room lock.
+func (l *roomLocks) retain(roomName livekit.RoomName) *roomLock {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.locks == nil {
@@ -483,20 +467,37 @@ func (l *roomLocks) tryLock(roomName livekit.RoomName) (unlock func(), ok bool) 
 		rl = &roomLock{}
 		l.locks[roomName] = rl
 	}
+	rl.refs++
+	return rl
+}
+
+func (l *roomLocks) release(roomName livekit.RoomName, rl *roomLock) {
+	l.mu.Lock()
+	if rl.refs--; rl.refs == 0 {
+		delete(l.locks, roomName)
+	}
+	l.mu.Unlock()
+}
+
+func (l *roomLocks) lock(roomName livekit.RoomName) (unlock func()) {
+	rl := l.retain(roomName)
+	rl.Lock()
+	return l.unlocker(roomName, rl)
+}
+
+// tryLock is lock, but returns at once, with ok false, when the room's lock is held.
+func (l *roomLocks) tryLock(roomName livekit.RoomName) (unlock func(), ok bool) {
+	rl := l.retain(roomName)
 	if !rl.TryLock() {
+		l.release(roomName, rl)
 		return nil, false
 	}
-	rl.refs++
 	return l.unlocker(roomName, rl), true
 }
 
 func (l *roomLocks) unlocker(roomName livekit.RoomName, rl *roomLock) func() {
 	return func() {
 		rl.Unlock()
-		l.mu.Lock()
-		if rl.refs--; rl.refs == 0 {
-			delete(l.locks, roomName)
-		}
-		l.mu.Unlock()
+		l.release(roomName, rl)
 	}
 }
