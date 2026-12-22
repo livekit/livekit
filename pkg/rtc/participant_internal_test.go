@@ -2922,3 +2922,48 @@ func TestMigratedPublisherDataBeforeMigrationComplete(t *testing.T) {
 		t.Fatal("first message after migration was lost")
 	}
 }
+
+func TestMigrationCompletesOnce(t *testing.T) {
+	const lastSeq = 10
+
+	p := newParticipantForTestWithOpts("test", &participantOpts{
+		permissions: &livekit.ParticipantPermission{CanPublish: true, CanPublishData: true, CanSubscribe: true},
+		migration:   true,
+	})
+	defer p.Close(false, types.ParticipantCloseReasonNone, false)
+	p.params.LastPubReliableSeq = lastSeq
+
+	received := make(chan uint32, 2)
+	p.listener().(*typesfakes.FakeLocalParticipantListener).OnDataMessageCalls(
+		func(_ types.LocalParticipant, _ livekit.DataPacket_Kind, dp *livekit.DataPacket) {
+			received <- dp.Sequence
+		},
+	)
+	send := func(seq uint32) {
+		data, err := proto.Marshal(&livekit.DataPacket{
+			Sequence: seq,
+			Value:    &livekit.DataPacket_User{User: &livekit.UserPacket{Payload: []byte("data")}},
+		})
+		require.NoError(t, err)
+		PublisherTransportHandler{AnyTransportHandler{p: p}}.OnDataMessage(livekit.DataPacket_RELIABLE, data)
+	}
+
+	p.SetMigrateState(types.MigrateStateSync)
+
+	// both transports connect together, hold the lock that completion needs so that the calls overlap
+	p.pendingTracksLock.Lock()
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() { p.SetMigrateState(types.MigrateStateComplete) })
+	}
+	time.Sleep(20 * time.Millisecond)
+	p.pendingTracksLock.Unlock()
+
+	send(lastSeq + 1)
+	wg.Wait()
+	send(lastSeq + 2)
+
+	require.Len(t, received, 2)
+	require.EqualValues(t, lastSeq+1, <-received)
+	require.EqualValues(t, lastSeq+2, <-received)
+}

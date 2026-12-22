@@ -356,6 +356,7 @@ type ParticipantImpl struct {
 	dirty   atomic.Bool
 	version atomic.Uint32
 
+	migrateStateLock            sync.Mutex   // serializes state transitions
 	migrateState                atomic.Value // types.MigrateState
 	migratedTracksPublishedFuse core.Fuse
 	migrationCompleteFuse       core.Fuse
@@ -1901,6 +1902,10 @@ func (p *ParticipantImpl) NotifyMigration() {
 }
 
 func (p *ParticipantImpl) SetMigrateState(s types.MigrateState) {
+	// publisher and primary transports can complete the migration at the same time
+	p.migrateStateLock.Lock()
+	defer p.migrateStateLock.Unlock()
+
 	preState := p.MigrateState()
 	if preState == types.MigrateStateComplete || preState == s {
 		return
