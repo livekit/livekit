@@ -50,6 +50,7 @@ import (
 	"github.com/livekit/protocol/utils/pointer"
 	"github.com/livekit/psrpc"
 
+	"github.com/livekit/livekit-server/pkg/agent"
 	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/livekit-server/pkg/metric"
@@ -773,8 +774,14 @@ func (p *ParticipantImpl) UpdateMetadata(update *livekit.UpdateParticipantMetada
 		return sendRequestResponse()
 	}
 
+	attrs := update.Attributes
+	if _, ok := attrs[agent.JobAttemptAttributeKey]; !fromAdmin && ok {
+		attrs = maps.Clone(attrs)
+		delete(attrs, agent.JobAttemptAttributeKey)
+	}
+
 	// shortcut: two concurrent updates can each pass before either is stored, serialize check and store if that matters
-	if err = p.checkMetadataLimits(update.Name, update.Metadata, p.mergedAttributes(update.Attributes)); err != nil {
+	if err = p.checkMetadataLimits(update.Name, update.Metadata, p.mergedAttributes(attrs)); err != nil {
 		switch err {
 		case signalling.ErrNameExceedsLimits:
 			requestResponse.Reason = livekit.RequestResponse_LIMIT_EXCEEDED
@@ -795,8 +802,8 @@ func (p *ParticipantImpl) UpdateMetadata(update *livekit.UpdateParticipantMetada
 		return sendRequestResponse()
 	}
 
-	if update.Attributes != nil {
-		if err = p.setAttributes(update.Attributes); err != nil {
+	if attrs != nil {
+		if err = p.setAttributes(attrs); err != nil {
 			requestResponse.Reason = livekit.RequestResponse_LIMIT_EXCEEDED
 			requestResponse.Message = "exceeds attributes size limit"
 			return sendRequestResponse()

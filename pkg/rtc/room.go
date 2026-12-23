@@ -28,6 +28,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	protoagent "github.com/livekit/protocol/agent"
+	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/codecs/mime"
 	"github.com/livekit/protocol/egress"
 	"github.com/livekit/protocol/livekit"
@@ -257,6 +258,13 @@ func (j *agentJob) waitForParticipantLeaving() error {
 	}
 
 	return nil
+}
+
+func agentJobAttemptFromGrants(grants *auth.ClaimGrants) (livekit.JobID, int64, bool) {
+	if grants == nil || (grants.GetParticipantKind() != livekit.ParticipantInfo_AGENT && (grants.Video == nil || !grants.Video.Agent)) {
+		return "", 0, false
+	}
+	return agent.ParseJobAttempt(grants.Attributes[agent.JobAttemptAttributeKey])
 }
 
 func NewRoom(
@@ -955,13 +963,27 @@ func (r *Room) DeleteAgentDispatch(dispatchID string) (*livekit.AgentDispatch, e
 				continue
 			}
 			if state.ParticipantIdentity != "" {
-				r.lock.RLock()
-				agentJob := r.agentParticpants[livekit.ParticipantIdentity(state.ParticipantIdentity)]
-				p := r.participants[livekit.ParticipantIdentity(state.ParticipantIdentity)]
-				r.lock.RUnlock()
+				identity := livekit.ParticipantIdentity(state.ParticipantIdentity)
+				r.lock.Lock()
+				agentJob := r.agentParticpants[identity]
+				p := r.participants[identity]
+				sameJob := agentJob != nil && agentJob.Job == j
+				// A preserved job may still be between RTC sessions when it is terminated.
+				removedJob := p == nil && sameJob
+				if removedJob {
+					delete(r.agentParticpants, identity)
+				}
+				removeParticipant := p != nil && (sameJob || agentJob == nil)
+				if removeParticipant {
+					jobID, attempt, ok := agentJobAttemptFromGrants(p.ClaimGrants())
+					removeParticipant = !ok || (jobID == livekit.JobID(j.Id) && attempt == agent.JobAttempt(j.State))
+				}
+				r.lock.Unlock()
 
-				if p != nil {
-					if agentJob != nil {
+				if removedJob {
+					agentJob.participantLeft()
+				} else if removeParticipant {
+					if sameJob {
 						err := agentJob.waitForParticipantLeaving()
 						if err == ErrJobShutdownTimeout {
 							r.logger.Infow("Agent Worker did not disconnect after 3s")
@@ -1466,20 +1488,50 @@ func (r *Room) RemoveParticipant(
 	pID livekit.ParticipantID,
 	reason types.ParticipantCloseReason,
 ) {
+	r.removeParticipant(identity, pID, reason, nil)
+}
+
+func (r *Room) RemoveParticipantForReplacement(
+	identity livekit.ParticipantIdentity,
+	pID livekit.ParticipantID,
+	replacementGrants *auth.ClaimGrants,
+) (livekit.JobID, int64, bool) {
+	return r.removeParticipant(identity, pID, types.ParticipantCloseReasonDuplicateIdentity, replacementGrants)
+}
+
+func (r *Room) removeParticipant(
+	identity livekit.ParticipantIdentity,
+	pID livekit.ParticipantID,
+	reason types.ParticipantCloseReason,
+	replacementGrants *auth.ClaimGrants,
+) (preservedJobID livekit.JobID, preservedAttempt int64, preserved bool) {
 	r.lock.Lock()
 	p, ok := r.participants[identity]
 	if !ok {
 		r.lock.Unlock()
-		return
+		return "", 0, false
 	}
 
 	if pID != "" && p.ID() != pID {
 		// participant session has been replaced
 		r.lock.Unlock()
-		return
+		return "", 0, false
 	}
 
 	agentJob := r.agentParticpants[identity]
+	if agentJob != nil {
+		jobID, attempt, ok := agentJobAttemptFromGrants(p.ClaimGrants())
+		switch {
+		case reason == types.ParticipantCloseReasonDuplicateIdentity && r.shouldPreserveAgentJobLocked(agentJob, replacementGrants):
+			preservedJobID, preservedAttempt, preserved = livekit.JobID(agentJob.Id), agent.JobAttempt(agentJob.State), true
+			agentJob = nil
+		case ok && (jobID != livekit.JobID(agentJob.Id) || attempt != agent.JobAttempt(agentJob.State)):
+			// The identity is already assigned to a different job attempt.
+			agentJob = nil
+		default:
+			delete(r.agentParticpants, identity)
+		}
+	}
 
 	delete(r.participants, identity)
 	delete(r.participantOpts, identity)
@@ -1493,7 +1545,6 @@ func (r *Room) RemoveParticipant(
 		delete(r.launchedParticipantEgress, identity)
 	}
 	delete(r.launchedTrackEgresses, identity)
-	delete(r.agentParticpants, identity)
 	// recorded while the participant is being removed, not after it is closed:
 	// the room is already empty to CloseIfEmpty, which runs every second
 	r.leftAt.Store(time.Now().Unix())
@@ -1542,14 +1593,7 @@ func (r *Room) RemoveParticipant(
 	}
 
 	if agentJob != nil {
-		agentJob.participantLeft()
-
-		go func() {
-			_, err := r.agentClient.TerminateJob(context.Background(), agentJob.Id, rpc.JobTerminateReason_AGENT_LEFT_ROOM)
-			if err != nil {
-				r.logger.Infow("failed sending TerminateJob RPC", "error", err, "jobID", agentJob.Id, "participant", identity)
-			}
-		}()
+		r.terminateAgentJob(agentJob, identity)
 	}
 
 	p.ClearParticipantListener()
@@ -1563,6 +1607,44 @@ func (r *Room) RemoveParticipant(
 		}
 		r.broadcastParticipantState(p, broadcastOptions{skipSource: true})
 	}
+	return preservedJobID, preservedAttempt, preserved
+}
+
+func (r *Room) shouldPreserveAgentJobLocked(job *agentJob, replacementGrants *auth.ClaimGrants) bool {
+	if agent.JobStatusIsEnded(job.State.GetStatus()) || (job.DispatchId != "" && r.agentDispatches[job.DispatchId] == nil) {
+		return false
+	}
+	jobID, attempt, ok := agentJobAttemptFromGrants(replacementGrants)
+	return ok && jobID == livekit.JobID(job.Id) && attempt == agent.JobAttempt(job.State)
+}
+
+func (r *Room) CleanupPreservedAgentJob(identity livekit.ParticipantIdentity, jobID livekit.JobID, attempt int64) {
+	r.lock.Lock()
+	if p := r.participants[identity]; p != nil && !p.IsClosed() {
+		currentJobID, currentAttempt, ok := agentJobAttemptFromGrants(p.ClaimGrants())
+		if ok && currentJobID == jobID && currentAttempt == attempt {
+			r.lock.Unlock()
+			return
+		}
+	}
+	job := r.agentParticpants[identity]
+	if job == nil || livekit.JobID(job.Id) != jobID || agent.JobAttempt(job.State) != attempt {
+		r.lock.Unlock()
+		return
+	}
+	delete(r.agentParticpants, identity)
+	r.lock.Unlock()
+	r.terminateAgentJob(job, identity)
+}
+
+func (r *Room) terminateAgentJob(job *agentJob, identity livekit.ParticipantIdentity) {
+	job.participantLeft()
+	go func() {
+		_, err := r.agentClient.TerminateJob(context.Background(), job.Id, rpc.JobTerminateReason_AGENT_LEFT_ROOM)
+		if err != nil {
+			r.logger.Infow("failed sending TerminateJob RPC", "error", err, "jobID", job.Id, "participant", identity)
+		}
+	}()
 }
 
 func (r *Room) subscribeToExistingTracks(p types.LocalParticipant, isSync bool) {

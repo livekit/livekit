@@ -22,6 +22,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/livekit/livekit-server/pkg/agent"
 	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/livekit"
@@ -202,4 +203,35 @@ func TestConnectLimits(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, http.StatusOK, code)
 	})
+}
+
+func TestValidateConnectRequestPreservesAgentJobAttempt(t *testing.T) {
+	signedAttempt := agent.FormatJobAttempt("job", 1)
+	for _, tc := range []struct {
+		name    string
+		attempt string
+	}{
+		{name: "missing from token"},
+		{name: "present in token", attempt: signedAttempt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := baseGrant()
+			g.SetParticipantKind(livekit.ParticipantInfo_AGENT)
+			g.Video.SetCanUpdateOwnMetadata(true)
+			want := map[string]string{"ordinary": "value"}
+			if tc.attempt != "" {
+				g.Attributes = map[string]string{agent.JobAttemptAttributeKey: tc.attempt}
+				want[agent.JobAttemptAttributeKey] = tc.attempt
+			}
+			params := ValidateConnectRequestParams{attributes: map[string]string{
+				agent.JobAttemptAttributeKey: agent.FormatJobAttempt("job", 2),
+				"ordinary":                   "value",
+			}}
+
+			res, code, err := ValidateConnectRequest(logger.GetLogger(), grantRequest(g), config.LimitConfig{}, params, nil, stubRoomAllocator{})
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, code)
+			require.Equal(t, want, res.grants.Attributes)
+		})
+	}
 }
