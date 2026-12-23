@@ -565,7 +565,7 @@ func (h *AgentHandler) selectWorker(key workerKey, ignore map[*agent.Worker]stru
 		return nil, errors.New("no workers with sufficient capacity")
 	}
 
-	return h.selector.pick(candidates), nil
+	return h.selector.pick(candidates, len(ignore) != 0), nil
 }
 
 func (h *AgentHandler) releaseWorker(w *agent.Worker, taken bool) {

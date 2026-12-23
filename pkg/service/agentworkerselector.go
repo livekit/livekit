@@ -69,14 +69,21 @@ func (s *workerSelector) state(w *agent.Worker) *workerSelectionState {
 }
 
 // pick returns one of the candidates, which must not be empty. The job counts
-// against the worker until release is called.
-func (s *workerSelector) pick(candidates []workerCandidate) *agent.Worker {
+// against the worker until release is called. retry is set if other workers did
+// not take the job and are no longer candidates.
+func (s *workerSelector) pick(candidates []workerCandidate, retry bool) *agent.Worker {
 	var picked *agent.Worker
 	switch s.strategy {
 	case agent.WorkerSelectionRoundRobin:
 		picked = s.pickRoundRobin(candidates)
 	case agent.WorkerSelectionWeightedRoundRobin:
-		picked = s.pickWeightedRoundRobin(candidates)
+		if retry {
+			// The first pick settled the credits of this job. Settling them again
+			// without the workers that did not take it would skew the shares.
+			picked = pickWeightedRandom(candidates)
+		} else {
+			picked = s.pickWeightedRoundRobin(candidates)
+		}
 	case agent.WorkerSelectionLeastConnections:
 		picked = s.pickLeastConnections(candidates)
 	default:

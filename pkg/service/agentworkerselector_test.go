@@ -45,7 +45,7 @@ func evenCandidates(workers ...*agent.Worker) []workerCandidate {
 func pickN(s *workerSelector, candidates []workerCandidate, n int) []*agent.Worker {
 	var picked []*agent.Worker
 	for range n {
-		w := s.pick(candidates)
+		w := s.pick(candidates, false)
 		s.release(w, true)
 		picked = append(picked, w)
 	}
@@ -81,6 +81,27 @@ func TestWorkerSelectorWeightedRoundRobin(t *testing.T) {
 	require.Equal(t, []*agent.Worker{w[0], w[1], w[2], w[0], w[0], w[1], w[2], w[0]}, pickN(s, candidates, 8))
 }
 
+func TestWorkerSelectorWeightedRoundRobinKeepsSharesOnRetry(t *testing.T) {
+	w := newSelectorTestWorkers(3)
+	s := newWorkerSelector(agent.WorkerSelectionWeightedRoundRobin)
+	candidates := []workerCandidate{{w[0], 0.25}, {w[1], 0.5}, {w[2], 0.75}}
+
+	const jobs = 12000
+	counts := make(map[*agent.Worker]int)
+	for range jobs {
+		picked := s.pick(candidates, false)
+		if picked == w[2] {
+			// declines every job
+			s.release(picked, false)
+			picked = s.pick(candidates[:2], true)
+		}
+		s.release(picked, true)
+		counts[picked]++
+	}
+	require.InDelta(t, jobs/3, counts[w[0]], jobs*0.02)
+	require.InDelta(t, jobs*2/3, counts[w[1]], jobs*0.02)
+}
+
 func TestWorkerSelectorLeastConnections(t *testing.T) {
 	t.Run("the worker with the fewest running jobs is picked", func(t *testing.T) {
 		w := newSelectorTestWorkers(3)
@@ -105,7 +126,7 @@ func TestWorkerSelectorLeastConnections(t *testing.T) {
 		s := newWorkerSelector(agent.WorkerSelectionLeastConnections)
 		counts := make(map[*agent.Worker]int)
 		for range 9 {
-			counts[s.pick(evenCandidates(w...))]++
+			counts[s.pick(evenCandidates(w...), false)]++
 		}
 		require.Equal(t, map[*agent.Worker]int{w[0]: 3, w[1]: 3, w[2]: 3}, counts)
 	})
@@ -117,7 +138,7 @@ func TestWorkerSelectorLeastConnections(t *testing.T) {
 		s := newWorkerSelector(agent.WorkerSelectionLeastConnections)
 		var picked []*agent.Worker
 		for range 4 {
-			picked = append(picked, s.pick(evenCandidates(w...)))
+			picked = append(picked, s.pick(evenCandidates(w...), false))
 		}
 		// w[1] catches up, and then they take turns
 		require.Equal(t, []*agent.Worker{w[1], w[1], w[0], w[1]}, picked)
@@ -129,12 +150,12 @@ func TestWorkerSelectorLeastConnectionsAvoidsFailingWorker(t *testing.T) {
 	w[1].AttachJob(&livekit.Job{Id: "a"})
 	s := newWorkerSelector(agent.WorkerSelectionLeastConnections)
 
-	require.Same(t, w[0], s.pick(evenCandidates(w...)))
+	require.Same(t, w[0], s.pick(evenCandidates(w...), false))
 	s.release(w[0], false)
 	// w[0] still runs fewer jobs, but it does not take them
 	require.Equal(t, []*agent.Worker{w[1], w[1]}, pickN(s, evenCandidates(w...), 2))
 	// it is better than none
-	require.Same(t, w[0], s.pick(evenCandidates(w[0])))
+	require.Same(t, w[0], s.pick(evenCandidates(w[0]), false))
 	s.release(w[0], false)
 
 	s.state(w[0]).lastFailed = time.Now().Add(-failedOfferCooldown)
@@ -156,7 +177,7 @@ func TestWorkerSelectorWeightedRandom(t *testing.T) {
 func TestWorkerSelectorKeepsNoStateOfRemovedWorkers(t *testing.T) {
 	w := newSelectorTestWorkers(1)
 	s := newWorkerSelector(agent.WorkerSelectionLeastConnections)
-	s.pick(evenCandidates(w...))
+	s.pick(evenCandidates(w...), false)
 	s.remove(w[0])
 	// the worker disconnected while it was answering
 	s.release(w[0], false)
