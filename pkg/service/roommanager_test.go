@@ -251,6 +251,16 @@ func TestStartSessionJoinRacingRoomClose(t *testing.T) {
 	close(releaseClose)
 	require.NoError(t, <-deleteDone)
 	require.Nil(t, rm.GetRoom(ctx, "room-a"))
+
+	// A subsequent join still cannot create a room without a creation grant.
+	err = rm.StartSession(ctx, routing.ParticipantInit{
+		Identity:   "p2",
+		Grants:     &auth.ClaimGrants{Identity: "p2", Video: &auth.VideoGrant{Room: "room-a"}},
+		Client:     &livekit.ClientInfo{},
+		CreateRoom: &livekit.CreateRoomRequest{Name: "room-a"},
+	}, &routingfakes.FakeMessageSource{}, &routingfakes.FakeMessageSink{}, false)
+	require.ErrorIs(t, err, service.ErrRoomNotFound)
+	require.Nil(t, rm.GetRoom(ctx, "room-a"))
 }
 
 // The create-only session start (no participant identity) is how an explicit

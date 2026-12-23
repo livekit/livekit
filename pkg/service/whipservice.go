@@ -258,7 +258,12 @@ func (s *WHIPService) handleCreate(w http.ResponseWriter, r *http.Request) {
 		FromIngress:                 req.FromIngress,
 	})
 	if err != nil {
-		s.handleError("Create", w, r, http.StatusServiceUnavailable, err)
+		status := http.StatusServiceUnavailable
+		var pe psrpc.Error
+		if errors.As(err, &pe) && pe.Code() == psrpc.NotFound {
+			status = http.StatusNotFound
+		}
+		s.handleError("Create", w, r, status, err)
 		return
 	}
 

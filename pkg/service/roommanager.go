@@ -278,7 +278,7 @@ func (r *RoomManager) Stop() {
 }
 
 func (r *RoomManager) CreateRoom(ctx context.Context, req *livekit.CreateRoomRequest) (*livekit.Room, error) {
-	room, err := r.getOrCreateRoom(ctx, req, false)
+	room, err := r.getOrCreateRoom(ctx, req, false, true)
 	if err != nil {
 		return nil, err
 	}
@@ -304,7 +304,11 @@ func (r *RoomManager) StartSession(
 	}
 
 	createRoom := pi.CreateRoom
-	room, err := r.getOrCreateRoom(ctx, createRoom, pi.Identity != "")
+	// The gateway grants explicit creation independently of room.auto_create.
+	// Carry that distinction to the allocator, where room existence is checked
+	// while its store lock is held.
+	canCreate := pi.Identity == "" || (pi.Grants != nil && pi.Grants.Video != nil && pi.Grants.Video.RoomCreate)
+	room, err := r.getOrCreateRoom(ctx, createRoom, pi.Identity != "", canCreate)
 	if err != nil {
 		if pi.Identity != "" {
 			prometheus.IncrementParticipantRtcCanceled(1, false, pi.Client.GetSdk())
@@ -650,7 +654,7 @@ func (r *RoomManager) StartSession(
 // create the actual room object, to be used on RTC node
 // forJoin is true when the room is fetched to start a participant session, as
 // opposed to an explicit CreateRoom request
-func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.CreateRoomRequest, forJoin bool) (*rtc.Room, error) {
+func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.CreateRoomRequest, forJoin, canCreate bool) (*rtc.Room, error) {
 	roomName := livekit.RoomName(createRoom.Name)
 
 	r.lock.RLock()
@@ -676,7 +680,7 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 	// create new room, get details first
 	// createRoom is reassigned to the request with the room preset applied, so that a room
 	// composite egress from the preset, which RoomInternal has no field for, is started
-	ri, internal, createRoom, created, err := r.roomAllocator.CreateRoom(ctx, createRoom, true)
+	ri, internal, createRoom, created, err := r.roomAllocator.CreateRoom(ctx, createRoom, canCreate)
 	if err != nil {
 		return nil, err
 	}
