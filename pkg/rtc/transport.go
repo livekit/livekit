@@ -131,6 +131,7 @@ const (
 	signalRemoteDescriptionReceived
 	signalICERestart
 	signalShutdownICE
+	signalNegotiationTimeout
 )
 
 func (s signal) String() string {
@@ -149,6 +150,8 @@ func (s signal) String() string {
 		return "ICE_RESTART"
 	case signalShutdownICE:
 		return "SHUTDOWN_ICE"
+	case signalNegotiationTimeout:
+		return "NEGOTIATION_TIMEOUT"
 	default:
 		return fmt.Sprintf("%d", int(s))
 	}
@@ -314,7 +317,7 @@ type PCTransport struct {
 	restartAfterGathering     bool
 	restartAtNextOffer        bool
 	negotiationState          transport.NegotiationState
-	negotiateCounter          atomic.Int32
+	negotiateCounter          uint64
 	signalStateCheckTimerMu   sync.Mutex
 	signalStateCheckTimer     *time.Timer
 	currentOfferIceCredential string // ice user:pwd, for publish side ice restart checking
@@ -2563,6 +2566,8 @@ func (t *PCTransport) postEvent(e event) {
 			err = e.handleICERestart(e)
 		case signalShutdownICE:
 			e.handleShutdownICE()
+		case signalNegotiationTimeout:
+			e.handleNegotiationTimeout(e.data.(uint64))
 		}
 		if err != nil {
 			if !e.closed.IsBroken() {
@@ -2773,6 +2778,7 @@ func (t *PCTransport) clearSignalStateCheckTimerLocked() {
 	if t.signalStateCheckTimer != nil {
 		t.signalStateCheckTimer.Stop()
 		t.signalStateCheckTimer = nil
+		t.negotiateCounter++
 	}
 }
 
@@ -2781,16 +2787,33 @@ func (t *PCTransport) setupSignalStateCheckTimer() {
 	defer t.signalStateCheckTimerMu.Unlock()
 	t.clearSignalStateCheckTimerLocked()
 
-	negotiateVersion := t.negotiateCounter.Inc()
+	t.negotiateCounter++
+	version := t.negotiateCounter
 	t.signalStateCheckTimer = time.AfterFunc(negotiationFailedTimeout, func() {
-		t.clearSignalStateCheckTimer()
-
-		failed := t.negotiationState != transport.NegotiationStateNone
-
-		if t.negotiateCounter.Load() == negotiateVersion && failed && t.pc.ConnectionState() == webrtc.PeerConnectionStateConnected {
-			t.onNegotiationFailed(false, "negotiation timed out")
+		if t.closed.IsBroken() {
+			return
 		}
+		t.postEvent(event{signal: signalNegotiationTimeout, data: version})
 	})
+}
+
+func (t *PCTransport) handleNegotiationTimeout(version uint64) {
+	// An answer, close, or newer offer may have invalidated this timeout while queued.
+	t.signalStateCheckTimerMu.Lock()
+	if version != t.negotiateCounter {
+		t.signalStateCheckTimerMu.Unlock()
+		return
+	}
+	t.signalStateCheckTimer = nil
+	t.signalStateCheckTimerMu.Unlock()
+
+	if t.closed.IsBroken() {
+		return
+	}
+
+	if t.negotiationState != transport.NegotiationStateNone && t.pc.ConnectionState() == webrtc.PeerConnectionStateConnected {
+		t.onNegotiationFailed(false, "negotiation timed out")
+	}
 }
 
 func (t *PCTransport) adjustNumOutstandingMedia(transceiver *webrtc.RTPTransceiver) {
