@@ -102,7 +102,7 @@ func (s *LocalStore) LoadRoom(_ context.Context, roomName livekit.RoomName, incl
 		internal = s.roomInternal[roomName]
 	}
 
-	return room, internal, nil
+	return proto.CloneOf(room), proto.CloneOf(internal), nil
 }
 
 func (s *LocalStore) RoomExists(ctx context.Context, roomName livekit.RoomName) (bool, error) {
