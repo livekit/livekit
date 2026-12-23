@@ -486,7 +486,15 @@ func TestLocalListRoomsSelectionSemantics(t *testing.T) {
 	ctx := context.Background()
 	store := service.NewLocalStore()
 	for _, name := range []string{"alpha", "beta"} {
-		require.NoError(t, store.StoreRoom(ctx, &livekit.Room{Name: name, Sid: "RM_" + name}, nil))
+		internal := &livekit.RoomInternal{}
+		require.NoError(t, store.StoreRoom(ctx, &livekit.Room{Name: name, Sid: "RM_" + name}, internal))
+
+		// Editing a loaded room must not change the published messages.
+		room, settings, err := store.LoadRoom(ctx, livekit.RoomName(name), true)
+		require.NoError(t, err)
+		room.Metadata = "updated"
+		settings.SyncStreams = true
+		require.False(t, internal.SyncStreams)
 	}
 	cases := []struct {
 		name      string
@@ -507,6 +515,7 @@ func TestLocalListRoomsSelectionSemantics(t *testing.T) {
 			for _, room := range rooms {
 				names = append(names, room.Name)
 				require.Equal(t, "RM_"+room.Name, room.Sid)
+				require.Empty(t, room.Metadata)
 			}
 			require.ElementsMatch(t, tc.expected, names)
 		})
