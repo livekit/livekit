@@ -90,29 +90,27 @@ func (s *LocalStore) StoreRoom(_ context.Context, room *livekit.Room, internal *
 
 func (s *LocalStore) LoadRoom(_ context.Context, roomName livekit.RoomName, includeInternal bool) (*livekit.Room, *livekit.RoomInternal, error) {
 	s.lock.RLock()
-	defer s.lock.RUnlock()
-
 	room := s.rooms[roomName]
-	if room == nil {
-		return nil, nil, ErrRoomNotFound
-	}
-
 	var internal *livekit.RoomInternal
 	if includeInternal {
 		internal = s.roomInternal[roomName]
 	}
+	s.lock.RUnlock()
 
-	return room, internal, nil
+	if room == nil {
+		return nil, nil, ErrRoomNotFound
+	}
+	var internalCopy *livekit.RoomInternal
+	if internal != nil {
+		internalCopy = proto.CloneOf(internal)
+	}
+	return proto.CloneOf(room), internalCopy, nil
 }
 
-func (s *LocalStore) RoomExists(ctx context.Context, roomName livekit.RoomName) (bool, error) {
-	_, _, err := s.LoadRoom(ctx, roomName, false)
-	if err == ErrRoomNotFound {
-		return false, nil
-	} else if err != nil {
-		return false, err
-	}
-	return true, nil
+func (s *LocalStore) RoomExists(_ context.Context, roomName livekit.RoomName) (bool, error) {
+	s.lock.RLock()
+	defer s.lock.RUnlock()
+	return s.rooms[roomName] != nil, nil
 }
 
 func (s *LocalStore) ListRooms(_ context.Context, roomNames []livekit.RoomName) ([]*livekit.Room, error) {
@@ -132,22 +130,18 @@ func (s *LocalStore) ListRooms(_ context.Context, roomNames []livekit.RoomName) 
 	return rooms, nil
 }
 
-func (s *LocalStore) DeleteRoom(ctx context.Context, roomName livekit.RoomName) error {
-	room, _, err := s.LoadRoom(ctx, roomName, false)
-	if err == ErrRoomNotFound {
-		return nil
-	} else if err != nil {
-		return err
-	}
-
+func (s *LocalStore) DeleteRoom(_ context.Context, roomName livekit.RoomName) error {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	delete(s.participants, livekit.RoomName(room.Name))
-	delete(s.rooms, livekit.RoomName(room.Name))
-	delete(s.roomInternal, livekit.RoomName(room.Name))
-	delete(s.agentDispatches, livekit.RoomName(room.Name))
-	delete(s.agentJobs, livekit.RoomName(room.Name))
+	if s.rooms[roomName] == nil {
+		return nil
+	}
+	delete(s.participants, roomName)
+	delete(s.rooms, roomName)
+	delete(s.roomInternal, roomName)
+	delete(s.agentDispatches, roomName)
+	delete(s.agentJobs, roomName)
 	return nil
 }
 
