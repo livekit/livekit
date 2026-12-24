@@ -21,6 +21,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/twitchtv/twirp"
+	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/livekit"
@@ -266,6 +267,23 @@ func TestAgentDispatchThreadID(t *testing.T) {
 	require.Equal(t, 1, dispatchClient.CreateDispatchCallCount())
 	_, _, dispatch, _ := dispatchClient.CreateDispatchArgsForCall(0)
 	require.Equal(t, threadID, dispatch.ThreadId)
+}
+
+func TestAgentDispatchThreadKeyUnimplemented(t *testing.T) {
+	ctx := service.WithGrants(context.Background(), &auth.ClaimGrants{
+		Video: &auth.VideoGrant{Room: "testroom", RoomAdmin: true},
+	}, "")
+	for name, req := range map[string]*livekit.CreateAgentDispatchRequest{
+		"thread_key": {Room: "testroom", ThreadKey: "phone:+14155552671"},
+		"thread_ttl": {Room: "testroom", ThreadTtl: durationpb.New(time.Hour)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := newTestAgentDispatchService(config.LimitConfig{}).CreateDispatch(ctx, req)
+			var terr twirp.Error
+			require.ErrorAs(t, err, &terr)
+			require.Equal(t, twirp.Unimplemented, terr.Code())
+		})
+	}
 }
 
 func TestCreateRoomAgentThreadID(t *testing.T) {
