@@ -51,8 +51,7 @@ func Median[T OrderedNumber](input []T) T {
 	}
 	left := sortedInput[num/2-1]
 	right := sortedInput[num/2]
-	switch any(left).(type) {
-	case float32, float64:
+	if T(1)/T(2) != 0 {
 		return left + (right-left)/T(2)
 	}
 	if left < 0 {

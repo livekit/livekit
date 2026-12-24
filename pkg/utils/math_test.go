@@ -74,6 +74,12 @@ func TestMedian(t *testing.T) {
 		require.Equal(t, int64(0), Median(input))
 	})
 
+	t.Run("Defined float type with negative midpoint", func(t *testing.T) {
+		type score float64
+		input := []score{-0.5, 0.25}
+		require.Equal(t, score(-0.125), Median(input))
+	})
+
 	t.Run("Immutability test - caller slice is not sorted/mutated", func(t *testing.T) {
 		original := []int{3, 1, 4, 2}
 		input := slices.Clone(original)
