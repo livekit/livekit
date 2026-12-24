@@ -792,29 +792,27 @@ func TestUpdateMetadataPreservesAgentJobAttempt(t *testing.T) {
 	replacementAttempt := agent.FormatJobAttempt("job", 2)
 
 	for _, tc := range []struct {
-		name    string
-		attempt string
+		name      string
+		fromAdmin bool
+		attempt   string
 	}{
-		{name: "overwrite", attempt: replacementAttempt},
-		{name: "delete"},
+		{name: "client overwrite", attempt: replacementAttempt},
+		{name: "client delete"},
+		{name: "admin overwrite", fromAdmin: true, attempt: replacementAttempt},
+		{name: "admin delete", fromAdmin: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			update := &livekit.UpdateParticipantMetadata{Attributes: map[string]string{
 				agent.JobAttemptAttributeKey: tc.attempt,
 				"ordinary":                   tc.name,
 			}}
-			require.NoError(t, p.UpdateMetadata(update, false))
+			require.NoError(t, p.UpdateMetadata(update, tc.fromAdmin))
 			require.Equal(t, signedAttempt, p.ClaimGrants().Attributes[agent.JobAttemptAttributeKey])
 			require.Equal(t, tc.name, p.ClaimGrants().Attributes["ordinary"])
 			require.Contains(t, update.Attributes, agent.JobAttemptAttributeKey)
 			require.Equal(t, tc.attempt, update.Attributes[agent.JobAttemptAttributeKey])
 		})
 	}
-
-	require.NoError(t, p.UpdateMetadata(&livekit.UpdateParticipantMetadata{Attributes: map[string]string{
-		agent.JobAttemptAttributeKey: replacementAttempt,
-	}}, true))
-	require.Equal(t, replacementAttempt, p.ClaimGrants().Attributes[agent.JobAttemptAttributeKey])
 }
 
 func TestCorrectJoinedAt(t *testing.T) {

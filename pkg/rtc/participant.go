@@ -775,7 +775,7 @@ func (p *ParticipantImpl) UpdateMetadata(update *livekit.UpdateParticipantMetada
 	}
 
 	attrs := update.Attributes
-	if _, ok := attrs[agent.JobAttemptAttributeKey]; !fromAdmin && ok {
+	if _, ok := attrs[agent.JobAttemptAttributeKey]; ok {
 		attrs = maps.Clone(attrs)
 		delete(attrs, agent.JobAttemptAttributeKey)
 	}
