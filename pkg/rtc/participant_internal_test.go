@@ -54,8 +54,10 @@ import (
 	"github.com/livekit/livekit-server/pkg/routing"
 	"github.com/livekit/livekit-server/pkg/routing/routingfakes"
 	rtcsignalling "github.com/livekit/livekit-server/pkg/rtc/signalling"
+	"github.com/livekit/livekit-server/pkg/rtc/transport"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/rtc/types/typesfakes"
+	"github.com/livekit/livekit-server/pkg/sfu/streamallocator"
 	"github.com/livekit/livekit-server/pkg/testutils"
 )
 
@@ -2966,4 +2968,44 @@ func TestMigrationCompletesOnce(t *testing.T) {
 	require.Len(t, received, 2)
 	require.EqualValues(t, lastSeq+1, <-received)
 	require.EqualValues(t, lastSeq+2, <-received)
+}
+
+func TestStreamStateChangeSignalledFromSendingTransport(t *testing.T) {
+	// the stream allocator reports through the handler of the transport that
+	// sends media: subscriber in dual peer connection mode, publisher in single
+	// peer connection mode. Both must reach the client.
+	handlers := map[string]func(p *ParticipantImpl) transport.Handler{
+		"subscriber": func(p *ParticipantImpl) transport.Handler {
+			return SubscriberTransportHandler{AnyTransportHandler{p: p}}
+		},
+		"publisher": func(p *ParticipantImpl) transport.Handler {
+			return PublisherTransportHandler{AnyTransportHandler{p: p}}
+		},
+	}
+	for name, newHandler := range handlers {
+		t.Run(name, func(t *testing.T) {
+			p := newParticipantForTest("test")
+			sink := p.params.Sink.(*routingfakes.FakeMessageSink)
+			written := sink.WriteMessageCallCount()
+
+			err := newHandler(p).OnStreamStateChange(&streamallocator.StreamStateUpdate{
+				StreamStates: []*streamallocator.StreamStateInfo{
+					{
+						ParticipantID: "PA_publisher",
+						TrackID:       "TR_screen",
+						State:         streamallocator.StreamStatePaused,
+					},
+				},
+			})
+			require.NoError(t, err)
+
+			require.Equal(t, written+1, sink.WriteMessageCallCount())
+			res := sink.WriteMessageArgsForCall(written).(*livekit.SignalResponse)
+			states := res.GetStreamStateUpdate().GetStreamStates()
+			require.Len(t, states, 1)
+			require.Equal(t, "PA_publisher", states[0].ParticipantSid)
+			require.Equal(t, "TR_screen", states[0].TrackSid)
+			require.Equal(t, livekit.StreamState_PAUSED, states[0].State)
+		})
+	}
 }

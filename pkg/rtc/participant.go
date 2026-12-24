@@ -2215,6 +2215,13 @@ func (h AnyTransportHandler) OnSubscribedTrackCodecUnmatched(trackID livekit.Tra
 	h.p.onSubscribedTrackCodecUnmatched(trackID)
 }
 
+// the stream allocator runs on whichever transport sends media: the subscriber
+// transport in dual peer connection mode, the publisher transport in single
+// peer connection mode
+func (h AnyTransportHandler) OnStreamStateChange(update *streamallocator.StreamStateUpdate) error {
+	return h.p.onStreamStateChange(update)
+}
+
 // ----------------------------------------------------------
 
 type PublisherTransportHandler struct {
@@ -2268,10 +2275,6 @@ type SubscriberTransportHandler struct {
 
 func (h SubscriberTransportHandler) OnOffer(sd webrtc.SessionDescription, offerId uint32, midToTrackID map[string]string) error {
 	return h.p.onSubscriberOffer(sd, offerId, midToTrackID)
-}
-
-func (h SubscriberTransportHandler) OnStreamStateChange(update *streamallocator.StreamStateUpdate) error {
-	return h.p.onStreamStateChange(update)
 }
 
 func (h SubscriberTransportHandler) OnInitialConnected() {
