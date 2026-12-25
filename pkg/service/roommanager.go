@@ -1314,10 +1314,6 @@ func (h *roomManagerParticipantHelper) GetRegionSettings(ip string) *livekit.Reg
 	return nil
 }
 
-func (h *roomManagerParticipantHelper) GetSubscriberForwarderState(lp types.LocalParticipant) (map[livekit.TrackID]*livekit.RTPForwarderState, error) {
-	return nil, nil
-}
-
 func (h *roomManagerParticipantHelper) ResolveMediaTrack(lp types.LocalParticipant, trackID livekit.TrackID) types.MediaResolverResult {
 	return h.room.ResolveMediaTrackForSubscriber(lp, trackID)
 }

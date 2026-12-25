@@ -366,7 +366,6 @@ type ParticipantImpl struct {
 	onICEConfigChanged func(participant types.LocalParticipant, iceConfig *livekit.ICEConfig)
 
 	cachedDownTracks map[livekit.TrackID]*downTrackState
-	forwarderState   map[livekit.TrackID]*livekit.RTPForwarderState
 
 	supervisor *supervisor.ParticipantSupervisor
 
@@ -1935,7 +1934,6 @@ func (p *ParticipantImpl) SetMigrateState(s types.MigrateState) {
 			}
 		}
 		p.migrationCompleteFuse.Break()
-		go p.cacheForwarderState()
 	}
 
 	go func() {
@@ -2152,16 +2150,12 @@ func (p *ParticipantImpl) onTrackSubscribed(subTrack types.SubscribedTrack) {
 		}
 		if p.params.UseOneShotSignallingMode {
 			if p.TransportManager.HasPublisherEverConnected() {
-				dt := subTrack.DownTrack()
-				dt.SeedState(sfu.DownTrackState{ForwarderState: p.getAndDeleteForwarderState(subTrack.ID())})
-				dt.SetConnected()
+				subTrack.DownTrack().SetConnected()
 			}
 			// ONE-SHOT-SIGNALLING-MODE-TODO: video support should add to publisher PC for congestion control
 		} else {
 			if p.TransportManager.HasSubscriberEverConnected() {
-				dt := subTrack.DownTrack()
-				dt.SeedState(sfu.DownTrackState{ForwarderState: p.getAndDeleteForwarderState(subTrack.ID())})
-				dt.SetConnected()
+				subTrack.DownTrack().SetConnected()
 			}
 			p.TransportManager.AddSubscribedTrack(subTrack)
 		}
@@ -4427,34 +4421,9 @@ func (p *ParticipantImpl) postRtcp(pkts []rtcp.Packet) {
 func (p *ParticipantImpl) setDownTracksConnected() {
 	for _, t := range p.SubscriptionManager.GetSubscribedTracks() {
 		if dt := t.DownTrack(); dt != nil {
-			dt.SeedState(sfu.DownTrackState{ForwarderState: p.getAndDeleteForwarderState(t.ID())})
 			dt.SetConnected()
 		}
 	}
-}
-
-func (p *ParticipantImpl) cacheForwarderState() {
-	// if migrating in, get forwarder state from migrating out node to facilitate resume
-	if fs, err := p.helper().GetSubscriberForwarderState(p); err == nil && fs != nil {
-		p.lock.Lock()
-		p.forwarderState = fs
-		p.lock.Unlock()
-
-		for _, t := range p.SubscriptionManager.GetSubscribedTracks() {
-			if dt := t.DownTrack(); dt != nil {
-				dt.SeedState(sfu.DownTrackState{ForwarderState: p.getAndDeleteForwarderState(t.ID())})
-			}
-		}
-	}
-}
-
-func (p *ParticipantImpl) getAndDeleteForwarderState(trackID livekit.TrackID) *livekit.RTPForwarderState {
-	p.lock.Lock()
-	fs := p.forwarderState[trackID]
-	delete(p.forwarderState, trackID)
-	p.lock.Unlock()
-
-	return fs
 }
 
 func (p *ParticipantImpl) CacheDownTrack(trackID livekit.TrackID, rtpTransceiver *webrtc.RTPTransceiver, downTrack sfu.DownTrackState) {

@@ -338,7 +338,6 @@ type DownTrack struct {
 	bindAndConnectedOnce atomic.Bool
 	writable             atomic.Bool
 	writableAt           atomic.Time
-	writeStopped         atomic.Bool
 	isReceiverReady      bool
 
 	rtpStats                   *rtpstats.RTPStatsSender
@@ -1689,17 +1688,6 @@ func (d *DownTrack) SeedState(state DownTrackState) {
 	d.seedFECState(state.FECState)
 }
 
-func (d *DownTrack) StopWriteAndGetState() DownTrackState {
-	d.params.Logger.Debugw("stopping write")
-	d.bindLock.Lock()
-	d.writable.Store(false)
-	d.writeStopped.Store(true)
-	d.closeFEC()
-	d.bindLock.Unlock()
-
-	return d.GetState()
-}
-
 func (d *DownTrack) UpTrackLayersChange() {
 	if sal := d.getStreamAllocatorListener(); sal != nil {
 		sal.OnAvailableLayersChanged(d)
@@ -2840,9 +2828,6 @@ func (d *DownTrack) publisherIdle(since time.Time) time.Duration {
 }
 
 func (d *DownTrack) onBindAndConnectedChange() {
-	if d.writeStopped.Load() {
-		return
-	}
 	writable := d.connected.Load() && d.bindState.Load() == bindStateBound
 	if writable && !d.writable.Load() {
 		d.writableAt.Store(time.Now())
