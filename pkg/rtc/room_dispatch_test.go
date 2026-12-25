@@ -144,8 +144,10 @@ func TestAgentDispatchCapKeepsActiveDispatches(t *testing.T) {
 
 	// "3" is a room dispatch whose agent has left
 	addJob("3", livekit.JobType_JT_ROOM, "agent-3")
+	finished := room.agentDispatches["3"]
 	_, err = room.createAgentDispatch(&livekit.AgentDispatch{Id: "new"})
 	require.NoError(t, err)
+	require.Error(t, finished.ctx.Err(), "its context must not stay until the room closes")
 	require.Len(t, room.agentDispatches, maxDispatches)
 	require.NotContains(t, room.agentDispatches, "3")
 	require.Contains(t, room.agentDispatches, "2")
