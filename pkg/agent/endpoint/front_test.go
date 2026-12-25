@@ -5,12 +5,15 @@ package endpoint
 import (
 	"bufio"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -589,4 +592,507 @@ func TestInformationalClientWritesHaveIdleDeadlines(t *testing.T) {
 	require.Equal(t, "ok", w.Body.String())
 	require.False(t, w.unbounded, "initial and relayed informational responses must have write deadlines")
 	require.True(t, w.deadline.IsZero(), "clear deadlines so idle SSE does not expire")
+}
+
+type trackingBody struct {
+	io.ReadCloser
+	active     *atomic.Int32
+	reads      atomic.Int32
+	secondRead chan struct{}
+}
+
+func (b *trackingBody) Read(p []byte) (int, error) {
+	b.active.Add(1)
+	defer b.active.Add(-1)
+	if b.secondRead != nil && b.reads.Add(1) == 2 {
+		close(b.secondRead)
+	}
+	return b.ReadCloser.Read(p)
+}
+
+// waitForSecondBodyRead reads n bytes from req.Body, drains the rest of br so
+// chunk framing never stalls on an unbuffered net.Pipe, and waits until the
+// request writer has re-entered r.Body.Read and blocked.
+func waitForSecondBodyRead(br *bufio.Reader, req *http.Request, n int, secondRead <-chan struct{}) error {
+	if n > 0 {
+		buf := make([]byte, n)
+		if _, err := io.ReadFull(req.Body, buf); err != nil {
+			return err
+		}
+	}
+	go func() {
+		_, _ = io.Copy(io.Discard, br)
+	}()
+	select {
+	case <-secondRead:
+		return nil
+	case <-time.After(2 * time.Second):
+		return errors.New("timed out waiting for second request body read")
+	}
+}
+
+func readHeadAndPrefix(r io.Reader, n int) error {
+	if _, err := wire.ReadPreamble(r); err != nil {
+		return err
+	}
+	req, err := http.ReadRequest(bufio.NewReader(r))
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		buf := make([]byte, n)
+		_, err = io.ReadFull(req.Body, buf)
+		return err
+	}
+	return nil
+}
+
+func readHeadAndBlockInSecondRead(r io.Reader, n int, secondRead <-chan struct{}) error {
+	if _, err := wire.ReadPreamble(r); err != nil {
+		return err
+	}
+	br := bufio.NewReader(r)
+	req, err := http.ReadRequest(br)
+	if err != nil {
+		return err
+	}
+	return waitForSecondBodyRead(br, req, n, secondRead)
+}
+
+func TestBridgeEarlyResponseJoinsStreamingRequestWriter(t *testing.T) {
+	run := func(t *testing.T, http2 bool) {
+		t.Helper()
+		scope := NewScope(logger.GetLogger())
+		reg := NewRegistry()
+		m, err := ParseManifest([]*livekit.AgentHttp_AgentEndpoint{
+			{Path: "/upload", Methods: []string{"POST"}, Public: true},
+			{Path: "/ping", Methods: []string{"GET"}, Public: true},
+		})
+		require.NoError(t, err)
+		secondRead := make(chan struct{})
+		workerErr := make(chan error, 1)
+		reg.Register(scope, NewRegistration(RegistrationParams{
+			WorkerID: "w1",
+			Manifest: m,
+			Session: &scriptedSession{script: func(r io.Reader, w *workerSide) {
+				defer w.Close()
+				if _, err := wire.ReadPreamble(r); err != nil {
+					return
+				}
+				br := bufio.NewReader(r)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				if req.Method == http.MethodGet {
+					w.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong")
+					return
+				}
+				if err := waitForSecondBodyRead(br, req, 4, secondRead); err != nil {
+					workerErr <- err
+					return
+				}
+				workerErr <- nil
+				// Answer immediately without reading the rest of the streaming body.
+				w.WriteString("HTTP/1.1 413 Payload Too Large\r\nContent-Length: 9\r\n\r\ntoo large")
+			}},
+		}))
+
+		front := NewFront(FrontParams{ResolveAccess: grantedTo(scope), Logger: logger.GetLogger()})
+		var activeReads atomic.Int32
+		uploadReturned := make(chan int32, 1)
+		mw := negroni.New()
+		mw.UseHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				r.Body = &trackingBody{ReadCloser: r.Body, active: &activeReads, secondRead: secondRead}
+				defer func() {
+					uploadReturned <- activeReads.Load()
+				}()
+			}
+			front.ServeHTTP(w, r)
+		}))
+
+		ts := httptest.NewUnstartedServer(mw)
+		var client *http.Client
+		if http2 {
+			ts.EnableHTTP2 = true
+			ts.StartTLS()
+			client = ts.Client()
+		} else {
+			ts.Start()
+			client = ts.Client()
+		}
+		t.Cleanup(ts.Close)
+
+		pr, pw := io.Pipe()
+		req, err := http.NewRequest(http.MethodPost, ts.URL+PathPrefix+"a/d/upload", pr)
+		require.NoError(t, err)
+
+		type result struct {
+			resp *http.Response
+			err  error
+		}
+		respCh := make(chan result, 1)
+		go func() {
+			resp, err := client.Do(req)
+			respCh <- result{resp, err}
+		}()
+
+		_, err = io.WriteString(pw, "part")
+		require.NoError(t, err)
+
+		// The response must arrive and ServeHTTP must finish while pw is still open.
+		var res result
+		select {
+		case res = <-respCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for early 413 response")
+		}
+		require.NoError(t, <-workerErr)
+		require.NoError(t, res.err)
+		defer res.resp.Body.Close()
+		require.Equal(t, http.StatusRequestEntityTooLarge, res.resp.StatusCode)
+		body, err := io.ReadAll(res.resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, "too large", string(body))
+
+		select {
+		case active := <-uploadReturned:
+			require.Zero(t, active, "request writer must have exited r.Body.Read before ServeHTTP returned")
+		case <-time.After(3 * time.Second):
+			t.Fatal("ServeHTTP hung in finishRequest because writeRequest still held r.Body")
+		}
+		_ = pw.Close()
+
+		if http2 {
+			pingResp, err := client.Get(ts.URL + PathPrefix + "a/d/ping")
+			require.NoError(t, err)
+			defer pingResp.Body.Close()
+			require.Equal(t, http.StatusOK, pingResp.StatusCode)
+			got, err := io.ReadAll(pingResp.Body)
+			require.NoError(t, err)
+			require.Equal(t, "pong", string(got))
+		}
+	}
+
+	t.Run("http1", func(t *testing.T) { run(t, false) })
+	t.Run("http2", func(t *testing.T) { run(t, true) })
+}
+
+type failingWriteRecorder struct {
+	*httptest.ResponseRecorder
+	failErr error
+}
+
+func (w *failingWriteRecorder) Write([]byte) (int, error) {
+	return 0, w.failErr
+}
+
+func TestBridgeFailurePathsJoinRequestWriter(t *testing.T) {
+	cases := []struct {
+		name      string
+		script    func(r io.Reader, w *workerSide, secondRead <-chan struct{}) error
+		writer    func() http.ResponseWriter
+		wantPanic any
+		wantCode  int
+	}{
+		{
+			name: "non-retryable readResponse error",
+			script: func(r io.Reader, w *workerSide, secondRead <-chan struct{}) error {
+				if err := readHeadAndBlockInSecondRead(r, 4, secondRead); err != nil {
+					return err
+				}
+				w.Reset(livekit.AgentHttp_HSR_INTERNAL)
+				return nil
+			},
+			writer:   func() http.ResponseWriter { return httptest.NewRecorder() },
+			wantCode: http.StatusBadGateway,
+		},
+		{
+			name: "aborted committed response",
+			script: func(r io.Reader, w *workerSide, secondRead <-chan struct{}) error {
+				defer w.Close()
+				if err := readHeadAndBlockInSecondRead(r, 4, secondRead); err != nil {
+					return err
+				}
+				w.WriteString(chunkedHead)
+				w.WriteString("64\r\nshort")
+				return nil
+			},
+			writer:    func() http.ResponseWriter { return httptest.NewRecorder() },
+			wantPanic: http.ErrAbortHandler,
+		},
+		{
+			name: "client write failure",
+			script: func(r io.Reader, w *workerSide, secondRead <-chan struct{}) error {
+				defer w.Close()
+				if err := readHeadAndBlockInSecondRead(r, 4, secondRead); err != nil {
+					return err
+				}
+				w.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+				return nil
+			},
+			writer: func() http.ResponseWriter {
+				return &failingWriteRecorder{
+					ResponseRecorder: httptest.NewRecorder(),
+					failErr:          errors.New("client write error"),
+				}
+			},
+			wantCode: http.StatusOK,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scope := NewScope(logger.GetLogger())
+			reg := NewRegistry()
+			m, err := ParseManifest([]*livekit.AgentHttp_AgentEndpoint{{Path: "/stream", Methods: []string{"POST"}, Public: true}})
+			require.NoError(t, err)
+			secondRead := make(chan struct{})
+			workerErr := make(chan error, 1)
+			reg.Register(scope, NewRegistration(RegistrationParams{
+				WorkerID: "w1",
+				Manifest: m,
+				Session: &scriptedSession{script: func(r io.Reader, w *workerSide) {
+					workerErr <- tc.script(r, w, secondRead)
+				}},
+			}))
+			f := NewFront(FrontParams{ResolveAccess: grantedTo(scope), Logger: logger.GetLogger()})
+
+			pr, pw := io.Pipe()
+			defer pw.Close()
+			var activeReads atomic.Int32
+			req := httptest.NewRequest(http.MethodPost, PathPrefix+"a/d/stream", &trackingBody{
+				ReadCloser: pr,
+				active:     &activeReads,
+				secondRead: secondRead,
+			})
+
+			go func() {
+				_, _ = io.WriteString(pw, "part")
+			}()
+
+			done := make(chan any, 1)
+			rw := tc.writer()
+			go func() {
+				defer func() {
+					done <- recover()
+				}()
+				f.ServeHTTP(rw, req)
+			}()
+
+			select {
+			case pan := <-done:
+				require.Equal(t, tc.wantPanic, pan)
+			case <-time.After(3 * time.Second):
+				t.Fatal("ServeHTTP did not join blocked request writer")
+			}
+			require.NoError(t, <-workerErr)
+			require.Zero(t, activeReads.Load(), "request writer must exit r.Body.Read before ServeHTTP returns")
+			if tc.wantPanic == nil {
+				if rec, ok := rw.(*httptest.ResponseRecorder); ok {
+					require.Equal(t, tc.wantCode, rec.Code)
+				}
+			}
+		})
+	}
+}
+
+type closeTrackingStream struct {
+	Stream
+	closedWrite  atomic.Bool
+	abortedWrite atomic.Bool
+	mu           sync.Mutex
+	sendClosed   bool
+}
+
+func (s *closeTrackingStream) CloseWrite() error {
+	time.Sleep(5 * time.Millisecond)
+	s.mu.Lock()
+	s.sendClosed = true
+	s.mu.Unlock()
+	s.closedWrite.Store(true)
+	return s.Stream.CloseWrite()
+}
+
+func (s *closeTrackingStream) Reset(code livekit.AgentHttp_HttpStreamResetCode, reason string) {
+	s.mu.Lock()
+	if !s.sendClosed {
+		s.abortedWrite.Store(true)
+	}
+	s.sendClosed = true
+	s.mu.Unlock()
+	s.Stream.Reset(code, reason)
+}
+
+func (s *closeTrackingStream) Close() error {
+	s.mu.Lock()
+	if !s.sendClosed {
+		s.abortedWrite.Store(true)
+	}
+	s.sendClosed = true
+	s.mu.Unlock()
+	return s.Stream.Close()
+}
+
+type closeTrackingSession struct {
+	inner Session
+	last  atomic.Pointer[closeTrackingStream]
+}
+
+func (s *closeTrackingSession) OpenStreams() int { return s.inner.OpenStreams() }
+func (s *closeTrackingSession) MaxStreams() int  { return s.inner.MaxStreams() }
+func (s *closeTrackingSession) Close(r string)   { s.inner.Close(r) }
+func (s *closeTrackingSession) OpenStream(ctx context.Context) (Stream, error) {
+	st, err := s.inner.OpenStream(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tracked := &closeTrackingStream{Stream: st}
+	s.last.Store(tracked)
+	return tracked, nil
+}
+
+func TestBridgeNormalPostFinishesCloseWriteBeforeStreamClose(t *testing.T) {
+	scope := NewScope(logger.GetLogger())
+	reg := NewRegistry()
+	m, err := ParseManifest([]*livekit.AgentHttp_AgentEndpoint{{Path: "/echo", Methods: []string{"POST"}, Public: true}})
+	require.NoError(t, err)
+	sess := &closeTrackingSession{
+		inner: &scriptedSession{script: func(r io.Reader, w *workerSide) {
+			defer w.Close()
+			if err := readHeadAndPrefix(r, 4); err != nil {
+				return
+			}
+			// Reply as soon as the declared Content-Length bytes arrive, racing the
+			// front's CloseWrite() call.
+			w.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+		}},
+	}
+	reg.Register(scope, NewRegistration(RegistrationParams{WorkerID: "w1", Manifest: m, Session: sess}))
+	front := NewFront(FrontParams{ResolveAccess: grantedTo(scope), Logger: logger.GetLogger()})
+	serveDone := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(serveDone)
+		front.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+
+	resp, err := http.Post(ts.URL+PathPrefix+"a/d/echo", "text/plain", strings.NewReader("body"))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	got, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, "ok", string(got))
+
+	<-serveDone
+	tracked := sess.last.Load()
+	require.NotNil(t, tracked)
+	require.True(t, tracked.closedWrite.Load(), "CloseWrite must finish before stream.Close")
+	require.False(t, tracked.abortedWrite.Load(), "normal POST must not abort the request write side")
+}
+
+func TestBridgeEarlyResponseClosesHTTP1Connection(t *testing.T) {
+	scope := NewScope(logger.GetLogger())
+	reg := NewRegistry()
+	m, err := ParseManifest([]*livekit.AgentHttp_AgentEndpoint{
+		{Path: "/upload", Methods: []string{"POST"}, Public: true},
+		{Path: "/ping", Methods: []string{"GET"}, Public: true},
+	})
+	require.NoError(t, err)
+	reg.Register(scope, NewRegistration(RegistrationParams{
+		WorkerID: "w1",
+		Manifest: m,
+		Session: &scriptedSession{script: func(r io.Reader, w *workerSide) {
+			defer w.Close()
+			if _, err := wire.ReadPreamble(r); err != nil {
+				return
+			}
+			req, err := http.ReadRequest(bufio.NewReader(r))
+			if err != nil {
+				return
+			}
+			if req.Method == http.MethodGet {
+				w.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong")
+				return
+			}
+			buf := make([]byte, 4)
+			if _, err := io.ReadFull(req.Body, buf); err != nil {
+				return
+			}
+			if req.ContentLength == 4 {
+				w.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+				return
+			}
+			// Reject before the remaining fixed-length body arrives.
+			w.WriteString("HTTP/1.1 413 Payload Too Large\r\nContent-Length: 9\r\n\r\ntoo large")
+		}},
+	}))
+
+	front := NewFront(FrontParams{ResolveAccess: grantedTo(scope), Logger: logger.GetLogger()})
+	ts := httptest.NewServer(front)
+	t.Cleanup(ts.Close)
+	addr := strings.TrimPrefix(ts.URL, "http://")
+
+	t.Run("partial small upload is not reused", func(t *testing.T) {
+		c, err := net.Dial("tcp", addr)
+		require.NoError(t, err)
+		defer c.Close()
+		require.NoError(t, c.SetDeadline(time.Now().Add(3*time.Second)))
+
+		// Declare 100 bytes (< maxPostHandlerReadBytes) and send only 4 bytes.
+		_, err = io.WriteString(c, "POST "+PathPrefix+"a/d/upload HTTP/1.1\r\nHost: test\r\nContent-Length: 100\r\n\r\npart")
+		require.NoError(t, err)
+
+		br := bufio.NewReader(c)
+		resp, err := http.ReadResponse(br, nil)
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+
+		require.Equal(t, http.StatusRequestEntityTooLarge, resp.StatusCode)
+		require.Equal(t, "too large", string(body))
+		require.True(t, resp.Close, "early HTTP/1.1 response must send Connection: close")
+
+		// Send leftover upload bytes shaped like an HTTP request; the server must
+		// close the connection instead of parsing them as a new request.
+		smuggled := "GET " + PathPrefix + "a/d/ping HTTP/1.1\r\nHost: test\r\n\r\n"
+		smuggled += strings.Repeat("x", 96-len(smuggled))
+		_, _ = io.WriteString(c, smuggled)
+
+		_, err = http.ReadResponse(br, nil)
+		require.Error(t, err, "server must close the connection instead of reusing it")
+	})
+
+	t.Run("completed upload preserves keep-alive", func(t *testing.T) {
+		c, err := net.Dial("tcp", addr)
+		require.NoError(t, err)
+		defer c.Close()
+		require.NoError(t, c.SetDeadline(time.Now().Add(3*time.Second)))
+
+		_, err = io.WriteString(c, "POST "+PathPrefix+"a/d/upload HTTP/1.1\r\nHost: test\r\nContent-Length: 4\r\n\r\nbody")
+		require.NoError(t, err)
+
+		br := bufio.NewReader(c)
+		resp, err := http.ReadResponse(br, nil)
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Equal(t, "ok", string(body))
+		require.False(t, resp.Close, "completed upload must keep HTTP/1.1 keep-alive")
+
+		_, err = io.WriteString(c, "GET "+PathPrefix+"a/d/ping HTTP/1.1\r\nHost: test\r\n\r\n")
+		require.NoError(t, err)
+		resp2, err := http.ReadResponse(br, nil)
+		require.NoError(t, err)
+		body2, err := io.ReadAll(resp2.Body)
+		require.NoError(t, err)
+		_ = resp2.Body.Close()
+		require.Equal(t, http.StatusOK, resp2.StatusCode)
+		require.Equal(t, "pong", string(body2))
+	})
 }

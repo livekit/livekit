@@ -50,6 +50,9 @@ const (
 	responseHeadTimeout = 90 * time.Second
 	clientWriteTimeout  = 10 * time.Second
 	workerStreamTimeout = 10 * time.Second
+	// closeWriteGrace bounds waiting for an already-read request body to send its
+	// FIN before resetting the stream after the worker finishes answering.
+	closeWriteGrace = 50 * time.Millisecond
 
 	// maxAttempts bounds worker retries per request
 	maxAttempts = 3
@@ -255,17 +258,22 @@ func (f *Front) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var bodyConsumed atomic.Int64
+	var (
+		bodyConsumed atomic.Int64
+		bodyDone     atomic.Bool
+	)
 	a := &attempt{
-		req:       r,
-		escPath:   escPath,
-		target:    requestTarget(escPath, r.URL.RawQuery),
-		requestID: reqID,
-		granted:   granted,
-		webSocket: isWebSocketUpgrade(r),
-		pools:     f.pools,
+		req:          r,
+		escPath:      escPath,
+		target:       requestTarget(escPath, r.URL.RawQuery),
+		requestID:    reqID,
+		granted:      granted,
+		webSocket:    isWebSocketUpgrade(r),
+		pools:        f.pools,
+		bodyConsumed: &bodyConsumed,
+		bodyDone:     &bodyDone,
 	}
-	a.body = &countingReader{r: r.Body, n: &bodyConsumed}
+	a.body = &countingReader{r: r.Body, n: &bodyConsumed, done: &bodyDone}
 	a.preamble = a.newPreamble()
 	a.refreshTimeout()
 	if err := a.buildHead(); err != nil {
@@ -533,7 +541,9 @@ func (f *Front) bridge(w http.ResponseWriter, a *attempt, reg *Registration) bri
 		if !a.retryable(err) {
 			f.params.Logger.Warnw("agent endpoint request failed", err,
 				"workerID", reg.WorkerID, "path", a.escPath, "requestID", a.requestID)
+			closeIfUnreadUpload(w, a)
 			writeGatewayError(w, err)
+			_ = f.abortRequestWriter(w, a, stream, writeErrCh, "request failed")
 			return bridgeDone
 		}
 		// join the request writer before another attempt touches the shared
@@ -553,6 +563,7 @@ func (f *Front) bridge(w http.ResponseWriter, a *attempt, reg *Registration) bri
 
 	// a response head arrived: from here every failure is surfaced
 	copyResponseHeaders(w.Header(), resp.Header)
+	closeIfUnreadUpload(w, a)
 	w.WriteHeader(resp.StatusCode)
 	a.committed = true
 
@@ -572,7 +583,7 @@ func (f *Front) bridge(w http.ResponseWriter, a *attempt, reg *Registration) bri
 			}
 			_ = rc.SetWriteDeadline(time.Time{})
 			if werr != nil {
-				stream.Reset(livekit.AgentHttp_HSR_ABORT, "client write failed")
+				_ = f.abortRequestWriter(w, a, stream, writeErrCh, "client write failed")
 				return bridgeDone
 			}
 		}
@@ -581,12 +592,12 @@ func (f *Front) bridge(w http.ResponseWriter, a *attempt, reg *Registration) bri
 		}
 		if rerr != nil {
 			// never expose a clean-looking short body
-			return f.aborted(rerr, reg, a, writeErrCh)
+			return f.aborted(w, rerr, reg, a, stream, writeErrCh)
 		}
 	}
 	// framing complete; the sender may still report a short body in trailers
 	if ce := wire.CompletionFromTrailers(resp.Trailer); ce != nil {
-		return f.aborted(ce, reg, a, writeErrCh)
+		return f.aborted(w, ce, reg, a, stream, writeErrCh)
 	}
 	if a.webSocket {
 		// the request writer left the send side open; a declined upgrade ends
@@ -594,17 +605,75 @@ func (f *Front) bridge(w http.ResponseWriter, a *attempt, reg *Registration) bri
 		if err := <-writeErrCh; err == nil {
 			_ = stream.CloseWrite()
 		}
+		return bridgeDone
 	}
+	f.finishRequestWriter(w, a, stream, writeErrCh)
 	return bridgeDone
 }
 
-// aborted logs why a committed response cannot be completed.
-func (f *Front) aborted(err error, reg *Registration, a *attempt, writeErrCh <-chan error) bridgeOutcome {
-	f.logAborted(err, reg, a)
+// finishRequestWriter joins the request writer after a complete response. When the
+// request body has already been read, it lets CloseWrite deliver a clean FIN
+// before resetting an in-flight or stalled upload.
+func (f *Front) finishRequestWriter(w http.ResponseWriter, a *attempt, stream Stream, writeErrCh <-chan error) {
 	select {
-	case werr := <-writeErrCh:
-		f.params.Logger.Debugw("request write result after response failure", "error", werr)
+	case <-writeErrCh:
+		return
 	default:
+	}
+	if a.bodyAllRead() {
+		t := time.NewTimer(closeWriteGrace)
+		defer t.Stop()
+		select {
+		case <-writeErrCh:
+			return
+		case <-t.C:
+		}
+	}
+	_ = f.abortRequestWriter(w, a, stream, writeErrCh, "response complete")
+}
+
+// abortRequestWriter resets the stream, interrupts any still-open request body
+// read, and joins writeRequest before ServeHTTP returns.
+func (f *Front) abortRequestWriter(w http.ResponseWriter, a *attempt, stream Stream, writeErrCh <-chan error, reason string) error {
+	stream.Reset(livekit.AgentHttp_HSR_ABORT, reason)
+	select {
+	case err := <-writeErrCh:
+		return err
+	default:
+	}
+	if !a.bodyEOF() {
+		interruptRequestBody(w, a.req)
+	}
+	return <-writeErrCh
+}
+
+// closeIfUnreadUpload disables HTTP/1.1 keep-alive when a final response head
+// is committed before the request body reaches EOF. On Go 1.26.9,
+// interruptRequestBody's read deadline can cause net/http's post-handler body
+// drain to time out without setting earlyClose, leaving unread upload bytes on
+// a reused connection.
+func closeIfUnreadUpload(w http.ResponseWriter, a *attempt) {
+	if a.req.ProtoMajor == 1 && !a.bodyEOF() {
+		w.Header().Set("Connection", "close")
+	}
+}
+
+// interruptRequestBody unblocks a pending request-body Read. ResponseController
+// handles net/http HTTP/1.1 and HTTP/2 directly (including through negroni via
+// Unwrap); r.Body.Close is only a fallback for writers like ResponseRecorder
+// where SetReadDeadline returns http.ErrNotSupported.
+func interruptRequestBody(w http.ResponseWriter, r *http.Request) {
+	rc := http.NewResponseController(w)
+	if err := rc.SetReadDeadline(time.Now()); errors.Is(err, http.ErrNotSupported) && r.Body != nil {
+		_ = r.Body.Close()
+	}
+}
+
+// aborted logs why a committed response cannot be completed and joins the request writer.
+func (f *Front) aborted(w http.ResponseWriter, err error, reg *Registration, a *attempt, stream Stream, writeErrCh <-chan error) bridgeOutcome {
+	f.logAborted(err, reg, a)
+	if werr := f.abortRequestWriter(w, a, stream, writeErrCh, "response aborted"); werr != nil {
+		f.params.Logger.Debugw("request write result after response failure", "error", werr)
 	}
 	return bridgeAbort
 }

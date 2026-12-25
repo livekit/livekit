@@ -48,6 +48,10 @@ type attempt struct {
 	head []byte
 	// client body bytes consumed when this attempt began
 	before int64
+	// bodyConsumed and bodyDone track how far writeRequest has read a.body so bridge can
+	// tell whether a.body.Read can still block when stopping the request writer.
+	bodyConsumed *atomic.Int64
+	bodyDone     *atomic.Bool
 	// a status line reached the client, so nothing may be retried past here
 	committed bool
 	// on a 101 the stream becomes a tunnel
@@ -369,18 +373,38 @@ func MergeWorkerHeaders(dst, worker http.Header) {
 	}
 }
 
+// bodyEOF reports whether a.body has already returned a terminal error/EOF or
+// the request carries no body, so no Read call can still block on the client.
+func (a *attempt) bodyEOF() bool {
+	return a.body == nil || bodyLength(a.req) == 0 || (a.bodyDone != nil && a.bodyDone.Load())
+}
+
+// bodyAllRead reports whether the request body reached EOF or all declared
+// Content-Length bytes have been read from a.body.
+func (a *attempt) bodyAllRead() bool {
+	if a.bodyEOF() {
+		return true
+	}
+	cl := bodyLength(a.req)
+	return cl > 0 && a.bodyConsumed != nil && a.bodyConsumed.Load() >= cl
+}
+
 // countingReader tracks how much of the client body has been consumed. The
-// counter is atomic because it is read while the request writer goroutine holds
-// the reader.
+// counter and done flag are atomic because they are read while the request
+// writer goroutine holds the reader.
 type countingReader struct {
-	r io.Reader
-	n *atomic.Int64
+	r    io.Reader
+	n    *atomic.Int64
+	done *atomic.Bool
 }
 
 func (c *countingReader) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	if n > 0 {
 		c.n.Add(int64(n))
+	}
+	if err != nil && c.done != nil {
+		c.done.Store(true)
 	}
 	return n, err
 }
