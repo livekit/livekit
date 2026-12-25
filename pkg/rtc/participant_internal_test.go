@@ -3009,3 +3009,135 @@ func TestStreamStateChangeSignalledFromSendingTransport(t *testing.T) {
 		})
 	}
 }
+
+func TestMigrationDataCacheDrainOnDone(t *testing.T) {
+	const lastSeq = 10
+
+	p := newParticipantForTestWithOpts("test", &participantOpts{
+		permissions: &livekit.ParticipantPermission{CanPublish: true, CanPublishData: true, CanSubscribe: true},
+		migration:   true,
+	})
+	defer p.Close(false, types.ParticipantCloseReasonNone, false)
+	p.params.LastPubReliableSeq = lastSeq
+
+	received := make(chan uint32, 4)
+	p.listener().(*typesfakes.FakeLocalParticipantListener).OnDataMessageCalls(
+		func(_ types.LocalParticipant, _ livekit.DataPacket_Kind, dp *livekit.DataPacket) {
+			received <- dp.Sequence
+		},
+	)
+	send := func(seq uint32) {
+		data, err := proto.Marshal(&livekit.DataPacket{
+			Sequence: seq,
+			Value:    &livekit.DataPacket_User{User: &livekit.UserPacket{Payload: []byte("data")}},
+		})
+		require.NoError(t, err)
+		PublisherTransportHandler{AnyTransportHandler{p: p}}.OnDataMessage(livekit.DataPacket_RELIABLE, data)
+	}
+
+	p.SetMigrateState(types.MigrateStateSync)
+	p.SetMigrateState(types.MigrateStateComplete)
+
+	// Out-of-order packets arrive before the continuous packet (lastSeq + 1)
+	send(lastSeq + 3)
+	send(lastSeq + 2)
+	require.Empty(t, received)
+
+	// Continuous packet arrives: must deliver lastSeq+1 and drain cached packets in sequence order
+	send(lastSeq + 1)
+
+	require.Len(t, received, 3)
+	require.EqualValues(t, lastSeq+1, <-received)
+	require.EqualValues(t, lastSeq+2, <-received)
+	require.EqualValues(t, lastSeq+3, <-received)
+}
+
+func TestMigrationDataCacheMultipleGaps(t *testing.T) {
+	const lastSeq = 10
+
+	p := newParticipantForTestWithOpts("test", &participantOpts{
+		permissions: &livekit.ParticipantPermission{CanPublish: true, CanPublishData: true, CanSubscribe: true},
+		migration:   true,
+	})
+	defer p.Close(false, types.ParticipantCloseReasonNone, false)
+	p.params.LastPubReliableSeq = lastSeq
+
+	received := make(chan uint32, 4)
+	p.listener().(*typesfakes.FakeLocalParticipantListener).OnDataMessageCalls(
+		func(_ types.LocalParticipant, _ livekit.DataPacket_Kind, dp *livekit.DataPacket) {
+			received <- dp.Sequence
+		},
+	)
+	send := func(seq uint32) {
+		data, err := proto.Marshal(&livekit.DataPacket{
+			Sequence: seq,
+			Value:    &livekit.DataPacket_User{User: &livekit.UserPacket{Payload: []byte("data")}},
+		})
+		require.NoError(t, err)
+		PublisherTransportHandler{AnyTransportHandler{p: p}}.OnDataMessage(livekit.DataPacket_RELIABLE, data)
+	}
+
+	p.SetMigrateState(types.MigrateStateSync)
+	p.SetMigrateState(types.MigrateStateComplete)
+
+	// 13 arrives first (buffered), then 11 closes the first gap (11 forwarded, 13 stays buffered), then 12 closes the second gap (12 and 13 forwarded)
+	send(lastSeq + 3)
+	require.Empty(t, received)
+
+	send(lastSeq + 1)
+	require.Len(t, received, 1)
+	require.EqualValues(t, lastSeq+1, <-received)
+
+	send(lastSeq + 2)
+	require.Len(t, received, 2)
+	require.EqualValues(t, lastSeq+2, <-received)
+	require.EqualValues(t, lastSeq+3, <-received)
+}
+
+func TestMigrationDataCacheFlushesSuffixOnExpiryWithoutNewPackets(t *testing.T) {
+	const lastSeq = 10
+
+	p := newParticipantForTestWithOpts("test", &participantOpts{
+		permissions: &livekit.ParticipantPermission{CanPublish: true, CanPublishData: true, CanSubscribe: true},
+		migration:   true,
+	})
+	defer p.Close(false, types.ParticipantCloseReasonNone, false)
+	p.params.LastPubReliableSeq = lastSeq
+
+	received := make(chan uint32, 4)
+	p.listener().(*typesfakes.FakeLocalParticipantListener).OnDataMessageCalls(
+		func(_ types.LocalParticipant, _ livekit.DataPacket_Kind, dp *livekit.DataPacket) {
+			received <- dp.Sequence
+		},
+	)
+	send := func(seq uint32) {
+		data, err := proto.Marshal(&livekit.DataPacket{
+			Sequence: seq,
+			Value:    &livekit.DataPacket_User{User: &livekit.UserPacket{Payload: []byte("data")}},
+		})
+		require.NoError(t, err)
+		PublisherTransportHandler{AnyTransportHandler{p: p}}.OnDataMessage(livekit.DataPacket_RELIABLE, data)
+	}
+
+	p.SetMigrateState(types.MigrateStateSync)
+	p.SetMigrateState(types.MigrateStateComplete)
+
+	// Shorten the expiry timer to avoid sleeping for the full migrationWaitContinuousMsgDuration
+	shortDuration := 40 * time.Millisecond
+	cache := NewMigrationDataCache(lastSeq, time.Now().Add(shortDuration))
+	p.reliableDataInfo.migrateInPubDataCache.Store(cache)
+	p.startMigrationDataCacheTimer(cache, shortDuration)
+
+	// 13 arrives first, then 11 closes the first gap (11 forwarded, 13 stays buffered behind missing 12)
+	send(lastSeq + 3)
+	send(lastSeq + 1)
+
+	require.Len(t, received, 1)
+	require.EqualValues(t, lastSeq+1, <-received)
+
+	// Without any further sends, 13 must be flushed automatically once the deadline expires
+	require.Eventually(t, func() bool {
+		return len(received) == 1
+	}, time.Second, 10*time.Millisecond)
+	require.EqualValues(t, lastSeq+3, <-received)
+}

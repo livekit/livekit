@@ -172,7 +172,9 @@ type reliableDataInfo struct {
 	lastPubReliableSeq            atomic.Uint32
 	stopReliableByMigrateOut      atomic.Bool
 	canWriteReliable              bool
+	migrateInPubDataLock          sync.Mutex
 	migrateInPubDataCache         atomic.Pointer[MigrationDataCache]
+	migrateInPubDataTimer         atomic.Pointer[time.Timer]
 }
 
 // ---------------------------------------------------------------
@@ -1696,6 +1698,7 @@ func (p *ParticipantImpl) Close(sendLeave bool, reason types.ParticipantCloseRea
 	p.closeReason.Store(reason)
 	p.clearDisconnectTimer()
 	p.clearMigrationTimer()
+	p.clearMigrationDataCacheTimer()
 
 	if sendLeave {
 		p.sendLeaveRequest(
@@ -1930,7 +1933,9 @@ func (p *ParticipantImpl) SetMigrateState(s types.MigrateState) {
 			p.params.Logger.Infow("migration complete")
 
 			if p.params.LastPubReliableSeq > 0 {
-				p.reliableDataInfo.migrateInPubDataCache.Store(NewMigrationDataCache(p.params.LastPubReliableSeq, time.Now().Add(migrationWaitContinuousMsgDuration)))
+				cache := NewMigrationDataCache(p.params.LastPubReliableSeq, time.Now().Add(migrationWaitContinuousMsgDuration))
+				p.reliableDataInfo.migrateInPubDataCache.Store(cache)
+				p.startMigrationDataCacheTimer(cache, migrationWaitContinuousMsgDuration)
 			}
 		}
 		p.migrationCompleteFuse.Break()
@@ -2698,6 +2703,55 @@ func (p *ParticipantImpl) waitForMigrationComplete() {
 	}
 }
 
+func (p *ParticipantImpl) startMigrationDataCacheTimer(cache *MigrationDataCache, d time.Duration) {
+	p.clearMigrationDataCacheTimer()
+	timer := time.AfterFunc(d, func() {
+		p.reliableDataInfo.migrateInPubDataLock.Lock()
+		defer p.reliableDataInfo.migrateInPubDataLock.Unlock()
+
+		if p.IsDisconnected() {
+			return
+		}
+		if !p.reliableDataInfo.migrateInPubDataCache.CompareAndSwap(cache, nil) {
+			return
+		}
+		cache.Expire()
+		p.flushTimedOutMigrationCache(cache)
+	})
+	if old := p.reliableDataInfo.migrateInPubDataTimer.Swap(timer); old != nil {
+		old.Stop()
+	}
+}
+
+func (p *ParticipantImpl) clearMigrationDataCacheTimer() {
+	if old := p.reliableDataInfo.migrateInPubDataTimer.Swap(nil); old != nil {
+		old.Stop()
+	}
+}
+
+func (p *ParticipantImpl) flushTimedOutMigrationCache(migrationCache *MigrationDataCache) {
+	cachedSize := migrationCache.Size()
+	cachedMsgs := migrationCache.Drain()
+	if len(cachedMsgs) == 0 {
+		p.pubLogger.Warnw(
+			"migration data cache timed out, no cached messages received", nil,
+			"lastPubReliableSeq", p.params.LastPubReliableSeq,
+		)
+	} else {
+		p.pubLogger.Warnw(
+			"migration data cache timed out, handling cached messages", nil,
+			"cachedFirstSeq", cachedMsgs[0].Sequence,
+			"cachedLastSeq", cachedMsgs[len(cachedMsgs)-1].Sequence,
+			"cachedNum", len(cachedMsgs),
+			"cachedSize", cachedSize,
+			"lastPubReliableSeq", p.params.LastPubReliableSeq,
+		)
+	}
+	for _, cachedDp := range cachedMsgs {
+		p.handleReceivedDataMessage(livekit.DataPacket_RELIABLE, cachedDp)
+	}
+}
+
 func (p *ParticipantImpl) onReceivedDataMessage(kind livekit.DataPacket_Kind, data []byte) {
 	if p.IsDisconnected() || !p.CanPublishData() {
 		return
@@ -2713,43 +2767,39 @@ func (p *ParticipantImpl) onReceivedDataMessage(kind livekit.DataPacket_Kind, da
 
 	dp.ParticipantSid = string(p.ID())
 	if kind == livekit.DataPacket_RELIABLE && dp.Sequence > 0 {
+		p.reliableDataInfo.migrateInPubDataLock.Lock()
+		defer p.reliableDataInfo.migrateInPubDataLock.Unlock()
+
 		if p.reliableDataInfo.stopReliableByMigrateOut.Load() {
 			return
 		}
 
 		if migrationCache := p.reliableDataInfo.migrateInPubDataCache.Load(); migrationCache != nil {
-			switch migrationCache.Add(dp, len(data)) {
+			state, readyMsgs := migrationCache.Add(dp, len(data))
+			switch state {
 			case MigrationDataCacheStateWaiting:
-				// waiting for the reliable sequence to continue from last node
+				// forward any contiguous prefix unlocked while keeping packets past later gaps buffered
+				for _, readyDp := range readyMsgs {
+					p.handleReceivedDataMessage(kind, readyDp)
+				}
 				return
 
 			case MigrationDataCacheStateTimeout:
-				p.reliableDataInfo.migrateInPubDataCache.Store(nil)
-				// waiting time out, handle all cached messages
-				cachedMsgs := migrationCache.Get()
-				if len(cachedMsgs) == 0 {
-					p.pubLogger.Warnw(
-						"migration data cache timed out, no cached messages received", nil,
-						"lastPubReliableSeq", p.params.LastPubReliableSeq,
-					)
-				} else {
-					p.pubLogger.Warnw(
-						"migration data cache timed out, handling cached messages", nil,
-						"cachedFirstSeq", cachedMsgs[0].Sequence,
-						"cachedLastSeq", cachedMsgs[len(cachedMsgs)-1].Sequence,
-						"cachedNum", len(cachedMsgs),
-						"cachedSize", migrationCache.Size(),
-						"lastPubReliableSeq", p.params.LastPubReliableSeq,
-					)
+				if p.reliableDataInfo.migrateInPubDataCache.CompareAndSwap(migrationCache, nil) {
+					p.clearMigrationDataCacheTimer()
 				}
-				for _, cachedDp := range cachedMsgs {
-					p.handleReceivedDataMessage(kind, cachedDp)
-				}
+				p.flushTimedOutMigrationCache(migrationCache)
 				return
 
 			case MigrationDataCacheStateDone:
-				// see the continuous message, drop the cache
-				p.reliableDataInfo.migrateInPubDataCache.Store(nil)
+				// all buffered gaps are closed, drop the cache and forward the contiguous sequence
+				if p.reliableDataInfo.migrateInPubDataCache.CompareAndSwap(migrationCache, nil) {
+					p.clearMigrationDataCacheTimer()
+				}
+				for _, readyDp := range readyMsgs {
+					p.handleReceivedDataMessage(kind, readyDp)
+				}
+				return
 			}
 		}
 	}
