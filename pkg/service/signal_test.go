@@ -194,6 +194,57 @@ func TestSignal(t *testing.T) {
 		}
 		require.True(t, reqSink.IsClosed())
 	})
+
+	t.Run("responses are delivered after the session stops reading requests", func(t *testing.T) {
+		bus := psrpc.NewLocalMessageBus()
+
+		resMessageIn := &livekit.SignalResponse{
+			Message: &livekit.SignalResponse_Leave{Leave: &livekit.LeaveRequest{}},
+		}
+
+		client, err := routing.NewSignalClient(livekit.NodeID("node0"), bus, cfg)
+		require.NoError(t, err)
+
+		sinks := make(chan routing.MessageSink, 1)
+		handler := &servicefakes.FakeSessionHandler{
+			LoggerStub: func(context.Context) logger.Logger { return logger.GetLogger() },
+			HandleSessionStub: func(
+				ctx context.Context,
+				pi routing.ParticipantInit,
+				connectionID livekit.ConnectionID,
+				requestSource routing.MessageSource,
+				responseSink routing.MessageSink,
+			) error {
+				requestSource.Close()
+				sinks <- responseSink
+				return nil
+			},
+		}
+		server, err := service.NewSignalServer(livekit.NodeID("node1"), "region", bus, cfg, handler)
+		require.NoError(t, err)
+		t.Cleanup(server.Stop)
+		require.NoError(t, server.Start())
+
+		_, reqSink, resSource, err := client.StartParticipantSignal(
+			context.Background(),
+			livekit.RoomName("room1"),
+			routing.ParticipantInit{},
+			livekit.NodeID("node1"),
+		)
+		require.NoError(t, err)
+
+		responseSink := <-sinks
+		require.NoError(t, reqSink.WriteMessage(&livekit.SignalRequest{
+			Message: &livekit.SignalRequest_Ping{Ping: 123},
+		}))
+		require.Never(t, responseSink.IsClosed, 200*time.Millisecond, 10*time.Millisecond)
+
+		require.NoError(t, responseSink.WriteMessage(resMessageIn))
+		responseSink.Close()
+
+		resMessageOut := <-resSource.ReadChan()
+		require.True(t, proto.Equal(resMessageIn, resMessageOut), "res message should match %s %s", protojson.Format(resMessageIn), protojson.Format(resMessageOut))
+	})
 }
 
 func TestSignalStartSessionAckOrdering(t *testing.T) {

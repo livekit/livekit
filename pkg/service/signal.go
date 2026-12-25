@@ -183,7 +183,7 @@ func (r *signalService) RelaySignal(stream psrpc.ServerStream[*rpc.RelaySignalRe
 		l.Debugw("signal stream closed", "error", err)
 
 		reqChan.Close()
-		if err != nil {
+		if err != nil && !errors.Is(err, routing.ErrChannelClosed) {
 			// nothing reads requests anymore, close the stream so that the client reconnects
 			_ = stream.Close(err)
 		}
