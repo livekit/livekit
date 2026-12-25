@@ -362,7 +362,9 @@ func (c *agentClient) getDispatcher(jobType livekit.JobType) *serverutils.Increm
 // lacksJobType reports whether discovery found workers of agentName, but none
 // for jobType. An agent it did not find may have no workers yet, so it does not
 // count. When a worker registered since the last discovery, it waits for the
-// next one before skipping a job, since that worker may take it.
+// next one before skipping a job, since that worker may take it. As before,
+// discovery reports job types per node and cannot tell a type the agent never
+// takes from one whose workers all left.
 func (c *agentClient) lacksJobType(ctx context.Context, agentName string, jobType livekit.JobType) bool {
 	c.getDispatcher(jobType) // starts a discovery when the cache is stale
 

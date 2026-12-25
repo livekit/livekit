@@ -13,7 +13,11 @@ import (
 	"go.uber.org/atomic"
 
 	"github.com/livekit/livekit-server/pkg/agent"
+	"github.com/livekit/livekit-server/pkg/agent/endpoint"
 	"github.com/livekit/livekit-server/pkg/agent/testutils"
+	"github.com/livekit/livekit-server/pkg/config"
+	"github.com/livekit/livekit-server/pkg/routing"
+	"github.com/livekit/livekit-server/pkg/service"
 	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/rpc"
@@ -1106,4 +1110,50 @@ func TestLaunchJobWaitsForAgentMissingFromDiscovery(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the job of an agent missing from discovery was dropped")
 	}
+}
+
+func TestJobRequestOffersReadyWorkerAfterQueueTimeout(t *testing.T) {
+	// The job queue timeout ends the wait for a worker, but a worker that is
+	// ready still gets the job while the request leaves time for the offer.
+	const agentName = "fallback_agent"
+	bus := psrpc.NewLocalMessageBus()
+	localNode, _ := routing.NewLocalNode(nil)
+	handler := must.Get(service.NewAgentHandler(
+		&config.Config{Region: "test", Agents: agent.Config{TargetLoad: agent.DefaultTargetLoad, JobQueueTimeout: time.Second}},
+		localNode, bus, auth.NewSimpleKeyProvider("test", "verysecretsecret"), endpoint.NewRegistry(), service.NewEndpointScopes(),
+	))
+	server := testutils.NewTestServerWithService(handler)
+	t.Cleanup(server.Close)
+	client := must.Get(rpc.NewAgentInternalClient(bus))
+
+	// The first worker declines after the queue timeout. While it thinks, a
+	// second worker that accepts comes online.
+	var once sync.Once
+	var fallback *testutils.AgentWorker
+	registered := make(chan struct{})
+	slow := server.SimulateAgentWorker(testutils.WithJobAvailabilityHandler(func(r testutils.AgentJobRequest) {
+		once.Do(func() {
+			fallback = server.SimulateAgentWorker()
+			fallback.Register(agentName, livekit.JobType_JT_ROOM)
+			close(registered)
+		})
+		time.Sleep(1200 * time.Millisecond)
+		r.Reject()
+	}))
+	slow.Register(agentName, livekit.JobType_JT_ROOM)
+
+	var resp *rpc.JobRequestResponse
+	var err error
+	require.Eventually(t, func() bool {
+		job := &livekit.Job{Id: guid.New(guid.AgentJobPrefix), Type: livekit.JobType_JT_ROOM, Room: &livekit.Room{}, AgentName: agentName}
+		// what the client sends with a 1 s job queue timeout
+		resp, err = client.JobRequest(context.Background(), agentName, agent.RoomAgentTopic, job, psrpc.WithRequestTimeout(13*time.Second))
+		code, _ := psrpc.GetErrorCode(err)
+		return code != psrpc.Unavailable && code != psrpc.NotFound
+	}, 10*time.Second, 50*time.Millisecond)
+	<-registered
+
+	require.NoError(t, err)
+	require.Equal(t, livekit.JobStatus_JS_RUNNING, resp.State.Status)
+	require.Eventually(t, func() bool { return len(fallback.Jobs()) == 1 }, time.Second, 10*time.Millisecond, "the ready worker should have taken the job")
 }

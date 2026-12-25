@@ -430,15 +430,19 @@ func (h *AgentHandler) JobRequest(ctx context.Context, job *livekit.Job) (*rpc.J
 
 	key := workerKey{job.AgentName, job.Namespace, job.Type, job.Deployment}
 
-	// Stop waiting early enough that the last offer still completes and the
-	// ResourceExhausted answer reaches the caller before its request expires.
-	// A request that expires instead returns DeadlineExceeded, which the caller
-	// cannot retry because it does not prove that no worker took the job.
-	waitUntil := time.Now().Add(h.jobQueueTimeout)
+	// An offer must start early enough to complete, and the ResourceExhausted
+	// answer reach the caller, before the request expires. A request that
+	// expires instead returns DeadlineExceeded, which the caller cannot retry
+	// because it does not prove that no worker took the job. Waiting for a
+	// worker also ends with the job queue timeout, but a worker that is ready
+	// is offered the job for as long as an offer fits.
+	var offerUntil time.Time
 	if d, ok := ctx.Deadline(); ok {
-		if latest := d.Add(-agent.AssignJobTimeout - time.Second); latest.Before(waitUntil) {
-			waitUntil = latest
-		}
+		offerUntil = d.Add(-agent.AssignJobTimeout - time.Second)
+	}
+	waitUntil := time.Now().Add(h.jobQueueTimeout)
+	if !offerUntil.IsZero() && offerUntil.Before(waitUntil) {
+		waitUntil = offerUntil
 	}
 	// A request too short to wait at all behaves as before: it offers the job
 	// to each available worker once and fails if none takes it.
@@ -496,7 +500,7 @@ func (h *AgentHandler) JobRequest(ctx context.Context, job *livekit.Job) (*rpc.J
 
 		// An offer that starts this late could outlive the request, for example
 		// after a wait or after several slow declines.
-		if canWait && !time.Now().Before(waitUntil) {
+		if canWait && !offerUntil.IsZero() && !time.Now().Before(offerUntil) {
 			if queued {
 				waitMs := float64(time.Since(queueStart).Milliseconds())
 				promutil.AgentJobQueueResolved(job.AgentName, "timeout", waitMs)
