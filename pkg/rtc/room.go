@@ -145,6 +145,9 @@ type Room struct {
 	publisherUpdatesFlushQueued bool
 
 	closed chan struct{}
+	// agentCtx ends when the room closes
+	agentCtx     context.Context
+	cancelAgents context.CancelFunc
 
 	trailer []byte
 
@@ -175,6 +178,10 @@ type agentDispatch struct {
 	*livekit.AgentDispatch
 	lock    sync.Mutex
 	pending map[chan struct{}]struct{}
+	// ctx ends when the dispatch is deleted or replaced, or the room closes, so
+	// that its jobs stop waiting for a worker.
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 type agentJob struct {
@@ -186,10 +193,13 @@ type agentJob struct {
 // This provides utilities attached the agent dispatch to ensure that all pending jobs are created
 // before terminating jobs attached to an agent dispatch. This avoids a race that could cause some pending jobs
 // to not be terminated when a dispatch is deleted.
-func newAgentDispatch(ad *livekit.AgentDispatch) *agentDispatch {
+func newAgentDispatch(parent context.Context, ad *livekit.AgentDispatch) *agentDispatch {
+	ctx, cancel := context.WithCancel(parent)
 	return &agentDispatch{
 		AgentDispatch: ad,
 		pending:       make(map[chan struct{}]struct{}),
+		ctx:           ctx,
+		cancel:        cancel,
 	}
 }
 
@@ -310,6 +320,7 @@ func NewRoom(
 			MaxSize: dataMessageCacheSize,
 		}),
 	}
+	r.agentCtx, r.cancelAgents = context.WithCancel(context.Background())
 	r.trackManager = NewRoomTrackManager(r.logger)
 	r.localParticipantListener = &localParticipantListener{room: r}
 	r.participantTelemetryListener = &participantTelemetryListener{room: r}
@@ -834,6 +845,7 @@ func (r *Room) Close(reason types.RoomCloseReason) {
 	}
 	close(r.closed)
 	r.lock.Unlock()
+	r.cancelAgents()
 
 	r.logger.Infow("closing room", "reason", reason)
 	participantCloseReason := reason.ToParticipantCloseReason()
@@ -931,6 +943,7 @@ func (r *Room) DeleteAgentDispatch(dispatchID string) (*livekit.AgentDispatch, e
 
 	delete(r.agentDispatches, dispatchID)
 	r.lock.Unlock()
+	ad.cancel()
 
 	if r.agentStore != nil {
 		if err := r.agentStore.DeleteAgentDispatch(context.Background(), ad.AgentDispatch); err != nil {
@@ -1903,7 +1916,7 @@ func (r *Room) launchRoomAgents(ads []*agentDispatch) {
 		done := ad.jobsLaunching()
 
 		go func() {
-			inc := r.agentClient.LaunchJob(context.Background(), &agent.JobRequest{
+			inc := r.agentClient.LaunchJob(ad.ctx, &agent.JobRequest{
 				JobType:              livekit.JobType_JT_ROOM,
 				Room:                 r.ToProto(),
 				Metadata:             ad.Metadata,
@@ -1929,7 +1942,20 @@ func (r *Room) launchTargetAgents(ads []*agentDispatch, p types.Participant, job
 		done := ad.jobsLaunching()
 
 		go func() {
-			inc := r.agentClient.LaunchJob(context.Background(), &agent.JobRequest{
+			// the job is not needed anymore once its participant leaves
+			ctx, cancel := context.WithCancel(ad.ctx)
+			defer cancel()
+			if lp, ok := p.(interface{ CloseDone() <-chan struct{} }); ok {
+				go func() {
+					select {
+					case <-lp.CloseDone():
+						cancel()
+					case <-ctx.Done():
+					}
+				}()
+			}
+
+			inc := r.agentClient.LaunchJob(ctx, &agent.JobRequest{
 				JobType:              jobType,
 				Room:                 r.ToProto(),
 				Participant:          p.ToProto(),
@@ -1983,7 +2009,13 @@ func (r *Room) createAgentDispatch(dispatch *livekit.AgentDispatch) (*agentDispa
 	dispatch.State = &livekit.AgentDispatchState{
 		CreatedAt: time.Now().UnixNano(),
 	}
-	ad := newAgentDispatch(dispatch)
+	ad := newAgentDispatch(r.agentCtx, dispatch)
+	added := false
+	defer func() {
+		if !added {
+			ad.cancel()
+		}
+	}()
 
 	// agentDispatchMu keeps creates and deletes from changing the map until this create ends,
 	// so atLimit stays true. Whether a dispatch is finished can still change.
@@ -2019,8 +2051,16 @@ func (r *Room) createAgentDispatch(dispatch *livekit.AgentDispatch) (*agentDispa
 		}
 		delete(r.agentDispatches, evicted.Id)
 	}
+	old := r.agentDispatches[ad.Id]
 	r.agentDispatches[ad.Id] = ad
+	added = true
 	r.lock.Unlock()
+	if evicted != nil {
+		evicted.cancel()
+	}
+	if old != nil {
+		old.cancel()
+	}
 
 	if evicted != nil && r.agentStore != nil {
 		if err := r.agentStore.DeleteAgentDispatch(context.Background(), evicted.AgentDispatch); err != nil {

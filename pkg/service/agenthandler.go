@@ -17,6 +17,7 @@ package service
 import (
 	"context"
 	"errors"
+	"maps"
 	"math/rand"
 	"slices"
 	"sort"
@@ -37,6 +38,7 @@ import (
 	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/routing"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
+	promutil "github.com/livekit/livekit-server/pkg/telemetry/prometheus"
 	"github.com/livekit/livekit-server/version"
 )
 
@@ -94,6 +96,9 @@ type AgentHandler struct {
 	endpointScopes   *EndpointScopes
 	endpointsConfig  agent.EndpointsConfig
 
+	workerNotify    chan struct{}
+	jobQueueTimeout time.Duration
+
 	namespaceWorkers    map[workerKey][]*agent.Worker
 	roomKeyCount        int
 	publisherKeyCount   int
@@ -123,6 +128,11 @@ func NewAgentHandler(
 	registry *endpoint.Registry,
 	scopes *EndpointScopes,
 ) (*AgentHandler, error) {
+	jobQueueTimeout := conf.Agents.JobQueueTimeout
+	if jobQueueTimeout == 0 {
+		jobQueueTimeout = agent.DefaultJobQueueTimeout
+	}
+
 	h := &AgentHandler{
 		logger:           logger.GetLogger().WithComponent("agents"),
 		workers:          make(map[string]*agent.Worker),
@@ -138,6 +148,7 @@ func NewAgentHandler(
 		},
 		keyProvider:      keyProvider,
 		targetLoad:       conf.Agents.TargetLoad,
+		jobQueueTimeout:  jobQueueTimeout,
 		roomTopic:        agent.RoomAgentTopic,
 		publisherTopic:   agent.PublisherAgentTopic,
 		participantTopic: agent.ParticipantAgentTopic,
@@ -256,6 +267,18 @@ func (h *AgentHandler) registerEndpoints(w *agent.Worker, sess endpoint.Session)
 	}
 }
 
+// notifyWorkerAvailable wakes every JobRequest waiting for a worker. Waiters
+// hold the current channel, created on first use; it is closed and dropped.
+func (h *AgentHandler) notifyWorkerAvailable() {
+	h.mu.Lock()
+	ch := h.workerNotify
+	h.workerNotify = nil
+	h.mu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
+}
+
 func (h *AgentHandler) registerWorker(w *agent.Worker) {
 	h.mu.Lock()
 
@@ -319,6 +342,9 @@ func (h *AgentHandler) registerWorker(w *agent.Worker) {
 			w.Logger().Errorw("failed to publish worker registered", err, "namespace", w.Namespace, "jobType", w.JobType, "agentName", w.AgentName)
 		}
 	}
+
+	// Wake any JobRequest goroutines waiting for a worker.
+	h.notifyWorkerAvailable()
 }
 
 func (h *AgentHandler) deregisterWorker(w *agent.Worker) {
@@ -403,12 +429,84 @@ func (h *AgentHandler) JobRequest(ctx context.Context, job *livekit.Job) (*rpc.J
 	}
 
 	key := workerKey{job.AgentName, job.Namespace, job.Type, job.Deployment}
+
+	// An offer must start early enough to complete, and the ResourceExhausted
+	// answer reach the caller, before the request expires. A request that
+	// expires instead returns DeadlineExceeded, which the caller cannot retry
+	// because it does not prove that no worker took the job. Waiting for a
+	// worker also ends with the job queue timeout, but a worker that is ready
+	// is offered the job for as long as an offer fits.
+	var offerUntil time.Time
+	if d, ok := ctx.Deadline(); ok {
+		offerUntil = d.Add(-agent.AssignJobTimeout - time.Second)
+	}
+	waitUntil := time.Now().Add(h.jobQueueTimeout)
+	if !offerUntil.IsZero() && offerUntil.Before(waitUntil) {
+		waitUntil = offerUntil
+	}
+	// A request too short to wait at all behaves as before: it offers the job
+	// to each available worker once and fails if none takes it.
+	canWait := time.Now().Before(waitUntil)
+	deadline := time.NewTimer(time.Until(waitUntil))
+	defer deadline.Stop()
+
+	queueStart := time.Now()
+	queued := false
 	attempted := make(map[*agent.Worker]struct{})
+	declined := make(map[*agent.Worker]struct{})
 	for {
+		// Take the channel before looking for a worker, so that a worker that
+		// frees up in between still wakes this request.
+		h.mu.Lock()
+		if h.workerNotify == nil {
+			h.workerNotify = make(chan struct{})
+		}
+		notify := h.workerNotify
+		h.mu.Unlock()
+
 		selected, err := h.selectWorkerWeightedByLoad(key, attempted)
 		if err != nil {
-			logger.Warnw("no worker available to handle job", err)
-			return nil, psrpc.NewError(psrpc.ResourceExhausted, err)
+			if !time.Now().Before(waitUntil) {
+				if queued {
+					waitMs := float64(time.Since(queueStart).Milliseconds())
+					promutil.AgentJobQueueResolved(job.AgentName, "timeout", waitMs)
+				}
+				logger.Infow("no worker available, no time left to wait", "error", err)
+				return nil, psrpc.NewError(psrpc.ResourceExhausted, err)
+			}
+			if !queued {
+				queued = true
+				promutil.AgentJobQueued(job.AgentName)
+				logger.Infow("no worker available, waiting for worker registration or capacity", "error", err)
+			}
+			select {
+			case <-ctx.Done():
+				waitMs := float64(time.Since(queueStart).Milliseconds())
+				promutil.AgentJobQueueResolved(job.AgentName, "cancelled", waitMs)
+				logger.Infow("job request cancelled while waiting for worker", "error", err)
+				return nil, psrpc.NewError(psrpc.ResourceExhausted, err)
+			case <-deadline.C:
+				waitMs := float64(time.Since(queueStart).Milliseconds())
+				promutil.AgentJobQueueResolved(job.AgentName, "timeout", waitMs)
+				logger.Infow("job request timed out waiting for worker", "error", err)
+				return nil, psrpc.NewError(psrpc.ResourceExhausted, err)
+			case <-notify:
+				// A worker registered or capacity freed up. Offer the job again,
+				// except to workers that declined it.
+				attempted = maps.Clone(declined)
+				continue
+			}
+		}
+
+		// An offer that starts this late could outlive the request, for example
+		// after a wait or after several slow declines.
+		if canWait && !offerUntil.IsZero() && !time.Now().Before(offerUntil) {
+			if queued {
+				waitMs := float64(time.Since(queueStart).Milliseconds())
+				promutil.AgentJobQueueResolved(job.AgentName, "timeout", waitMs)
+			}
+			logger.Infow("worker available too late to offer the job before the request expires")
+			return nil, psrpc.NewErrorf(psrpc.ResourceExhausted, "no time left to offer the job")
 		}
 
 		logger := logger.WithValues("workerID", selected.ID)
@@ -433,13 +531,24 @@ func (h *AgentHandler) JobRequest(ctx context.Context, job *livekit.Job) (*rpc.J
 			h.mu.Unlock()
 			fallthrough
 		case livekit.JobStatus_JS_SUCCESS:
+			if queued {
+				waitMs := float64(time.Since(queueStart).Milliseconds())
+				promutil.AgentJobQueueResolved(job.AgentName, "assigned", waitMs)
+			}
 			return &rpc.JobRequestResponse{
 				State: state,
 			}, nil
 		default:
+			if errors.Is(err, agent.ErrWorkerNotAvailable) {
+				declined[selected] = struct{}{}
+			}
 			retry := utils.ErrorIsOneOf(err, agent.ErrWorkerNotAvailable, agent.ErrWorkerClosed)
 			logger.Warnw("failed to assign job to worker", err, "retry", retry)
 			if !retry {
+				if queued {
+					waitMs := float64(time.Since(queueStart).Milliseconds())
+					promutil.AgentJobQueueResolved(job.AgentName, "failed", waitMs)
+				}
 				return nil, err
 			}
 		}
@@ -451,17 +560,36 @@ func (h *AgentHandler) JobRequestAffinity(ctx context.Context, job *livekit.Job)
 	defer h.mu.Unlock()
 
 	var affinity float32
+	var hasEligibleWorkers bool
+	var hasWorkers bool
 	for _, w := range h.workers {
 		if w.AgentName != job.AgentName || w.Namespace != job.Namespace || w.JobType != job.Type || w.Deployment != job.Deployment {
 			continue
 		}
+		hasWorkers = true
 
-		if w.Status() == livekit.WorkerStatus_WS_AVAILABLE {
+		// Use the same eligibility predicate as selectWorkerWeightedByLoad:
+		// AVAILABLE status and load < 1.0. This guarantees that any node
+		// capable of selecting a worker scores strictly above the full-node
+		// fallback, regardless of how close to targetLoad the worker is.
+		if w.Status() == livekit.WorkerStatus_WS_AVAILABLE && w.Load() < 1.0 {
+			hasEligibleWorkers = true
 			affinity += max(0, h.targetLoad-w.Load())
 		}
 	}
 
-	return affinity
+	if hasEligibleWorkers {
+		// The offset keeps a node with a selectable worker above a full node,
+		// even when that worker is right at the target load.
+		return affinity + 1e-5
+	}
+	if hasWorkers {
+		// Workers exist but all are at capacity. Return a small positive
+		// value so psrpc still routes here, letting JobRequest wait.
+		return 1e-6
+	}
+
+	return 0
 }
 
 func (h *AgentHandler) JobTerminate(ctx context.Context, req *rpc.JobTerminateRequest) (*rpc.JobTerminateResponse, error) {
@@ -586,6 +714,22 @@ func (w *agentHandlerWorker) HandleUpdateJob(update *livekit.UpdateJobStatus) er
 			w.h.deregisterJob(livekit.JobID(update.JobId))
 		}
 		w.h.mu.Unlock()
+
+		// A job ended — the worker likely has freed capacity.
+		w.h.notifyWorkerAvailable()
+	}
+	return nil
+}
+
+func (w *agentHandlerWorker) HandleUpdateWorker(update *livekit.UpdateWorkerStatus) error {
+	if err := w.Worker.HandleUpdateWorker(update); err != nil {
+		return err
+	}
+
+	// Wake waiters whenever a worker reports AVAILABLE, as its load may have
+	// dropped. Waiters offer the job again to every worker that did not decline it.
+	if w.Worker.Status() == livekit.WorkerStatus_WS_AVAILABLE {
+		w.h.notifyWorkerAvailable()
 	}
 	return nil
 }

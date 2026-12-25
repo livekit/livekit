@@ -4,10 +4,15 @@ import "time"
 
 const DefaultTargetLoad = 0.7
 
+// DefaultJobQueueTimeout is how long a job waits for a worker, while workers
+// start or are at full capacity. A negative job_queue_timeout turns waiting off.
+const DefaultJobQueueTimeout = 2 * time.Minute
+
 type Config struct {
-	EnableUserDataRecording bool    `yaml:"enable_user_data_recording"`
-	EnableUserDataRedaction bool    `yaml:"enable_user_data_redaction"`
-	TargetLoad              float32 `yaml:"target_load,omitempty"`
+	EnableUserDataRecording bool          `yaml:"enable_user_data_recording"`
+	EnableUserDataRedaction bool          `yaml:"enable_user_data_redaction"`
+	TargetLoad              float32       `yaml:"target_load,omitempty"`
+	JobQueueTimeout         time.Duration `yaml:"job_queue_timeout,omitempty"`
 
 	// agent HTTP endpoints data plane; zero values take the endpoint package
 	// defaults
