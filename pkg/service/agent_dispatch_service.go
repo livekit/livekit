@@ -88,6 +88,13 @@ func (ag *AgentDispatchService) CreateDispatch(ctx context.Context, req *livekit
 	if err := agent.ValidateThreadSessionChannel(req.GetThreadSessionChannel()); err != nil {
 		return nil, twirp.InvalidArgumentError("thread_session_channel", err.Error())
 	}
+	// Dropping these silently would run the agent with no thread.
+	if req.GetThreadKey() != "" {
+		return nil, twirp.NewError(twirp.Unimplemented, "thread_key is supported only on LiveKit Cloud")
+	}
+	if req.GetThreadTtl() != nil {
+		return nil, twirp.NewError(twirp.Unimplemented, "thread_ttl is supported only on LiveKit Cloud")
+	}
 
 	if ag.roomAllocator.AutoCreateEnabled(ctx) {
 		err := ag.roomAllocator.SelectRoomNode(ctx, livekit.RoomName(req.Room), "")
