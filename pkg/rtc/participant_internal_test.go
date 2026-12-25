@@ -3051,3 +3051,45 @@ func TestMigrationDataCacheDrainOnDone(t *testing.T) {
 	require.EqualValues(t, lastSeq+2, <-received)
 	require.EqualValues(t, lastSeq+3, <-received)
 }
+
+func TestMigrationDataCacheMultipleGaps(t *testing.T) {
+	const lastSeq = 10
+
+	p := newParticipantForTestWithOpts("test", &participantOpts{
+		permissions: &livekit.ParticipantPermission{CanPublish: true, CanPublishData: true, CanSubscribe: true},
+		migration:   true,
+	})
+	defer p.Close(false, types.ParticipantCloseReasonNone, false)
+	p.params.LastPubReliableSeq = lastSeq
+
+	received := make(chan uint32, 4)
+	p.listener().(*typesfakes.FakeLocalParticipantListener).OnDataMessageCalls(
+		func(_ types.LocalParticipant, _ livekit.DataPacket_Kind, dp *livekit.DataPacket) {
+			received <- dp.Sequence
+		},
+	)
+	send := func(seq uint32) {
+		data, err := proto.Marshal(&livekit.DataPacket{
+			Sequence: seq,
+			Value:    &livekit.DataPacket_User{User: &livekit.UserPacket{Payload: []byte("data")}},
+		})
+		require.NoError(t, err)
+		PublisherTransportHandler{AnyTransportHandler{p: p}}.OnDataMessage(livekit.DataPacket_RELIABLE, data)
+	}
+
+	p.SetMigrateState(types.MigrateStateSync)
+	p.SetMigrateState(types.MigrateStateComplete)
+
+	// 13 arrives first (buffered), then 11 closes the first gap (11 forwarded, 13 stays buffered), then 12 closes the second gap (12 and 13 forwarded)
+	send(lastSeq + 3)
+	require.Empty(t, received)
+
+	send(lastSeq + 1)
+	require.Len(t, received, 1)
+	require.EqualValues(t, lastSeq+1, <-received)
+
+	send(lastSeq + 2)
+	require.Len(t, received, 2)
+	require.EqualValues(t, lastSeq+2, <-received)
+	require.EqualValues(t, lastSeq+3, <-received)
+}

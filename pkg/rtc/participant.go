@@ -2718,9 +2718,13 @@ func (p *ParticipantImpl) onReceivedDataMessage(kind livekit.DataPacket_Kind, da
 		}
 
 		if migrationCache := p.reliableDataInfo.migrateInPubDataCache.Load(); migrationCache != nil {
-			switch migrationCache.Add(dp, len(data)) {
+			state, readyMsgs := migrationCache.Add(dp, len(data))
+			switch state {
 			case MigrationDataCacheStateWaiting:
-				// waiting for the reliable sequence to continue from last node
+				// forward any contiguous prefix unlocked while keeping packets past later gaps buffered
+				for _, readyDp := range readyMsgs {
+					p.handleReceivedDataMessage(kind, readyDp)
+				}
 				return
 
 			case MigrationDataCacheStateTimeout:
@@ -2749,11 +2753,10 @@ func (p *ParticipantImpl) onReceivedDataMessage(kind livekit.DataPacket_Kind, da
 				return
 
 			case MigrationDataCacheStateDone:
-				// see the continuous message, drop the cache and drain cached messages in order
+				// all buffered gaps are closed, drop the cache and forward the contiguous sequence
 				p.reliableDataInfo.migrateInPubDataCache.Store(nil)
-				p.handleReceivedDataMessage(kind, dp)
-				for _, cachedDp := range migrationCache.Drain() {
-					p.handleReceivedDataMessage(kind, cachedDp)
+				for _, readyDp := range readyMsgs {
+					p.handleReceivedDataMessage(kind, readyDp)
 				}
 				return
 			}
