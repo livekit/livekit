@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"strconv"
@@ -29,6 +30,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	uatomic "go.uber.org/atomic"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/livekit/protocol/livekit"
@@ -1104,6 +1106,24 @@ func TestJobQueue(t *testing.T) {
 		require.Less(t, time.Since(start), 2500*time.Millisecond, "the worker was paused")
 	})
 
+	run(t, "a worker that reports an invalid load gets jobs if it is available", func(t *testing.T) {
+		available := livekit.WorkerStatus_WS_AVAILABLE
+		for _, load := range []float64{math.NaN(), math.Inf(-1), -1} {
+			qt := newQueueTest(t, agent.Config{})
+			w := newSlotWorker(qt.server, queueTestAgent, nil)
+			w.manual.Store(true)
+			w.reportManually(2, available)
+			w.SendUpdateWorker(&livekit.UpdateWorkerStatus{Status: &available, Load: float32(load)})
+			time.Sleep(100 * time.Millisecond)
+			qt.requireResult(true, qt.launch(ctx, queueTestAgent, "alone"))
+
+			other := newSlotWorker(qt.server, queueTestAgent, nil)
+			other.release()
+			time.Sleep(100 * time.Millisecond)
+			qt.requireResult(true, qt.launch(ctx, queueTestAgent, "with another worker"))
+		}
+	})
+
 	run(t, "a job fails at once if waiting is turned off", func(t *testing.T) {
 		qt := newQueueTest(t, agent.Config{JobQueueTimeout: -1})
 		w := newSlotWorker(qt.server, queueTestAgent, nil)
@@ -1256,6 +1276,97 @@ func TestJobQueueLongWait(t *testing.T) {
 		newSlotWorker(qt.server, queueTestAgent, nil).release()
 		qt.requireResult(true, res)
 		require.Less(t, time.Since(start), jobServerWait+5500*time.Millisecond)
+	})
+
+	run(t, "a worker that declines after the limit does not extend it", func(t *testing.T) {
+		for _, free := range []bool{true, false} {
+			qt := newQueueTest(t, agent.Config{JobQueueTimeout: 2 * time.Second})
+			slow := newSlotWorker(qt.server, queueTestAgent, func(r testutils.AgentJobRequest) bool {
+				time.Sleep(5 * time.Second)
+				r.Reject()
+				return true
+			})
+			slow.release()
+			time.Sleep(50 * time.Millisecond)
+			start := time.Now()
+			res := qt.launch(context.Background(), queueTestAgent, "job")
+			time.Sleep(time.Second)
+			other := newSlotWorker(qt.server, queueTestAgent, nil)
+			if free {
+				other.release()
+			}
+			qt.requireResult(free, res) // a free worker is still asked
+			require.Less(t, time.Since(start), 5500*time.Millisecond)
+			require.Len(t, slow.offers(), 1)
+		}
+	})
+
+	run(t, "a worker that does not answer until the limit is not the only one that is asked", func(t *testing.T) {
+		qt := newQueueTest(t, agent.Config{JobQueueTimeout: 5 * time.Second})
+		silent := newSlotWorker(qt.server, queueTestAgent, func(testutils.AgentJobRequest) bool { return true })
+		silent.release()
+		time.Sleep(50 * time.Millisecond)
+		res := qt.launch(context.Background(), queueTestAgent, "job")
+		time.Sleep(time.Second)
+		other := newSlotWorker(qt.server, queueTestAgent, nil)
+		other.release()
+		time.Sleep(jobAttempt)
+		qt.requireResult(true, res)
+		require.Equal(t, []string{"job"}, other.jobs())
+	})
+
+	// declineLate declines all jobs, "job" only after the limit
+	declineLate := func(r testutils.AgentJobRequest) bool {
+		go func() { // the worker answers other offers in the meantime
+			if r.Job.Room.Name == "job" {
+				time.Sleep(9 * time.Second)
+			}
+			r.Reject()
+		}()
+		return true
+	}
+
+	run(t, "a free worker is asked after the limit although another job waits", func(t *testing.T) {
+		qt := newQueueTest(t, agent.Config{JobQueueTimeout: 5 * time.Second})
+		newSlotWorker(qt.server, queueTestAgent, declineLate).release()
+		start := time.Now()
+		res := qt.launch(context.Background(), queueTestAgent, "job")
+		time.Sleep(time.Second)
+		free := newSlotWorker(qt.server, queueTestAgent, func(r testutils.AgentJobRequest) bool {
+			if r.Job.Room.Name == "job" {
+				return false
+			}
+			r.Reject()
+			return true
+		})
+		free.release()
+		time.Sleep(time.Until(start.Add(6 * time.Second)))
+		other := qt.launch(context.Background(), queueTestAgent, "other")
+		time.Sleep(6 * time.Second)
+		qt.requireResult(true, res)
+		require.Equal(t, []string{"job"}, free.jobs())
+		time.Sleep(jobAttempt)
+		qt.requireResult(false, other)
+	})
+
+	run(t, "a worker that did not answer before is asked after the limit", func(t *testing.T) {
+		qt := newQueueTest(t, agent.Config{JobQueueTimeout: 5 * time.Second})
+		silent := newSlotWorker(qt.server, queueTestAgent, func(r testutils.AgentJobRequest) bool {
+			return r.Job.Room.Name == "old"
+		})
+		silent.release()
+		time.Sleep(50 * time.Millisecond)
+		old := qt.launch(context.Background(), queueTestAgent, "old")
+		time.Sleep(jobAttempt)
+		qt.requireResult(false, old)
+		slow := newSlotWorker(qt.server, queueTestAgent, declineLate)
+		slow.release()
+		time.Sleep(50 * time.Millisecond)
+		res := qt.launch(context.Background(), queueTestAgent, "job")
+		time.Sleep(jobAttempt)
+		qt.requireResult(true, res)
+		require.Equal(t, []string{"job"}, slow.offers())
+		require.Equal(t, []string{"job"}, silent.jobs())
 	})
 
 	run(t, "is requested once more before the limit", func(t *testing.T) {
@@ -1431,6 +1542,39 @@ func TestJobQueueSlowOffer(t *testing.T) {
 		qt.requireResult(true, res)
 		require.Len(t, good.jobs(), 1)
 	})
+}
+
+// A worker that answers after the offer timed out may have been asked again by then.
+func TestJobQueueLateAnswer(t *testing.T) {
+	t.Parallel()
+	for _, accepts := range []bool{true, false} {
+		run(t, fmt.Sprintf("the job runs once, accepts=%v", accepts), func(t *testing.T) {
+			qt := newQueueTest(t, agent.Config{})
+			first := true
+			w := newSlotWorker(qt.server, queueTestAgent, func(r testutils.AgentJobRequest) bool {
+				if !first {
+					time.Sleep(time.Second) // the late answer is there before this one
+					return false
+				}
+				first = false
+				go func() {
+					time.Sleep(agent.AssignJobTimeout + 500*time.Millisecond)
+					if accepts {
+						r.Accept()
+					} else {
+						r.Reject()
+					}
+				}()
+				return true
+			})
+			w.release()
+			res := qt.launch(context.Background(), queueTestAgent, "job")
+			time.Sleep(agent.DefaultJobQueueTimeout)
+			qt.requireResult(true, res)
+			require.Len(t, w.jobs(), 1)
+			require.Greater(t, len(w.offers()), 1)
+		})
+	}
 }
 
 func TestJobQueueCancel(t *testing.T) {
@@ -1609,6 +1753,17 @@ func TestJobWaitState(t *testing.T) {
 		requireState(t, agent.JobFailed, states)
 	})
 
+	run(t, "a job does not wait if waiting is turned off", func(t *testing.T) {
+		qt := newQueueTest(t, agent.Config{JobQueueTimeout: -1})
+		w := newSlotWorker(qt.server, queueTestAgent, func(testutils.AgentJobRequest) bool {
+			time.Sleep(3 * time.Second)
+			return false
+		})
+		w.release()
+		time.Sleep(50 * time.Millisecond)
+		requireState(t, agent.JobAssigned, launch(qt, context.Background()))
+	})
+
 	run(t, "a job waits and is cancelled", func(t *testing.T) {
 		qt := newQueueTest(t, agent.Config{})
 		newSlotWorker(qt.server, queueTestAgent, nil)
@@ -1627,6 +1782,53 @@ func TestJobWaitState(t *testing.T) {
 		})
 		w.release()
 		requireState(t, agent.JobFailed, launch(qt, context.Background()))
+	})
+
+	run(t, "the client tells if the agent has no workers", func(t *testing.T) {
+		qt := newQueueTest(t, agent.Config{})
+		var noWorkers uatomic.Bool
+		req := &agent.JobRequest{
+			JobType:   livekit.JobType_JT_ROOM,
+			AgentName: queueTestAgent,
+			Room:      &livekit.Room{Name: "room"},
+			NoWorkers: &noWorkers,
+		}
+		qt.client.LaunchJob(context.Background(), req)
+		time.Sleep(3 * time.Second)
+		for range 100 { // also while the job is requested again
+			require.True(t, noWorkers.Load())
+			time.Sleep(100 * time.Millisecond)
+		}
+		w := newSlotWorker(qt.server, queueTestAgent, nil)
+		time.Sleep(15 * time.Second)
+		require.False(t, noWorkers.Load(), "the job waits on a server")
+		w.Close()
+		time.Sleep(20 * time.Second)
+		require.False(t, noWorkers.Load(), "the job has been waiting")
+
+		time.Sleep(agent.DefaultJobQueueTimeout)
+		qt.client.LaunchJob(context.Background(), req)
+		time.Sleep(3 * time.Second)
+		require.True(t, noWorkers.Load())
+		newSlotWorker(qt.server, queueTestAgent, nil).release()
+		time.Sleep(15 * time.Second)
+		require.False(t, noWorkers.Load(), "a worker took the job at once")
+	})
+
+	run(t, "an agent without a name is asked once for a type of job that it does not take", func(t *testing.T) {
+		qt := newQueueTest(t, agent.Config{})
+		newSlotWorker(qt.server, "", nil).release()
+		other := qt.server.SimulateAgentWorker()
+		other.SendRegister(&livekit.RegisterWorkerRequest{Type: livekit.JobType_JT_PARTICIPANT, AgentName: "other"})
+		time.Sleep(100 * time.Millisecond)
+		start := time.Now()
+		inc := qt.client.LaunchJob(context.Background(), &agent.JobRequest{
+			JobType:     livekit.JobType_JT_PARTICIPANT,
+			Room:        &livekit.Room{Name: "room"},
+			Participant: &livekit.ParticipantInfo{Identity: "p"},
+		})
+		inc.ForEach(func(*livekit.Job) { t.Error("got a worker") })
+		require.LessOrEqual(t, time.Since(start), agent.CheckEnabledTimeout)
 	})
 
 	run(t, "a job for an agent without workers does not wait", func(t *testing.T) {

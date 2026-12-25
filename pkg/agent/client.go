@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"go.uber.org/atomic"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	serverutils "github.com/livekit/livekit-server/pkg/utils"
@@ -69,6 +70,9 @@ type JobRequest struct {
 	// OnWait, if set, returns a function that is told how a new job proceeds. That
 	// function gets JobWaiting at most once, and one of the other states at the end.
 	OnWait func() func(JobWaitState)
+	// NoWorkers, if set, is true while the job of a named agent is requested again
+	// because no server has workers for it. The job has not been JobWaiting then.
+	NoWorkers *atomic.Bool
 }
 
 // JobWaitState tells if a job waits for a worker.
@@ -241,6 +245,11 @@ func (c *agentClient) dispatchJob(ctx context.Context, desc *JobRequest, topic, 
 		CreatedAt: time.Now().UnixNano(),
 	}
 
+	setNoWorkers := func(v bool) {
+		if desc.NoWorkers != nil {
+			desc.NoWorkers.Store(v)
+		}
+	}
 	report := func(JobWaitState) {}
 	if desc.OnWait != nil {
 		report = desc.OnWait()
@@ -251,6 +260,7 @@ func (c *agentClient) dispatchJob(ctx context.Context, desc *JobRequest, topic, 
 	setWaiting := func() {
 		if !waiting {
 			waiting = true
+			setNoWorkers(false)
 			report(JobWaiting)
 		}
 	}
@@ -259,6 +269,9 @@ func (c *agentClient) dispatchJob(ctx context.Context, desc *JobRequest, topic, 
 	for {
 		start := time.Now()
 		state, err := c.requestJob(ctx, topic, jobTypeTopic, job, deadline, setWaiting)
+		code, _ := psrpc.GetErrorCode(err)
+		noWorkers := code == psrpc.Unavailable && !waiting
+		setNoWorkers(noWorkers && desc.AgentName != "")
 		if err == nil {
 			if state.GetStatus() == livekit.JobStatus_JS_RUNNING {
 				result = JobAssigned
@@ -272,7 +285,9 @@ func (c *agentClient) dispatchJob(ctx context.Context, desc *JobRequest, topic, 
 			logger.Infow("job request cancelled", "jobID", job.Id, "jobType", desc.JobType, "agentName", desc.AgentName)
 			return
 		}
-		if deadline.IsZero() || !isRetriableJobError(err) {
+		// An agent without a name is only asked if there are workers in its namespace, but
+		// they may be for another agent or type of job. A named agent may just be starting.
+		if deadline.IsZero() || !isRetriableJobError(err) || noWorkers && desc.AgentName == "" {
 			logger.Infow("failed to send job request", "error", err, "jobID", job.Id, "jobType", desc.JobType, "agentName", desc.AgentName)
 			return
 		}
@@ -328,14 +343,16 @@ func (c *agentClient) requestJob(ctx context.Context, topic, jobTypeTopic string
 		ch <- result{resp, err}
 	}()
 
-	waiting := time.NewTimer(jobWaitingAfter)
-	defer waiting.Stop()
+	var waiting <-chan time.Time
+	if !deadline.IsZero() { // else jobs do not wait, a worker just takes long to answer
+		waiting = time.After(jobWaitingAfter)
+	}
 
 	for {
 		select {
 		case r := <-ch:
 			return r.resp.GetState(), r.err
-		case <-waiting.C:
+		case <-waiting:
 			onWaiting()
 			continue
 		case <-ctx.Done():
@@ -514,7 +531,8 @@ func isRetriableJobError(err error) bool {
 		psrpc.Unavailable, // no server subscribed to topic, or transport error
 		// The server went away or lost its last worker, or the response was lost. If a
 		// worker has the job, its server answers the next request with that. An older
-		// server does not, and may give the job to a second worker.
+		// server does not, and may give the job to a second worker. So does any server
+		// if the job has ended by then.
 		psrpc.DeadlineExceeded:
 		return true
 	default:

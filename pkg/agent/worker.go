@@ -781,6 +781,9 @@ func (w *Worker) HandleUpdateWorker(update *livekit.UpdateWorkerStatus) error {
 		w.Logger().Debugw("worker status changed", "status", w.status)
 	}
 	w.load = update.GetLoad()
+	if !(w.load >= 0) { // also if it is NaN
+		w.load = 0 // then only the status tells if the worker has a place
+	}
 	w.draining = update.GetDraining()
 
 	return nil
