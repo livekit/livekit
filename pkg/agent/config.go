@@ -4,10 +4,8 @@ import "time"
 
 const DefaultTargetLoad = 0.7
 
-// DefaultJobQueueTimeout is the maximum time a job request will wait for
-// an available worker before returning ResourceExhausted. This covers the
-// window where workers are scaling up (e.g. Kubernetes HPA/KEDA) or
-// temporarily at full capacity.
+// DefaultJobQueueTimeout is how long a job waits for a worker, while workers
+// start or are at full capacity. A negative job_queue_timeout turns waiting off.
 const DefaultJobQueueTimeout = 2 * time.Minute
 
 type Config struct {

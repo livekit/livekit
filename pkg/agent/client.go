@@ -20,7 +20,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gammazero/workerpool"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	serverutils "github.com/livekit/livekit-server/pkg/utils"
@@ -80,13 +79,16 @@ type agentClient struct {
 	roomNamespaces        *serverutils.IncrementalDispatcher[string] // deprecated
 	publisherNamespaces   *serverutils.IncrementalDispatcher[string] // deprecated
 	participantNamespaces *serverutils.IncrementalDispatcher[string] // deprecated
-	roomAgentNames        *serverutils.IncrementalDispatcher[string]
-	publisherAgentNames   *serverutils.IncrementalDispatcher[string]
-	participantAgentNames *serverutils.IncrementalDispatcher[string]
+
+	// agentNames holds the named agents with workers, by job type, from the last
+	// CheckEnabled that completed. namesCurrent is false from a worker
+	// registration until the next discovery completes.
+	agentNames    map[livekit.JobType]map[string]bool
+	namesCurrent  bool
+	discoveryGen  uint64
+	discoveryDone chan struct{}
 
 	enabledExpiresAt time.Time
-
-	workers *workerpool.WorkerPool
 
 	invalidateSub psrpc.Subscription[*emptypb.Empty]
 	subDone       chan struct{}
@@ -101,7 +103,6 @@ func NewAgentClient(bus psrpc.MessageBus, config Config) (Client, error) {
 	c := &agentClient{
 		client:  client,
 		config:  config,
-		workers: workerpool.New(50),
 		subDone: make(chan struct{}),
 	}
 
@@ -118,9 +119,8 @@ func NewAgentClient(bus psrpc.MessageBus, config Config) (Client, error) {
 			c.roomNamespaces = nil
 			c.publisherNamespaces = nil
 			c.participantNamespaces = nil
-			c.roomAgentNames = nil
-			c.publisherAgentNames = nil
-			c.participantAgentNames = nil
+			c.namesCurrent = false
+			c.discoveryGen++
 			c.mu.Unlock()
 		}
 
@@ -135,6 +135,11 @@ func NewAgentClient(bus psrpc.MessageBus, config Config) (Client, error) {
 // time for the client to retry against other nodes after cross-node capacity
 // changes or scale-from-zero recoveries.
 const maxJobAttemptTimeout = 30 * time.Second
+
+const (
+	minJobRetryBackoff = 2 * time.Second
+	maxJobRetryBackoff = 15 * time.Second
+)
 
 func (c *agentClient) LaunchJob(ctx context.Context, desc *JobRequest) *serverutils.IncrementalDispatcher[*livekit.Job] {
 	var wg sync.WaitGroup
@@ -151,6 +156,7 @@ func (c *agentClient) LaunchJob(ctx context.Context, desc *JobRequest) *serverut
 		return ret
 	}
 
+	// a negative timeout turns waiting off: each job gets a single attempt
 	timeout := c.config.JobQueueTimeout
 	if timeout == 0 {
 		timeout = DefaultJobQueueTimeout
@@ -158,16 +164,20 @@ func (c *agentClient) LaunchJob(ctx context.Context, desc *JobRequest) *serverut
 	deadline := time.Now().Add(timeout)
 
 	if desc.AgentName != "" {
-		// Named agent: dispatch directly to the agent topic without running
-		// CheckEnabled. Unavailable (no worker subscribed yet) is retriable,
-		// which covers scale-from-zero — the retry loop acts as the wait.
-		// Workers using named agents are expected to register with an empty
-		// namespace (the modern pattern); the namespace fields in agentClient
-		// are marked deprecated accordingly.
+		// Named agent: send to its topic without waiting for CheckEnabled, which
+		// takes its full timeout and finds nothing before the first worker
+		// connects. Unavailable (no worker yet) is retried, which covers scale
+		// from zero. Workers of a named agent that register with a namespace are
+		// not reached; namespaces are deprecated.
 		topic := GetAgentTopic(desc.AgentName, "", desc.Deployment)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			if c.lacksJobType(ctx, desc.AgentName, desc.JobType) {
+				logger.Debugw("not dispatching agent job, the agent has no workers for this job type",
+					"agentName", desc.AgentName, "jobType", desc.JobType)
+				return
+			}
 			c.dispatchJob(ctx, desc, topic, jobTypeTopic, "", deadline, ret)
 		}()
 		return ret
@@ -175,7 +185,7 @@ func (c *agentClient) LaunchJob(ctx context.Context, desc *JobRequest) *serverut
 
 	// Unnamed agent (backward compat): discover registered namespaces via
 	// CheckEnabled, then fan out one job per namespace.
-	dispatcher := c.getDispatcher("", desc.JobType)
+	dispatcher := c.getDispatcher(desc.JobType)
 	if dispatcher == nil {
 		return ret
 	}
@@ -191,10 +201,9 @@ func (c *agentClient) LaunchJob(ctx context.Context, desc *JobRequest) *serverut
 	return ret
 }
 
-// dispatchJob sends a single JobRequest RPC and retries on retriable errors
-// until the deadline is exhausted. The first attempt uses a capped timeout so
-// that budget remains for subsequent retries across other nodes or after
-// scale-from-zero recoveries.
+// dispatchJob requests a worker for the job and retries on errors that prove
+// no worker took it, until the deadline. It stops when ctx ends; a job that a
+// worker accepts after that is terminated.
 func (c *agentClient) dispatchJob(ctx context.Context, desc *JobRequest, topic, jobTypeTopic, namespace string, deadline time.Time, ret *serverutils.IncrementalDispatcher[*livekit.Job]) {
 	job := &livekit.Job{
 		Id:                   utils.NewGuid(utils.AgentJobPrefix),
@@ -213,68 +222,99 @@ func (c *agentClient) dispatchJob(ctx context.Context, desc *JobRequest, topic, 
 		ThreadSessionChannel: desc.ThreadSessionChannel,
 	}
 
-	type rpcResult struct {
-		resp *rpc.JobRequestResponse
-		err  error
-	}
-	attempt := func() (*rpc.JobRequestResponse, error) {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return nil, psrpc.NewErrorf(psrpc.DeadlineExceeded, "job queue deadline exceeded")
-		}
-		ch := make(chan rpcResult, 1)
-		c.workers.Submit(func() {
-			resp, err := c.client.JobRequest(context.Background(), topic, jobTypeTopic, job,
-				psrpc.WithRequestTimeout(min(time.Until(deadline), maxJobAttemptTimeout)))
-			ch <- rpcResult{resp, err}
-		})
-		select {
-		case r := <-ch:
-			return r.resp, r.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-
-	resp, err := attempt()
-	if err == nil {
-		job.State = resp.State
-		ret.Add(job)
-		return
-	}
-	if !isRetriableJobError(err) {
-		logger.Infow("failed to send job request", "error", err, "jobType", desc.JobType, "agentName", desc.AgentName)
-		return
-	}
-
-	backoff := 2 * time.Second
+	backoff := minJobRetryBackoff
 	for {
-		wait := min(backoff, time.Until(deadline))
-		if wait <= 0 {
-			logger.Infow("job request timed out after retries", "jobType", desc.JobType, "agentName", desc.AgentName)
+		start := time.Now()
+		resp, err := c.requestJob(ctx, topic, jobTypeTopic, job, deadline)
+		if err == nil && ctx.Err() != nil {
+			// the result and the cancellation arrived together
+			c.terminateCancelledJob(job, resp)
 			return
 		}
-		logger.Infow("job request failed, retrying after backoff",
-			"error", err, "agentName", desc.AgentName, "backoff", wait)
-
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(wait):
-		}
-		backoff = min(backoff*2, 15*time.Second)
-
-		resp, err = attempt()
 		if err == nil {
 			job.State = resp.State
 			ret.Add(job)
 			return
 		}
-		if !isRetriableJobError(err) {
-			logger.Infow("failed to send job request", "error", err, "jobType", desc.JobType, "agentName", desc.AgentName)
+		if ctx.Err() != nil {
+			logger.Infow("job request cancelled", "jobID", job.Id, "jobType", desc.JobType, "agentName", desc.AgentName)
 			return
 		}
+		if !isRetriableJobError(err) {
+			logger.Infow("failed to send job request", "error", err, "jobID", job.Id, "jobType", desc.JobType, "agentName", desc.AgentName)
+			return
+		}
+
+		// A request that already waited on a server goes back at once.
+		wait := backoff - time.Since(start)
+		if wait > 0 {
+			backoff = min(backoff*2, maxJobRetryBackoff)
+		} else {
+			wait = 0
+			backoff = minJobRetryBackoff
+		}
+		if wait >= time.Until(deadline) {
+			logger.Infow("job request gave up, job queue deadline reached", "error", err, "jobID", job.Id, "jobType", desc.JobType, "agentName", desc.AgentName)
+			return
+		}
+		logger.Debugw("job request failed, retrying", "error", err, "jobID", job.Id, "jobType", desc.JobType, "agentName", desc.AgentName, "wait", wait)
+
+		select {
+		case <-ctx.Done():
+			logger.Infow("job request cancelled", "jobID", job.Id, "jobType", desc.JobType, "agentName", desc.AgentName)
+			return
+		case <-time.After(wait):
+		}
 	}
+}
+
+// requestJob sends one JobRequest. The request lives long enough for the
+// server to wait until the deadline, make a last offer and answer, but no
+// longer than maxJobAttemptTimeout. If ctx ends first it returns at once, and
+// terminates the job if a worker accepts it afterwards.
+func (c *agentClient) requestJob(ctx context.Context, topic, jobTypeTopic string, job *livekit.Job, deadline time.Time) (*rpc.JobRequestResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Past the deadline, as with a negative job queue timeout, the request is
+	// too short for the server to wait, so each worker gets a single offer.
+	remaining := max(time.Until(deadline), 0)
+	timeout := min(remaining+AssignJobTimeout+2*time.Second, maxJobAttemptTimeout)
+
+	type result struct {
+		resp *rpc.JobRequestResponse
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		resp, err := c.client.JobRequest(context.Background(), topic, jobTypeTopic, job, psrpc.WithRequestTimeout(timeout))
+		ch <- result{resp, err}
+	}()
+
+	select {
+	case r := <-ch:
+		return r.resp, r.err
+	case <-ctx.Done():
+		go func() {
+			if r := <-ch; r.err == nil {
+				c.terminateCancelledJob(job, r.resp)
+			}
+		}()
+		return nil, ctx.Err()
+	}
+}
+
+// terminateCancelledJob ends a job that a worker accepted after its launch was
+// cancelled, so that no agent joins a room or serves a participant that is gone.
+func (c *agentClient) terminateCancelledJob(job *livekit.Job, resp *rpc.JobRequestResponse) {
+	if resp.GetState().GetStatus() != livekit.JobStatus_JS_RUNNING {
+		return
+	}
+	if _, err := c.TerminateJob(context.Background(), job.Id, rpc.JobTerminateReason_TERMINATION_REQUESTED); err != nil {
+		logger.Warnw("failed to terminate job assigned after its launch was cancelled", err, "jobID", job.Id, "agentName", job.AgentName)
+		return
+	}
+	logger.Infow("terminated job assigned after its launch was cancelled", "jobID", job.Id, "agentName", job.AgentName)
 }
 
 func (c *agentClient) TerminateJob(ctx context.Context, jobID string, reason rpc.JobTerminateReason) (*livekit.JobState, error) {
@@ -283,76 +323,84 @@ func (c *agentClient) TerminateJob(ctx context.Context, jobID string, reason rpc
 		Reason: reason,
 	})
 	if err != nil {
-		logger.Infow("failed to send job request", "error", err, "jobID", jobID)
+		logger.Infow("failed to terminate job", "error", err, "jobID", jobID)
 		return nil, err
 	}
 
 	return resp.State, nil
 }
 
-func (c *agentClient) getDispatcher(agName string, jobType livekit.JobType) *serverutils.IncrementalDispatcher[string] {
+// getDispatcher returns the namespaces that have workers for unnamed agents
+// of jobType, from a cached CheckEnabled.
+func (c *agentClient) getDispatcher(jobType livekit.JobType) *serverutils.IncrementalDispatcher[string] {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 
 	if time.Since(c.enabledExpiresAt) > EnabledCacheTTL || c.roomNamespaces == nil ||
-		c.publisherNamespaces == nil || c.participantNamespaces == nil || c.roomAgentNames == nil || c.publisherAgentNames == nil || c.participantAgentNames == nil {
+		c.publisherNamespaces == nil || c.participantNamespaces == nil {
 		c.enabledExpiresAt = time.Now()
 		c.roomNamespaces = serverutils.NewIncrementalDispatcher[string]()
 		c.publisherNamespaces = serverutils.NewIncrementalDispatcher[string]()
 		c.participantNamespaces = serverutils.NewIncrementalDispatcher[string]()
-		c.roomAgentNames = serverutils.NewIncrementalDispatcher[string]()
-		c.publisherAgentNames = serverutils.NewIncrementalDispatcher[string]()
-		c.participantAgentNames = serverutils.NewIncrementalDispatcher[string]()
+		c.discoveryGen++
+		c.discoveryDone = make(chan struct{})
 
-		go c.checkEnabled(c.roomNamespaces, c.publisherNamespaces, c.participantNamespaces, c.roomAgentNames, c.publisherAgentNames, c.participantAgentNames)
+		go c.checkEnabled(c.discoveryGen, c.discoveryDone, c.roomNamespaces, c.publisherNamespaces, c.participantNamespaces)
 	}
 
-	var target *serverutils.IncrementalDispatcher[string]
-	var agentNames *serverutils.IncrementalDispatcher[string]
 	switch jobType {
 	case livekit.JobType_JT_ROOM:
-		target = c.roomNamespaces
-		agentNames = c.roomAgentNames
+		return c.roomNamespaces
 	case livekit.JobType_JT_PUBLISHER:
-		target = c.publisherNamespaces
-		agentNames = c.publisherAgentNames
+		return c.publisherNamespaces
 	case livekit.JobType_JT_PARTICIPANT:
-		target = c.participantNamespaces
-		agentNames = c.participantAgentNames
+		return c.participantNamespaces
 	}
-	c.mu.Unlock()
-
-	if agName == "" {
-		// if no agent name is given, we would need to dispatch backwards compatible mode
-		// which means dispatching to each of the namespaces
-		return target
-	}
-
-	done := make(chan *serverutils.IncrementalDispatcher[string], 1)
-	go func() {
-		agentNames.ForEach(func(ag string) {
-			if ag == agName {
-				select {
-				case done <- target:
-				default:
-				}
-			}
-		})
-		select {
-		case done <- nil:
-		default:
-		}
-	}()
-
-	return <-done
+	return nil
 }
 
-func (c *agentClient) checkEnabled(roomNamespaces, publisherNamespaces, participantNamespaces, roomAgentNames, publisherAgentNames, participantAgentNames *serverutils.IncrementalDispatcher[string]) {
+// lacksJobType reports whether discovery found workers of agentName, but none
+// for jobType. An agent it did not find may have no workers yet, so it does not
+// count. When a worker registered since the last discovery, it waits for the
+// next one before skipping a job, since that worker may take it.
+func (c *agentClient) lacksJobType(ctx context.Context, agentName string, jobType livekit.JobType) bool {
+	c.getDispatcher(jobType) // starts a discovery when the cache is stale
+
+	c.mu.RLock()
+	lacks, current, done := c.lacksJobTypeLocked(agentName, jobType), c.namesCurrent, c.discoveryDone
+	c.mu.RUnlock()
+	if !lacks || current {
+		return lacks
+	}
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	// still stale if another worker registered meanwhile, so send the job
+	return c.namesCurrent && c.lacksJobTypeLocked(agentName, jobType)
+}
+
+func (c *agentClient) lacksJobTypeLocked(agentName string, jobType livekit.JobType) bool {
+	if c.agentNames == nil || c.agentNames[jobType][agentName] {
+		return false
+	}
+	for _, names := range c.agentNames {
+		if names[agentName] {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *agentClient) checkEnabled(gen uint64, done chan struct{}, roomNamespaces, publisherNamespaces, participantNamespaces *serverutils.IncrementalDispatcher[string]) {
+	defer close(done)
 	defer roomNamespaces.Done()
 	defer publisherNamespaces.Done()
 	defer participantNamespaces.Done()
-	defer roomAgentNames.Done()
-	defer publisherAgentNames.Done()
-	defer participantAgentNames.Done()
 
 	resChan, err := c.client.CheckEnabled(context.Background(), &rpc.CheckEnabledRequest{}, psrpc.WithRequestTimeout(CheckEnabledTimeout))
 	if err != nil {
@@ -363,54 +411,48 @@ func (c *agentClient) checkEnabled(roomNamespaces, publisherNamespaces, particip
 	roomNSMap := make(map[string]bool)
 	publisherNSMap := make(map[string]bool)
 	participantNSMap := make(map[string]bool)
-	roomAgMap := make(map[string]bool)
-	publisherAgMap := make(map[string]bool)
-	participantAgMap := make(map[string]bool)
-
-	for r := range resChan {
-		if r.Result.GetRoomEnabled() {
-			for _, ns := range r.Result.GetNamespaces() {
-				if _, ok := roomNSMap[ns]; !ok {
-					roomNamespaces.Add(ns)
-					roomNSMap[ns] = true
-				}
-			}
-			for _, ag := range r.Result.GetAgentNames() {
-				if _, ok := roomAgMap[ag]; !ok {
-					roomAgentNames.Add(ag)
-					roomAgMap[ag] = true
-				}
-			}
-		}
-		if r.Result.GetPublisherEnabled() {
-			for _, ns := range r.Result.GetNamespaces() {
-				if _, ok := publisherNSMap[ns]; !ok {
-					publisherNamespaces.Add(ns)
-					publisherNSMap[ns] = true
-				}
-			}
-			for _, ag := range r.Result.GetAgentNames() {
-				if _, ok := publisherAgMap[ag]; !ok {
-					publisherAgentNames.Add(ag)
-					publisherAgMap[ag] = true
-				}
-			}
-		}
-		if r.Result.GetParticipantEnabled() {
-			for _, ns := range r.Result.GetNamespaces() {
-				if _, ok := participantNSMap[ns]; !ok {
-					participantNamespaces.Add(ns)
-					participantNSMap[ns] = true
-				}
-			}
-			for _, ag := range r.Result.GetAgentNames() {
-				if _, ok := participantAgMap[ag]; !ok {
-					participantAgentNames.Add(ag)
-					participantAgMap[ag] = true
-				}
+	add := func(d *serverutils.IncrementalDispatcher[string], seen map[string]bool, namespaces []string) {
+		for _, ns := range namespaces {
+			if !seen[ns] {
+				seen[ns] = true
+				d.Add(ns)
 			}
 		}
 	}
+
+	agentNames := map[livekit.JobType]map[string]bool{
+		livekit.JobType_JT_ROOM:        {},
+		livekit.JobType_JT_PUBLISHER:   {},
+		livekit.JobType_JT_PARTICIPANT: {},
+	}
+	addNames := func(jobType livekit.JobType, names []string) {
+		for _, name := range names {
+			agentNames[jobType][name] = true
+		}
+	}
+
+	for r := range resChan {
+		if r.Result.GetRoomEnabled() {
+			add(roomNamespaces, roomNSMap, r.Result.GetNamespaces())
+			addNames(livekit.JobType_JT_ROOM, r.Result.GetAgentNames())
+		}
+		if r.Result.GetPublisherEnabled() {
+			add(publisherNamespaces, publisherNSMap, r.Result.GetNamespaces())
+			addNames(livekit.JobType_JT_PUBLISHER, r.Result.GetAgentNames())
+		}
+		if r.Result.GetParticipantEnabled() {
+			add(participantNamespaces, participantNSMap, r.Result.GetNamespaces())
+			addNames(livekit.JobType_JT_PARTICIPANT, r.Result.GetAgentNames())
+		}
+	}
+
+	// keep it only if no worker registered and no newer discovery started since
+	c.mu.Lock()
+	if c.discoveryGen == gen {
+		c.agentNames = agentNames
+		c.namesCurrent = true
+	}
+	c.mu.Unlock()
 }
 
 func (c *agentClient) Stop() error {
@@ -419,16 +461,13 @@ func (c *agentClient) Stop() error {
 	return nil
 }
 
-// isRetriableJobError returns true for psrpc error codes that guarantee
-// no assignment was made, so retrying with a fresh affinity bid is safe.
-// DeadlineExceeded is intentionally excluded: a timeout does not prove
-// the worker never received the assignment (the RPC response may have
-// been lost after AssignJob delivered the job).
+// isRetriableJobError reports whether err proves that no worker took the job.
+// DeadlineExceeded does not: the response may be lost after an assignment.
 func isRetriableJobError(err error) bool {
 	code, _ := psrpc.GetErrorCode(err)
 	switch code {
-	case psrpc.ResourceExhausted, // all workers at capacity (server-side timeout)
-		psrpc.Unavailable: // no server subscribed to topic, or transport error
+	case psrpc.ResourceExhausted, // no worker took the job before the server answered
+		psrpc.Unavailable: // no server bid for the request
 		return true
 	default:
 		return false
