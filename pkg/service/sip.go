@@ -37,6 +37,17 @@ import (
 	"github.com/livekit/livekit-server/pkg/telemetry"
 )
 
+const (
+	// how long CreateSIPParticipant waits for the SIP node to create the participant
+	createSIPParticipantTimeout = 30 * time.Second
+	// how long CreateSIPParticipant waits when it also waits for the callee to answer,
+	// unless the request's ringing timeout needs longer
+	createSIPParticipantAnsweredTimeout = 80 * time.Second
+	// the SIP node ends a call, ringing included, after at most 24 hours,
+	// so a longer ringing timeout never needs a longer deadline
+	createSIPParticipantMaxRingingTimeout = 24 * time.Hour
+)
+
 type SIPService struct {
 	conf        *config.SIPConfig
 	nodeID      livekit.NodeID
@@ -685,9 +696,15 @@ func (s *SIPService) CreateSIPParticipant(ctx context.Context, req *livekit.Crea
 
 	// CreateSIPParticipant will wait for LiveKit Participant to be created and that can take some time.
 	// Thus, we must set a higher deadline for it, if it's not set already.
-	timeout := 30 * time.Second
+	timeout := createSIPParticipantTimeout
 	if req.WaitUntilAnswered {
-		timeout = 80 * time.Second
+		timeout = createSIPParticipantAnsweredTimeout
+		// The SIP node dials with this request's deadline, so a shorter deadline cancels
+		// the call before the callee has had the ringing timeout to answer.
+		if ringing := req.RingingTimeout.AsDuration(); ringing > 0 {
+			ringing = min(ringing, createSIPParticipantMaxRingingTimeout)
+			timeout = max(timeout, ringing+createSIPParticipantTimeout)
+		}
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		timeout = time.Until(deadline)
