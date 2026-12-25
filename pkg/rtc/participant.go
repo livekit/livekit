@@ -2726,7 +2726,8 @@ func (p *ParticipantImpl) onReceivedDataMessage(kind livekit.DataPacket_Kind, da
 			case MigrationDataCacheStateTimeout:
 				p.reliableDataInfo.migrateInPubDataCache.Store(nil)
 				// waiting time out, handle all cached messages
-				cachedMsgs := migrationCache.Get()
+				cachedSize := migrationCache.Size()
+				cachedMsgs := migrationCache.Drain()
 				if len(cachedMsgs) == 0 {
 					p.pubLogger.Warnw(
 						"migration data cache timed out, no cached messages received", nil,
@@ -2738,7 +2739,7 @@ func (p *ParticipantImpl) onReceivedDataMessage(kind livekit.DataPacket_Kind, da
 						"cachedFirstSeq", cachedMsgs[0].Sequence,
 						"cachedLastSeq", cachedMsgs[len(cachedMsgs)-1].Sequence,
 						"cachedNum", len(cachedMsgs),
-						"cachedSize", migrationCache.Size(),
+						"cachedSize", cachedSize,
 						"lastPubReliableSeq", p.params.LastPubReliableSeq,
 					)
 				}
@@ -2748,8 +2749,13 @@ func (p *ParticipantImpl) onReceivedDataMessage(kind livekit.DataPacket_Kind, da
 				return
 
 			case MigrationDataCacheStateDone:
-				// see the continuous message, drop the cache
+				// see the continuous message, drop the cache and drain cached messages in order
 				p.reliableDataInfo.migrateInPubDataCache.Store(nil)
+				p.handleReceivedDataMessage(kind, dp)
+				for _, cachedDp := range migrationCache.Drain() {
+					p.handleReceivedDataMessage(kind, cachedDp)
+				}
+				return
 			}
 		}
 	}

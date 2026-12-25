@@ -1,6 +1,9 @@
 package rtc
 
 import (
+	"cmp"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/livekit/protocol/livekit"
@@ -19,6 +22,7 @@ const (
 )
 
 type MigrationDataCache struct {
+	mu        sync.Mutex
 	lastSeq   uint32
 	pkts      []*livekit.DataPacket
 	size      int
@@ -39,6 +43,9 @@ func NewMigrationDataCache(lastSeq uint32, expiredAt time.Time) *MigrationDataCa
 //     will continue to process the reliable messages, subscribers will see the gap after the publisher migration
 //   - MigrationDataCacheStateDone: the next packet is received, participant can continue to process the reliable messages
 func (c *MigrationDataCache) Add(pkt *livekit.DataPacket, size int) MigrationDataCacheState {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	if c.state == MigrationDataCacheStateDone || c.state == MigrationDataCacheStateTimeout {
 		return c.state
 	}
@@ -61,9 +68,28 @@ func (c *MigrationDataCache) Add(pkt *livekit.DataPacket, size int) MigrationDat
 }
 
 func (c *MigrationDataCache) Get() []*livekit.DataPacket {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	return c.pkts
 }
 
+func (c *MigrationDataCache) Drain() []*livekit.DataPacket {
+	c.mu.Lock()
+	pkts := c.pkts
+	c.pkts = nil
+	c.size = 0
+	c.mu.Unlock()
+
+	slices.SortFunc(pkts, func(a, b *livekit.DataPacket) int {
+		return cmp.Compare(a.Sequence, b.Sequence)
+	})
+	return pkts
+}
+
 func (c *MigrationDataCache) Size() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	return c.size
 }

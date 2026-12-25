@@ -55,3 +55,22 @@ func TestMigrationDataCache_MaxSize(t *testing.T) {
 	// once full, further packets are dropped, including the continuous one
 	require.Equal(t, MigrationDataCacheStateTimeout, cache.Add(&livekit.DataPacket{Sequence: 11}, pktSize))
 }
+
+func TestMigrationDataCache_Drain(t *testing.T) {
+	cache := NewMigrationDataCache(10, time.Now().Add(time.Minute))
+
+	require.Equal(t, MigrationDataCacheStateWaiting, cache.Add(&livekit.DataPacket{Sequence: 14}, 100))
+	require.Equal(t, MigrationDataCacheStateWaiting, cache.Add(&livekit.DataPacket{Sequence: 12}, 100))
+	require.Equal(t, MigrationDataCacheStateWaiting, cache.Add(&livekit.DataPacket{Sequence: 13}, 100))
+	require.Equal(t, 300, cache.Size())
+
+	require.Equal(t, MigrationDataCacheStateDone, cache.Add(&livekit.DataPacket{Sequence: 11}, 100))
+
+	drained := cache.Drain()
+	require.Len(t, drained, 3)
+	require.Equal(t, uint32(12), drained[0].Sequence)
+	require.Equal(t, uint32(13), drained[1].Sequence)
+	require.Equal(t, uint32(14), drained[2].Sequence)
+	require.Equal(t, 0, cache.Size())
+	require.Empty(t, cache.Drain())
+}
