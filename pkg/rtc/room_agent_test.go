@@ -132,6 +132,9 @@ func newWaitingAgentClient() *waitingAgentClient {
 
 func (c *waitingAgentClient) LaunchJob(ctx context.Context, desc *agent.JobRequest) *sutils.IncrementalDispatcher[*livekit.Job] {
 	inc := sutils.NewIncrementalDispatcher[*livekit.Job]()
+	c.mu.Lock()
+	c.requests = append(c.requests, desc)
+	c.mu.Unlock()
 	go func() {
 		if desc.JobType == c.reports {
 			desc.OnWait()(agent.JobWaiting)

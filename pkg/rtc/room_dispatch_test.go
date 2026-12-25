@@ -153,6 +153,88 @@ func TestAgentDispatchCapKeepsActiveDispatches(t *testing.T) {
 	require.Contains(t, room.agentDispatches, "2")
 }
 
+// A room agent is also asked for participant jobs, which it has no workers for.
+func TestAgentDispatchCapIgnoresJobsWithoutWorkers(t *testing.T) {
+	client := newWaitingAgentClient()
+	room := newRoomWithAgentClient(t, nil, client)
+	room.limitConfig.MaxAgentDispatchesPerRoom = 1
+	p := NewMockParticipant("p", types.CurrentProtocol, false, false, room.LocalParticipantListener())
+	require.NoError(t, room.Join(p, nil, &ParticipantOptions{}, nil))
+	_, err := room.AddAgentDispatch(&livekit.AgentDispatch{Id: "old", AgentName: "old"})
+	require.NoError(t, err)
+	requireJobs(t, client.waiting, livekit.JobType_JT_ROOM, livekit.JobType_JT_PARTICIPANT)
+	old := room.agentDispatches["old"]
+	room.lock.Lock()
+	old.State.Jobs = []*livekit.Job{{Type: livekit.JobType_JT_ROOM, State: &livekit.JobState{Status: livekit.JobStatus_JS_SUCCESS}}}
+	room.lock.Unlock()
+
+	client.mu.Lock()
+	requests := client.requests
+	client.mu.Unlock()
+	require.Len(t, requests, 2)
+	requests[0].NoWorkers.Store(true)
+	_, err = room.AddAgentDispatch(&livekit.AgentDispatch{Id: "new"})
+	require.Error(t, err, "the other job may still get a worker")
+
+	requests[1].NoWorkers.Store(true)
+	_, err = room.AddAgentDispatch(&livekit.AgentDispatch{Id: "new"})
+	require.NoError(t, err)
+	require.NotContains(t, room.agentDispatches, "old")
+	requireJobs(t, client.ended, livekit.JobType_JT_ROOM, livekit.JobType_JT_PARTICIPANT)
+}
+
+// lateAgentClient gives a participant job to a worker when it is cancelled.
+type lateAgentClient struct {
+	recordingAgentClient
+	terminated chan string
+}
+
+func (c *lateAgentClient) LaunchJob(ctx context.Context, desc *agent.JobRequest) *sutils.IncrementalDispatcher[*livekit.Job] {
+	inc := sutils.NewIncrementalDispatcher[*livekit.Job]()
+	if desc.JobType == livekit.JobType_JT_ROOM {
+		inc.Done()
+		return inc
+	}
+	desc.NoWorkers.Store(true)
+	go func() {
+		<-ctx.Done()
+		time.Sleep(20 * time.Millisecond)
+		inc.Add(&livekit.Job{Id: "late", Type: desc.JobType, State: &livekit.JobState{Status: livekit.JobStatus_JS_RUNNING}})
+		inc.Done()
+	}()
+	return inc
+}
+
+func (c *lateAgentClient) TerminateJob(_ context.Context, id string, _ rpc.JobTerminateReason) (*livekit.JobState, error) {
+	c.terminated <- id
+	return &livekit.JobState{}, nil
+}
+
+func TestAgentDispatchCapEndsLateJobs(t *testing.T) {
+	client := &lateAgentClient{terminated: make(chan string, 10)}
+	room := newRoomWithAgentClient(t, nil, client)
+	room.agentStore = nopAgentStore{}
+	room.limitConfig.MaxAgentDispatchesPerRoom = 1
+	p := NewMockParticipant("p", types.CurrentProtocol, false, false, room.LocalParticipantListener())
+	require.NoError(t, room.Join(p, nil, &ParticipantOptions{}, nil))
+	_, err := room.AddAgentDispatch(&livekit.AgentDispatch{Id: "old", AgentName: "old"})
+	require.NoError(t, err)
+	old := room.agentDispatches["old"]
+	require.Eventually(t, func() bool { return !old.hasPendingJobs() }, time.Second, time.Millisecond)
+	room.lock.Lock()
+	old.State.Jobs = []*livekit.Job{{Id: "ended", Type: livekit.JobType_JT_ROOM, State: &livekit.JobState{Status: livekit.JobStatus_JS_SUCCESS}}}
+	room.lock.Unlock()
+
+	_, err = room.AddAgentDispatch(&livekit.AgentDispatch{Id: "new", AgentName: "new"})
+	require.NoError(t, err)
+	select {
+	case id := <-client.terminated:
+		require.Equal(t, "late", id)
+	case <-time.After(2 * time.Second):
+		require.Fail(t, "the job goes on")
+	}
+}
+
 type failingDispatchStore struct {
 	nopAgentStore
 	room    *Room
@@ -213,7 +295,7 @@ func TestAgentDispatchCapRechecksAfterStore(t *testing.T) {
 	store := &blockingDispatchStore{
 		dispatches: make(map[string]*livekit.AgentDispatch),
 		// a participant joins during the store call, and a job launch starts on "0"
-		beforeStore: func() { jobsLaunched = candidate.jobsLaunching() },
+		beforeStore: func() { _, jobsLaunched = candidate.jobsLaunching() },
 	}
 	room.agentStore = store
 

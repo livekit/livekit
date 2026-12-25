@@ -184,7 +184,7 @@ type agentDispatch struct {
 	cancel  context.CancelFunc
 	jobs    agentDispatchJobs
 	lock    sync.Mutex
-	pending map[chan struct{}]struct{}
+	pending map[chan struct{}]*atomic.Bool // the value is agent.JobRequest.NoWorkers
 }
 
 // agentDispatchJobs counts the jobs of a dispatch that had to wait for a worker, since
@@ -207,17 +207,18 @@ type agentJob struct {
 func newAgentDispatch(ad *livekit.AgentDispatch) *agentDispatch {
 	return &agentDispatch{
 		AgentDispatch: ad,
-		pending:       make(map[chan struct{}]struct{}),
+		pending:       make(map[chan struct{}]*atomic.Bool),
 	}
 }
 
-func (ad *agentDispatch) jobsLaunching() (jobsLaunched func()) {
+func (ad *agentDispatch) jobsLaunching() (noWorkers *atomic.Bool, jobsLaunched func()) {
+	noWorkers = &atomic.Bool{}
 	ad.lock.Lock()
 	c := make(chan struct{})
-	ad.pending[c] = struct{}{}
+	ad.pending[c] = noWorkers
 	ad.lock.Unlock()
 
-	return func() {
+	return noWorkers, func() {
 		close(c)
 		ad.lock.Lock()
 		delete(ad.pending, c)
@@ -225,10 +226,17 @@ func (ad *agentDispatch) jobsLaunching() (jobsLaunched func()) {
 	}
 }
 
+// hasPendingJobs does not count jobs for which the agent has no workers. For
+// example, an agent that only takes room jobs is also asked for participant jobs.
 func (ad *agentDispatch) hasPendingJobs() bool {
 	ad.lock.Lock()
 	defer ad.lock.Unlock()
-	return len(ad.pending) > 0
+	for _, noWorkers := range ad.pending {
+		if !noWorkers.Load() {
+			return true
+		}
+	}
+	return false
 }
 
 func (ad *agentDispatch) waitForPendingJobs() {
@@ -968,45 +976,49 @@ func (r *Room) DeleteAgentDispatch(dispatchID string) (*livekit.AgentDispatch, e
 	}
 
 	// Should Delete be synchronous instead?
-	go func() {
-		ad.waitForPendingJobs()
-
-		var jobs []*livekit.Job
-		r.lock.RLock()
-		if ad.State != nil {
-			jobs = ad.State.Jobs
-		}
-		r.lock.RUnlock()
-
-		for _, j := range jobs {
-			state, err := r.agentClient.TerminateJob(context.Background(), j.Id, rpc.JobTerminateReason_TERMINATION_REQUESTED)
-			if err != nil {
-				r.logger.Infow("failed to terminate job of deleted dispatch", "error", err, "jobID", j.Id)
-				continue
-			}
-			if state.ParticipantIdentity != "" {
-				r.lock.RLock()
-				agentJob := r.agentParticpants[livekit.ParticipantIdentity(state.ParticipantIdentity)]
-				p := r.participants[livekit.ParticipantIdentity(state.ParticipantIdentity)]
-				r.lock.RUnlock()
-
-				if p != nil {
-					if agentJob != nil {
-						err := agentJob.waitForParticipantLeaving()
-						if err == ErrJobShutdownTimeout {
-							r.logger.Infow("Agent Worker did not disconnect after 3s")
-						}
-					}
-					r.RemoveParticipant(p.Identity(), p.ID(), types.ParticipantCloseReasonServiceRequestRemoveParticipant)
-				}
-			}
-			r.lock.Lock()
-			j.State = state
-			r.lock.Unlock()
-		}
-	}()
+	go r.terminateAgentJobs(ad, 0)
 
 	return ad.AgentDispatch, nil
+}
+
+// terminateAgentJobs ends the jobs of a dispatch that was removed, also those that
+// are being launched. The first ones may be known to have ended.
+func (r *Room) terminateAgentJobs(ad *agentDispatch, ended int) {
+	ad.waitForPendingJobs()
+
+	var jobs []*livekit.Job
+	r.lock.RLock()
+	if ad.State != nil {
+		jobs = ad.State.Jobs[ended:]
+	}
+	r.lock.RUnlock()
+
+	for _, j := range jobs {
+		state, err := r.agentClient.TerminateJob(context.Background(), j.Id, rpc.JobTerminateReason_TERMINATION_REQUESTED)
+		if err != nil {
+			r.logger.Infow("failed to terminate job of deleted dispatch", "error", err, "jobID", j.Id)
+			continue
+		}
+		if state.ParticipantIdentity != "" {
+			r.lock.RLock()
+			agentJob := r.agentParticpants[livekit.ParticipantIdentity(state.ParticipantIdentity)]
+			p := r.participants[livekit.ParticipantIdentity(state.ParticipantIdentity)]
+			r.lock.RUnlock()
+
+			if p != nil {
+				if agentJob != nil {
+					err := agentJob.waitForParticipantLeaving()
+					if err == ErrJobShutdownTimeout {
+						r.logger.Infow("Agent Worker did not disconnect after 3s")
+					}
+				}
+				r.RemoveParticipant(p.Identity(), p.ID(), types.ParticipantCloseReasonServiceRequestRemoveParticipant)
+			}
+		}
+		r.lock.Lock()
+		j.State = state
+		r.lock.Unlock()
+	}
 }
 
 func (r *Room) OnRoomUpdated(f func()) {
@@ -1930,7 +1942,7 @@ func (r *Room) launchRoomAgents(ads []*agentDispatch) {
 	}
 
 	for _, ad := range ads {
-		done := ad.jobsLaunching()
+		noWorkers, done := ad.jobsLaunching()
 
 		go func() {
 			inc := r.agentClient.LaunchJob(ad.ctx, &agent.JobRequest{
@@ -1943,6 +1955,7 @@ func (r *Room) launchRoomAgents(ads []*agentDispatch) {
 				Attributes:           ad.Attributes,
 				ThreadId:             ad.ThreadId,
 				OnWait:               func() func(agent.JobWaitState) { return r.trackAgentJob(ad) },
+				NoWorkers:            noWorkers,
 				ThreadSessionChannel: ad.ThreadSessionChannel,
 			})
 			r.handleNewJobs(ad.AgentDispatch, inc)
@@ -1957,7 +1970,7 @@ func (r *Room) launchTargetAgents(ads []*agentDispatch, p types.Participant, job
 	}
 
 	for _, ad := range ads {
-		done := ad.jobsLaunching()
+		noWorkers, done := ad.jobsLaunching()
 
 		go func() {
 			ctx, cancel := context.WithCancel(ad.ctx)
@@ -1983,6 +1996,7 @@ func (r *Room) launchTargetAgents(ads []*agentDispatch, p types.Participant, job
 				Attributes:           ad.Attributes,
 				ThreadId:             ad.ThreadId,
 				OnWait:               func() func(agent.JobWaitState) { return r.trackAgentJob(ad) },
+				NoWorkers:            noWorkers,
 				ThreadSessionChannel: ad.ThreadSessionChannel,
 			})
 			r.handleNewJobs(ad.AgentDispatch, inc)
@@ -2143,13 +2157,16 @@ func (r *Room) createAgentDispatch(dispatch *livekit.AgentDispatch) (*agentDispa
 		}
 	}
 
+	r.agentJobsMu.Lock() // for evicted.jobs
 	r.lock.Lock()
 	var evicted *agentDispatch
+	var evictedJobs int
 	if atLimit {
 		// at the limit, replace the oldest finished dispatch. Pick it under this lock, because a
 		// join or first publication during the store call can start a job on an earlier pick.
 		if evicted = r.oldestFinishedAgentDispatchLocked(); evicted == nil {
 			r.lock.Unlock()
+			r.agentJobsMu.Unlock()
 			if r.agentStore != nil {
 				if err := r.agentStore.DeleteAgentDispatch(context.Background(), ad.AgentDispatch); err != nil {
 					r.logger.Warnw("failed to delete rejected agent dispatch", err, "dispatchID", ad.Id)
@@ -2159,8 +2176,8 @@ func (r *Room) createAgentDispatch(dispatch *livekit.AgentDispatch) (*agentDispa
 		}
 		delete(r.agentDispatches, evicted.Id)
 		evicted.cancel()
-		// Else the status of the room would change. This needs no agentJobsMu: the evicted
-		// dispatch is finished, so its jobs do not change anymore, and ad is not visible yet.
+		evictedJobs = len(evicted.State.Jobs) // a job may just get a worker, see hasPendingJobs
+		// Else the status of the room would change. The jobs that count here have ended.
 		ad.jobs = evicted.jobs
 	}
 	if old := r.agentDispatches[ad.Id]; old != nil {
@@ -2169,7 +2186,11 @@ func (r *Room) createAgentDispatch(dispatch *livekit.AgentDispatch) (*agentDispa
 	ad.ctx, ad.cancel = context.WithCancel(r.agentCtx)
 	r.agentDispatches[ad.Id] = ad
 	r.lock.Unlock()
+	r.agentJobsMu.Unlock()
 
+	if evicted != nil {
+		go r.terminateAgentJobs(evicted, evictedJobs)
+	}
 	if evicted != nil && r.agentStore != nil {
 		if err := r.agentStore.DeleteAgentDispatch(context.Background(), evicted.AgentDispatch); err != nil {
 			r.logger.Warnw("failed to delete finished agent dispatch", err, "dispatchID", evicted.Id)
