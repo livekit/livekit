@@ -49,6 +49,7 @@ import (
 	"github.com/livekit/protocol/utils/guid"
 	"github.com/livekit/psrpc"
 
+	"github.com/livekit/livekit-server/pkg/agent"
 	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/livekit-server/pkg/routing"
@@ -778,6 +779,42 @@ func TestUpdateMetadataChecksMergedAttributes(t *testing.T) {
 	require.NoError(t, p.UpdateMetadata(&livekit.UpdateParticipantMetadata{Attributes: map[string]string{"a": "vv"}}, true))
 	err = p.UpdateMetadata(&livekit.UpdateParticipantMetadata{Attributes: map[string]string{"b": "vv"}}, true)
 	require.Equal(t, rtcsignalling.ErrAttributesExceedsLimits, err)
+}
+
+func TestUpdateMetadataPreservesAgentJobAttempt(t *testing.T) {
+	p := newParticipantForTest("agent-metadata")
+	defer p.Close(false, types.ParticipantCloseReasonNone, false)
+
+	signedAttempt := agent.FormatJobAttempt("job", 1)
+	grants := p.ClaimGrants().Clone()
+	grants.SetParticipantKind(livekit.ParticipantInfo_AGENT)
+	grants.Video.SetCanUpdateOwnMetadata(true)
+	grants.Attributes = map[string]string{agent.JobAttemptAttributeKey: signedAttempt}
+	p.grants.Store(grants)
+	replacementAttempt := agent.FormatJobAttempt("job", 2)
+
+	for _, tc := range []struct {
+		name      string
+		fromAdmin bool
+		attempt   string
+	}{
+		{name: "client overwrite", attempt: replacementAttempt},
+		{name: "client delete"},
+		{name: "admin overwrite", fromAdmin: true, attempt: replacementAttempt},
+		{name: "admin delete", fromAdmin: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			update := &livekit.UpdateParticipantMetadata{Attributes: map[string]string{
+				agent.JobAttemptAttributeKey: tc.attempt,
+				"ordinary":                   tc.name,
+			}}
+			require.NoError(t, p.UpdateMetadata(update, tc.fromAdmin))
+			require.Equal(t, signedAttempt, p.ClaimGrants().Attributes[agent.JobAttemptAttributeKey])
+			require.Equal(t, tc.name, p.ClaimGrants().Attributes["ordinary"])
+			require.Contains(t, update.Attributes, agent.JobAttemptAttributeKey)
+			require.Equal(t, tc.attempt, update.Attributes[agent.JobAttemptAttributeKey])
+		})
+	}
 }
 
 func TestCorrectJoinedAt(t *testing.T) {

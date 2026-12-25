@@ -348,6 +348,7 @@ func (r *RoomManager) StartSession(
 	// since this is used for TURN server credentials, we don't want to fail the request even if there's no TURN for the session
 	apiKey, _, _ := r.getFirstKeyPair()
 
+	sessionStarted := false
 	participant := room.GetParticipant(pi.Identity)
 	if participant != nil {
 		// When reconnecting, it means WS has interrupted but underlying peer connection is still ok in this state,
@@ -420,7 +421,14 @@ func (r *RoomManager) StartSession(
 
 		// we need to clean up the existing participant, so a new one can join
 		participant.GetLogger().Infow("removing duplicate participant")
-		room.RemoveParticipant(participant.Identity(), participant.ID(), types.ParticipantCloseReasonDuplicateIdentity)
+		jobID, attempt, preserved := room.RemoveParticipantForReplacement(participant.Identity(), participant.ID(), pi.Grants)
+		if preserved {
+			defer func() {
+				if !sessionStarted {
+					room.CleanupPreservedAgentJob(pi.Identity, jobID, attempt)
+				}
+			}()
+		}
 	} else if pi.Reconnect {
 		// send leave request if participant is trying to reconnect without keep subscribe state
 		// but missing from the room
@@ -667,6 +675,7 @@ func (r *RoomManager) StartSession(
 		participant.HandleOffer(pi.PublisherOffer)
 	}
 
+	sessionStarted = true
 	go r.rtcSessionWorker(room, participant, requestSource)
 	return nil
 }
