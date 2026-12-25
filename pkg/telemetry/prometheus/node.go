@@ -118,6 +118,7 @@ func Init(nodeID string, nodeType livekit.NodeType, cpuStatsOpts ...hwstats.CPUS
 	webhook.InitWebhookStats(prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()})
 	initQualityStats(nodeID, nodeType)
 	initDataPacketStats(nodeID, nodeType)
+	initAgentStats(nodeID, nodeType)
 	initDebugStats(nodeID, nodeType)
 
 	var err error
