@@ -38,9 +38,84 @@ const (
 
 	// hash of room_name => node_id
 	NodeRoomKey = "room_node_map"
+
+	// key per node and room (prefix + node_id + ":" + room_name), present while the node runs
+	// the room and its record names the node
+	// Keep confirmations in the route hash's Redis Cluster slot.
+	RoomNodeConfirmedPrefix = "{" + NodeRoomKey + "}:confirmed:"
 )
 
 var _ Router = (*RedisRouter)(nil)
+
+// RoomCleanupKey shares the route slot so a scan cannot claim a room between
+// removing its route and deleting its store entries.
+func RoomCleanupKey(name livekit.RoomName) string {
+	return "{" + NodeRoomKey + "}:cleanup:" + string(name)
+}
+
+// reassertRoomNodeScript records a node for a room unless the room has a record, and returns the
+// node the record names and 1 when this call recorded it.
+var reassertRoomNodeScript = redis.NewScript(`
+if redis.call("exists", KEYS[2]) == 1 then
+	return {"", 0}
+end
+local created = redis.call("hsetnx", KEYS[1], ARGV[1], ARGV[2])
+return {redis.call("hget", KEYS[1], ARGV[1]), created}
+`)
+
+// compareAndSetRoomNodeScript records a node (ARGV[2]) for a room (ARGV[1]) whose record is
+// absent or names the expected node (ARGV[3]), and returns the node the record names after.
+var compareAndSetRoomNodeScript = redis.NewScript(`
+local current = redis.call("hget", KEYS[1], ARGV[1])
+if current == false or current == ARGV[3] then
+	redis.call("hset", KEYS[1], ARGV[1], ARGV[2])
+	return ARGV[2]
+end
+return current
+`)
+
+// Unlike placement, takeover must never create a missing record. An available
+// node can confirm its room right up to the instant of a grace-based takeover.
+var takeOverRoomNodeScript = redis.NewScript(`
+local current = redis.call("hget", KEYS[1], ARGV[1])
+if redis.call("exists", KEYS[3]) == 1 then
+	return ""
+end
+if current ~= ARGV[2] or (ARGV[4] == "1" and redis.call("exists", KEYS[2]) == 1) then
+	return current or ""
+end
+redis.call("del", KEYS[2])
+redis.call("hset", KEYS[1], ARGV[1], ARGV[3])
+return ARGV[3]
+`)
+
+var confirmRoomNodeScript = redis.NewScript(`
+if redis.call("exists", KEYS[3]) == 1 or redis.call("hget", KEYS[1], ARGV[1]) ~= ARGV[2] then
+	return 0
+end
+redis.call("psetex", KEYS[2], ARGV[3], 1)
+return 1
+`)
+
+// clearRoomNodeScript deletes a room's node record only when it names the given node, so a node
+// closing its copy of a room never erases the record of another node running the room.
+// Returns 1 when the record named the node and was deleted, 0 when it was absent, and -1 when it
+// names another node. An expired cleanup returns -2 without changing the route.
+var clearRoomNodeScript = redis.NewScript(`
+if ARGV[3] ~= "" and redis.call("get", KEYS[3]) ~= ARGV[3] then
+	return -2
+end
+local current = redis.call("hget", KEYS[1], ARGV[1])
+if current == false then
+	return 0
+end
+if current == ARGV[2] then
+	redis.call("hdel", KEYS[1], ARGV[1])
+	redis.call("del", KEYS[2])
+	return 1
+end
+return -1
+`)
 
 // RedisRouter uses Redis pub/sub to route signaling messages across different nodes
 // It relies on the RTC node to be the primary driver of the participant connection.
@@ -113,11 +188,82 @@ func (r *RedisRouter) SetNodeForRoom(_ context.Context, roomName livekit.RoomNam
 	return r.rc.HSet(r.ctx, NodeRoomKey, string(roomName), string(nodeID)).Err()
 }
 
-func (r *RedisRouter) ClearRoomState(_ context.Context, roomName livekit.RoomName) error {
-	if err := r.rc.HDel(context.Background(), NodeRoomKey, string(roomName)).Err(); err != nil {
+func (r *RedisRouter) CompareAndSetNodeForRoom(ctx context.Context, roomName livekit.RoomName, expected livekit.NodeID, nodeID livekit.NodeID) (livekit.NodeID, error) {
+	current, err := compareAndSetRoomNodeScript.Run(ctx, r.rc, []string{NodeRoomKey}, string(roomName), string(nodeID), string(expected)).Text()
+	if err != nil {
+		return "", errors.Wrap(err, "could not set node for room")
+	}
+	return livekit.NodeID(current), nil
+}
+
+func (r *RedisRouter) ClearRoomState(_ context.Context, roomName livekit.RoomName, token string) error {
+	self := r.currentNode.NodeID()
+	keys := []string{NodeRoomKey, roomNodeConfirmedKey(roomName, self), RoomCleanupKey(roomName)}
+	res, err := clearRoomNodeScript.Run(context.Background(), r.rc, keys, string(roomName), string(self), token).Int()
+	if err != nil {
 		return errors.Wrap(err, "could not clear room state")
 	}
+	if res == -2 {
+		return ErrRoomCleanupExpired
+	}
+	if res < 0 {
+		return ErrRoomNotOnThisNode
+	}
 	return nil
+}
+
+func (r *RedisRouter) ReassertRoomNode(ctx context.Context, roomName livekit.RoomName) (livekit.NodeID, bool, error) {
+	res, err := reassertRoomNodeScript.Run(ctx, r.rc, []string{NodeRoomKey, RoomCleanupKey(roomName)}, string(roomName), string(r.currentNode.NodeID())).Slice()
+	if err != nil {
+		return "", false, errors.Wrap(err, "could not reassert room node")
+	}
+	if len(res) != 2 {
+		return "", false, errors.New("could not reassert room node: unexpected reply")
+	}
+	nodeID, _ := res[0].(string)
+	created, _ := res[1].(int64)
+	return livekit.NodeID(nodeID), created == 1, nil
+}
+
+func (r *RedisRouter) TakeOverRoomNode(ctx context.Context, roomName livekit.RoomName, fromNode livekit.NodeID, requireUnconfirmed bool) (livekit.NodeID, error) {
+	keys := []string{NodeRoomKey, roomNodeConfirmedKey(roomName, fromNode), RoomCleanupKey(roomName)}
+	nodeID, err := takeOverRoomNodeScript.Run(ctx, r.rc, keys, string(roomName), string(fromNode), string(r.currentNode.NodeID()), requireUnconfirmed).Text()
+	if err != nil {
+		return "", errors.Wrap(err, "could not take over room node")
+	}
+	return livekit.NodeID(nodeID), nil
+}
+
+func roomNodeConfirmedKey(roomName livekit.RoomName, nodeID livekit.NodeID) string {
+	return RoomNodeConfirmedPrefix + string(nodeID) + ":" + string(roomName)
+}
+
+func (r *RedisRouter) ConfirmRoomNode(ctx context.Context, roomName livekit.RoomName, ttl time.Duration) error {
+	self := r.currentNode.NodeID()
+	keys := []string{NodeRoomKey, roomNodeConfirmedKey(roomName, self), RoomCleanupKey(roomName)}
+	ok, err := confirmRoomNodeScript.Run(ctx, r.rc, keys, string(roomName), string(self), max(1, ttl.Milliseconds())).Int()
+	if err != nil {
+		return errors.Wrap(err, "could not confirm room node")
+	}
+	if ok == 0 {
+		return ErrRoomNotOnThisNode
+	}
+	return nil
+}
+
+func (r *RedisRouter) ReleaseRoomNode(ctx context.Context, roomName livekit.RoomName) error {
+	if err := r.rc.Del(ctx, roomNodeConfirmedKey(roomName, r.currentNode.NodeID())).Err(); err != nil {
+		return errors.Wrap(err, "could not release room node")
+	}
+	return nil
+}
+
+func (r *RedisRouter) IsRoomNodeConfirmed(ctx context.Context, roomName livekit.RoomName, nodeID livekit.NodeID) (bool, error) {
+	n, err := r.rc.Exists(ctx, roomNodeConfirmedKey(roomName, nodeID)).Result()
+	if err != nil {
+		return false, errors.Wrap(err, "could not check room node")
+	}
+	return n == 1, nil
 }
 
 func (r *RedisRouter) GetNode(nodeID livekit.NodeID) (*livekit.Node, error) {

@@ -66,8 +66,32 @@ func (r *LocalRouter) SetNodeForRoom(_ context.Context, _ livekit.RoomName, _ li
 	return nil
 }
 
-func (r *LocalRouter) ClearRoomState(_ context.Context, _ livekit.RoomName) error {
+func (r *LocalRouter) CompareAndSetNodeForRoom(_ context.Context, _ livekit.RoomName, _ livekit.NodeID, nodeID livekit.NodeID) (livekit.NodeID, error) {
+	return nodeID, nil
+}
+
+func (r *LocalRouter) ClearRoomState(_ context.Context, _ livekit.RoomName, _ string) error {
 	return nil
+}
+
+func (r *LocalRouter) ReassertRoomNode(_ context.Context, _ livekit.RoomName) (livekit.NodeID, bool, error) {
+	return r.currentNode.NodeID(), false, nil
+}
+
+func (r *LocalRouter) TakeOverRoomNode(_ context.Context, _ livekit.RoomName, _ livekit.NodeID, _ bool) (livekit.NodeID, error) {
+	return r.currentNode.NodeID(), nil
+}
+
+func (r *LocalRouter) ConfirmRoomNode(_ context.Context, _ livekit.RoomName, _ time.Duration) error {
+	return nil
+}
+
+func (r *LocalRouter) ReleaseRoomNode(_ context.Context, _ livekit.RoomName) error {
+	return nil
+}
+
+func (r *LocalRouter) IsRoomNodeConfirmed(_ context.Context, _ livekit.RoomName, nodeID livekit.NodeID) (bool, error) {
+	return nodeID == r.currentNode.NodeID(), nil
 }
 
 func (r *LocalRouter) RegisterNode() error {

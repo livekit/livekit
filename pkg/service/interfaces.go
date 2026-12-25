@@ -23,6 +23,9 @@ import (
 
 //go:generate go run github.com/maxbrunsfeld/counterfeiter/v6 -generate
 
+// RoomSnapshot returns nil for a room that has closed or been replaced.
+type RoomSnapshot func() (*livekit.Room, *livekit.RoomInternal, error)
+
 // encapsulates CRUD operations for room settings
 //
 //counterfeiter:generate . ObjectStore
@@ -35,10 +38,23 @@ type ObjectStore interface {
 	LockRoom(ctx context.Context, roomName livekit.RoomName, duration time.Duration) (string, error)
 	UnlockRoom(ctx context.Context, roomName livekit.RoomName, uid string) error
 
+	// DeleteRoomIfOwner clears the route and deletes the room while holding the
+	// allocation lock. A failed clear leaves the stored room untouched.
+	DeleteRoomIfOwner(ctx context.Context, roomName livekit.RoomName, clear func(token string) error) error
+
 	StoreRoom(ctx context.Context, room *livekit.Room, internal *livekit.RoomInternal) error
 
+	// RepairRoom takes the snapshot after establishing a write condition. A store
+	// or delete since then takes precedence, even if the room SID is unchanged.
+	RepairRoom(ctx context.Context, roomName livekit.RoomName, snapshot RoomSnapshot) error
+
 	StoreParticipant(ctx context.Context, roomName livekit.RoomName, participant *livekit.ParticipantInfo) error
-	DeleteParticipant(ctx context.Context, roomName livekit.RoomName, identity livekit.ParticipantIdentity) error
+	// RepairParticipant stores participant only if its entry still matches observed. A nil
+	// observation requires an absent entry. It returns false without error on a mismatch.
+	RepairParticipant(ctx context.Context, roomName livekit.RoomName, observed, participant *livekit.ParticipantInfo) (bool, error)
+	// DeleteParticipant deletes the participant's entry while it is still the session sid, so a
+	// session leaving never deletes a newer session of the same identity, on this node or another.
+	DeleteParticipant(ctx context.Context, roomName livekit.RoomName, identity livekit.ParticipantIdentity, sid livekit.ParticipantID) error
 }
 
 //counterfeiter:generate . ServiceStore

@@ -42,6 +42,7 @@ type LocalStore struct {
 	// map of roomName => room
 	rooms        map[livekit.RoomName]*livekit.Room
 	roomInternal map[livekit.RoomName]*livekit.RoomInternal
+	roomRepairs  map[livekit.RoomName]*RoomSnapshot
 	// map of roomName => { identity: participant }
 	participants map[livekit.RoomName]map[livekit.ParticipantIdentity]*livekit.ParticipantInfo
 
@@ -62,6 +63,7 @@ func NewLocalStore() *LocalStore {
 	return &LocalStore{
 		rooms:                 make(map[livekit.RoomName]*livekit.Room),
 		roomInternal:          make(map[livekit.RoomName]*livekit.RoomInternal),
+		roomRepairs:           make(map[livekit.RoomName]*RoomSnapshot),
 		participants:          make(map[livekit.RoomName]map[livekit.ParticipantIdentity]*livekit.ParticipantInfo),
 		agentDispatches:       make(map[livekit.RoomName]map[string]*livekit.AgentDispatch),
 		agentJobs:             make(map[livekit.RoomName]map[string]*livekit.Job),
@@ -81,11 +83,30 @@ func (s *LocalStore) StoreRoom(_ context.Context, room *livekit.Room, internal *
 	roomName := livekit.RoomName(room.Name)
 
 	s.lock.Lock()
+	delete(s.roomRepairs, roomName)
 	s.rooms[roomName] = room
 	s.roomInternal[roomName] = internal
 	s.lock.Unlock()
 
 	return nil
+}
+
+func (s *LocalStore) RepairRoom(_ context.Context, name livekit.RoomName, snapshot RoomSnapshot) error {
+	s.lock.Lock()
+	s.roomRepairs[name] = &snapshot
+	s.lock.Unlock()
+
+	room, internal, err := snapshot()
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if s.roomRepairs[name] == &snapshot {
+		delete(s.roomRepairs, name)
+		if err == nil && room != nil {
+			s.rooms[name] = room
+			s.roomInternal[name] = internal
+		}
+	}
+	return err
 }
 
 func (s *LocalStore) LoadRoom(_ context.Context, roomName livekit.RoomName, includeInternal bool) (*livekit.Room, *livekit.RoomInternal, error) {
@@ -132,23 +153,26 @@ func (s *LocalStore) ListRooms(_ context.Context, roomNames []livekit.RoomName) 
 	return rooms, nil
 }
 
-func (s *LocalStore) DeleteRoom(ctx context.Context, roomName livekit.RoomName) error {
-	room, _, err := s.LoadRoom(ctx, roomName, false)
-	if err == ErrRoomNotFound {
-		return nil
-	} else if err != nil {
-		return err
-	}
-
+func (s *LocalStore) DeleteRoom(_ context.Context, roomName livekit.RoomName) error {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	delete(s.participants, livekit.RoomName(room.Name))
-	delete(s.rooms, livekit.RoomName(room.Name))
-	delete(s.roomInternal, livekit.RoomName(room.Name))
-	delete(s.agentDispatches, livekit.RoomName(room.Name))
-	delete(s.agentJobs, livekit.RoomName(room.Name))
+	delete(s.roomRepairs, roomName)
+	delete(s.participants, roomName)
+	delete(s.rooms, roomName)
+	delete(s.roomInternal, roomName)
+	delete(s.agentDispatches, roomName)
+	delete(s.agentJobs, roomName)
 	return nil
+}
+
+func (s *LocalStore) DeleteRoomIfOwner(ctx context.Context, name livekit.RoomName, clear func(string) error) error {
+	s.globalLock.Lock()
+	defer s.globalLock.Unlock()
+	if err := clear(""); err != nil {
+		return err
+	}
+	return s.DeleteRoom(ctx, name)
 }
 
 func (s *LocalStore) LockRoom(_ context.Context, _ livekit.RoomName, _ time.Duration) (string, error) {
@@ -165,13 +189,27 @@ func (s *LocalStore) UnlockRoom(_ context.Context, _ livekit.RoomName, _ string)
 func (s *LocalStore) StoreParticipant(_ context.Context, roomName livekit.RoomName, participant *livekit.ParticipantInfo) error {
 	s.lock.Lock()
 	defer s.lock.Unlock()
+	s.storeParticipantLocked(roomName, participant)
+	return nil
+}
+
+func (s *LocalStore) RepairParticipant(_ context.Context, roomName livekit.RoomName, observed, participant *livekit.ParticipantInfo) (bool, error) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if current := s.participants[roomName][livekit.ParticipantIdentity(participant.Identity)]; !proto.Equal(current, observed) {
+		return false, nil
+	}
+	s.storeParticipantLocked(roomName, participant)
+	return true, nil
+}
+
+func (s *LocalStore) storeParticipantLocked(roomName livekit.RoomName, participant *livekit.ParticipantInfo) {
 	roomParticipants := s.participants[roomName]
 	if roomParticipants == nil {
 		roomParticipants = make(map[livekit.ParticipantIdentity]*livekit.ParticipantInfo)
 		s.participants[roomName] = roomParticipants
 	}
 	roomParticipants[livekit.ParticipantIdentity(participant.Identity)] = participant
-	return nil
 }
 
 func (s *LocalStore) LoadParticipant(_ context.Context, roomName livekit.RoomName, identity livekit.ParticipantIdentity) (*livekit.ParticipantInfo, error) {
@@ -212,12 +250,12 @@ func (s *LocalStore) ListParticipants(_ context.Context, roomName livekit.RoomNa
 	return items, nil
 }
 
-func (s *LocalStore) DeleteParticipant(_ context.Context, roomName livekit.RoomName, identity livekit.ParticipantIdentity) error {
+func (s *LocalStore) DeleteParticipant(_ context.Context, roomName livekit.RoomName, identity livekit.ParticipantIdentity, sid livekit.ParticipantID) error {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
 	roomParticipants := s.participants[roomName]
-	if roomParticipants != nil {
+	if p := roomParticipants[identity]; p != nil && p.Sid == string(sid) {
 		delete(roomParticipants, identity)
 	}
 	return nil

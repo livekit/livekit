@@ -489,6 +489,19 @@ func (s *LivekitServer) healthCheck(w http.ResponseWriter, _ *http.Request) {
 
 // worker to perform periodic tasks per node
 func (s *LivekitServer) backgroundWorker() {
+	// reassertion makes Redis round trips for every room, so it runs on its own goroutine, and
+	// a slow Redis never holds up closing idle rooms
+	ctx, cancel := context.WithCancel(context.Background())
+	reassertDone := make(chan struct{})
+	go func() {
+		defer close(reassertDone)
+		s.roomManager.ReassertRoomsEvery(ctx, s.config.NodeStats.StatsUpdateInterval)
+	}()
+	defer func() {
+		cancel()
+		<-reassertDone
+	}()
+
 	roomTicker := time.NewTicker(1 * time.Second)
 	defer roomTicker.Stop()
 	for {

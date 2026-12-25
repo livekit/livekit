@@ -146,45 +146,64 @@ func (r *StandardRoomAllocator) CreateRoom(ctx context.Context, req *livekit.Cre
 	return rm, internal, req, created, nil
 }
 
+// maxPlacementAttempts bounds how often SelectRoomNode places a room again after another
+// placement changed the room's record since its lookup.
+const maxPlacementAttempts = 3
+
 func (r *StandardRoomAllocator) SelectRoomNode(ctx context.Context, roomName livekit.RoomName, nodeID livekit.NodeID) error {
-	// check if room already assigned
-	existing, err := r.router.GetNodeForRoom(ctx, roomName)
-	if !errors.Is(err, routing.ErrNotFound) && err != nil {
-		return err
-	}
-
-	// if already assigned and still available, keep it on that node
-	if err == nil && selector.IsAvailable(existing) {
-		// if node hosting the room is full, deny entry
-		if selector.LimitsReached(r.config.Limit, existing.Stats) {
-			return routing.ErrNodeLimitReached
-		}
-
-		return nil
-	}
-
-	// select a new node
-	if nodeID == "" {
-		nodes, err := r.router.ListNodes()
-		if err != nil {
+	// what the room's record names, as far as this call knows: the node of an unavailable
+	// assignment, or the node a lost compare-and-set found
+	var expected livekit.NodeID
+	for attempt := 0; attempt < maxPlacementAttempts; attempt++ {
+		// check if room already assigned
+		existing, err := r.router.GetNodeForRoom(ctx, roomName)
+		if !errors.Is(err, routing.ErrNotFound) && err != nil {
 			return err
 		}
 
-		node, err := r.selector.SelectNode(nodes)
+		// if already assigned and still available, keep it on that node
+		if err == nil {
+			if selector.IsAvailable(existing) {
+				// if node hosting the room is full, deny entry
+				if selector.LimitsReached(r.config.Limit, existing.Stats) {
+					return routing.ErrNodeLimitReached
+				}
+
+				return nil
+			}
+			expected = livekit.NodeID(existing.Id)
+		}
+
+		// select a new node
+		selected := nodeID
+		if selected == "" {
+			nodes, err := r.router.ListNodes()
+			if err != nil {
+				return err
+			}
+
+			node, err := r.selector.SelectNode(nodes)
+			if err != nil {
+				return err
+			}
+
+			selected = livekit.NodeID(node.Id)
+		}
+
+		// the write replaces only the record this lookup found, so a placement made since, by a
+		// join through another node or one held up past any lock lease, is never overwritten
+		current, err := r.router.CompareAndSetNodeForRoom(ctx, roomName, expected, selected)
 		if err != nil {
 			return err
 		}
-
-		nodeID = livekit.NodeID(node.Id)
+		if current == selected {
+			logger.Infow("selected node for room", "room", roomName, "selectedNodeID", selected)
+			return nil
+		}
+		// another placement won; the next lookup checks its node
+		expected = current
 	}
-
-	logger.Infow("selected node for room", "room", roomName, "selectedNodeID", nodeID)
-	err = r.router.SetNodeForRoom(ctx, roomName, nodeID)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return ErrRoomPlacementFailed
 }
 
 func (r *StandardRoomAllocator) ValidateCreateRoom(ctx context.Context, roomName livekit.RoomName) error {

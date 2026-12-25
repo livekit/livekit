@@ -34,6 +34,7 @@ import (
 	"github.com/livekit/protocol/utils/guid"
 	"github.com/livekit/psrpc"
 
+	"github.com/livekit/livekit-server/pkg/routing"
 	"github.com/livekit/livekit-server/version"
 )
 
@@ -124,7 +125,54 @@ func (s *RedisStore) Stop() {
 	}
 }
 
+// The public and internal hashes occupy different Cluster slots. Reserve each
+// field before taking a snapshot, then check and consume its reservation in
+// the same slot as the write. Ordinary writes and deletes revoke reservations,
+// including for absent fields. Expiry only discards stalled work.
+func roomRepairKey(hash, name string) string {
+	return "{" + hash + "}:repair:" + name
+}
+
+func roomPendingDeleteKey(hash, name string) string {
+	return "{" + hash + "}:pending-delete:" + name
+}
+
+func roomFieldKeys(hash, name string) []string {
+	return []string{hash, roomRepairKey(hash, name), roomPendingDeleteKey(hash, name)}
+}
+
+func (s *RedisStore) RepairRoom(ctx context.Context, name livekit.RoomName, snapshot RoomSnapshot) error {
+	token := guid.New("REPAIR")
+	pp := s.rc.Pipeline()
+	for _, hash := range []string{RoomsKey, RoomInternalKey} {
+		pp.Set(ctx, roomRepairKey(hash, string(name)), token, time.Minute)
+	}
+	if _, err := pp.Exec(ctx); err != nil {
+		return err
+	}
+	room, internal, err := snapshot()
+	if err != nil || room == nil {
+		return err
+	}
+	return s.storeRoom(ctx, room, internal, token)
+}
+
 func (s *RedisStore) StoreRoom(_ context.Context, room *livekit.Room, internal *livekit.RoomInternal) error {
+	return s.storeRoom(s.ctx, room, internal, "")
+}
+
+const storeRoomField = `
+if ARGV[2] ~= "" and redis.call("get", KEYS[2]) ~= ARGV[2] then
+	return 0
+end
+redis.call("del", KEYS[2], KEYS[3])
+if ARGV[3] then
+	return redis.call("hset", KEYS[1], ARGV[1], ARGV[3])
+end
+return redis.call("hdel", KEYS[1], ARGV[1])
+`
+
+func (s *RedisStore) storeRoom(ctx context.Context, room *livekit.Room, internal *livekit.RoomInternal, token string) error {
 	if room.CreationTime == 0 {
 		now := time.Now()
 		room.CreationTime = now.Unix()
@@ -137,7 +185,8 @@ func (s *RedisStore) StoreRoom(_ context.Context, room *livekit.Room, internal *
 	}
 
 	pp := s.rc.Pipeline()
-	pp.HSet(s.ctx, RoomsKey, room.Name, roomData)
+	pp.Eval(ctx, storeRoomField, roomFieldKeys(RoomsKey, room.Name), room.Name, token, roomData)
+	keys := roomFieldKeys(RoomInternalKey, room.Name)
 
 	var internalData []byte
 	if internal != nil {
@@ -145,12 +194,12 @@ func (s *RedisStore) StoreRoom(_ context.Context, room *livekit.Room, internal *
 		if err != nil {
 			return err
 		}
-		pp.HSet(s.ctx, RoomInternalKey, room.Name, internalData)
+		pp.Eval(ctx, storeRoomField, keys, room.Name, token, internalData)
 	} else {
-		pp.HDel(s.ctx, RoomInternalKey, room.Name)
+		pp.Eval(ctx, storeRoomField, keys, room.Name, token)
 	}
 
-	if _, err = pp.Exec(s.ctx); err != nil {
+	if _, err = pp.Exec(ctx); err != nil {
 		return errors.Wrap(err, "could not create room")
 	}
 	return nil
@@ -252,21 +301,185 @@ func (s *RedisStore) ListRooms(_ context.Context, roomNames []livekit.RoomName) 
 	return rooms, nil
 }
 
-func (s *RedisStore) DeleteRoom(ctx context.Context, roomName livekit.RoomName) error {
-	_, _, err := s.LoadRoom(ctx, roomName, false)
-	if err == ErrRoomNotFound {
-		return nil
-	}
-
+func (s *RedisStore) DeleteRoom(_ context.Context, roomName livekit.RoomName) error {
 	pp := s.rc.Pipeline()
-	pp.HDel(s.ctx, RoomsKey, string(roomName))
-	pp.HDel(s.ctx, RoomInternalKey, string(roomName))
+	for _, hash := range []string{RoomsKey, RoomInternalKey} {
+		pp.Eval(s.ctx, storeRoomField, roomFieldKeys(hash, string(roomName)), string(roomName), "")
+	}
 	pp.Del(s.ctx, RoomParticipantsPrefix+string(roomName))
 	pp.Del(s.ctx, AgentDispatchPrefix+string(roomName))
 	pp.Del(s.ctx, AgentJobPrefix+string(roomName))
 
-	_, err = pp.Exec(s.ctx)
+	_, err := pp.Exec(s.ctx)
 	return err
+}
+
+// Reserve deletes in each data slot first. Only once all five reservations
+// exist do we block scans in the route slot and renew the allocation lock.
+// Thus even a delete stalled beyond the lease has already lost permission
+// when the route can be reclaimed. Each script consumes its permission, so
+// retries cannot delete a subsequent owner's data.
+const (
+	cleanupLease     = 5 * time.Second
+	cleanupMarkerTTL = time.Minute
+)
+
+var renewRoomLock = redis.NewScript(`
+if redis.call("get", KEYS[1]) ~= ARGV[1] then
+	return 0
+end
+return redis.call("pexpire", KEYS[1], ARGV[2])
+`)
+
+// The longer-lived marker proves continuity across attempts. It cannot
+// authorize a delete by itself. Writes revoke it in the data's own slot,
+// including writes of identical values. Keep it through partial success so
+// a retry can check all five slots before issuing any more deletes.
+const reserveRoomDelete = `
+if ARGV[1] ~= "" and redis.call("get", KEYS[1]) ~= ARGV[1] then
+	return 0
+end
+redis.call("psetex", KEYS[1], ARGV[3], ARGV[2])
+redis.call("psetex", KEYS[2], ARGV[4], ARGV[2])
+return 1
+`
+
+const deleteRoomEntry = `
+if redis.call("get", KEYS[2]) ~= ARGV[1] or redis.call("get", KEYS[3]) ~= ARGV[1] then
+	return 0
+end
+redis.call("del", KEYS[3])
+if ARGV[2] then
+	redis.call("del", KEYS[4])
+	redis.call("hdel", KEYS[1], ARGV[2])
+else
+	redis.call("del", KEYS[1])
+end
+return 1
+`
+
+// Redis Cluster's CRC16 starts at zero. Prefixing a zero byte preserves
+// the slot of an existing key, even with arbitrary braces in a room name.
+func roomDataKeys(key string) []string {
+	return []string{key, "\x00\x00" + key}
+}
+
+func (s *RedisStore) DeleteRoomIfOwner(ctx context.Context, roomName livekit.RoomName, clear func(string) error) error {
+	name := string(roomName)
+	var entries [][]string
+	for _, hash := range []string{RoomsKey, RoomInternalKey} {
+		entries = append(entries, []string{hash, roomPendingDeleteKey(hash, name), "{" + hash + "}:delete:" + name, roomRepairKey(hash, name)})
+	}
+	for _, prefix := range []string{RoomParticipantsPrefix, AgentDispatchPrefix, AgentJobPrefix} {
+		key := prefix + name
+		entries = append(entries, append(roomDataKeys(key), "\x00"+key))
+	}
+
+	// After a successful clear, even a placement on this same node is
+	// new. Check for an absent record under the new gate instead of
+	// clearing the route a second time.
+	cleared := false
+	clearIfOwner := func(token string) error {
+		if !cleared {
+			err := clear(token)
+			cleared = err == nil
+			return err
+		}
+		exists, err := s.rc.HExists(s.ctx, routing.NodeRoomKey, name).Result()
+		if err != nil {
+			return err
+		}
+		if exists {
+			return routing.ErrRoomNotOnThisNode
+		}
+		return nil
+	}
+
+	var previous string
+	for range maxRetries {
+		token, err := s.LockRoom(ctx, roomName, cleanupLease)
+		if err != nil {
+			return err
+		}
+		started := time.Now()
+		err = s.deleteRoomAttempt(ctx, roomName, entries, previous, token, clearIfOwner)
+		if !errors.Is(err, routing.ErrRoomCleanupExpired) || ctx.Err() != nil || time.Since(started) >= cleanupMarkerTTL {
+			return err
+		}
+		previous = token
+	}
+	return routing.ErrRoomCleanupExpired
+}
+
+func (s *RedisStore) deleteRoomAttempt(ctx context.Context, roomName livekit.RoomName, entries [][]string, previous, token string, clear func(string) error) error {
+	// If the delete pipeline fails, commands may still be in flight. Leave
+	// both leases to expire after the delete permissions in that case.
+	release := true
+	defer func() {
+		if release {
+			_ = s.UnlockRoom(ctx, roomName, token)
+		}
+	}()
+
+	name := string(roomName)
+	pp := s.rc.Pipeline()
+	for _, keys := range entries {
+		pp.Eval(s.ctx, reserveRoomDelete, keys[1:3], previous, token, cleanupMarkerTTL.Milliseconds(), cleanupLease.Milliseconds())
+	}
+	reservations, err := pp.Exec(s.ctx)
+	if err != nil {
+		return err
+	}
+	for _, cmd := range reservations {
+		if cmd.(*redis.Cmd).Val() != int64(1) {
+			// A write or a different cleanup superseded this one.
+			return routing.ErrRoomNotOnThisNode
+		}
+	}
+	gate := routing.RoomCleanupKey(roomName)
+	locked, err := s.rc.SetNX(s.ctx, gate, token, cleanupLease).Result()
+	if err != nil {
+		return err
+	}
+	if !locked {
+		return ErrRoomLockFailed
+	}
+	defer func() {
+		if release {
+			_ = s.unlockScript.Run(s.ctx, s.rc, []string{gate}, token).Err()
+		}
+	}()
+	renewed, err := renewRoomLock.Run(s.ctx, s.rc, []string{RoomLockPrefix + name}, token, cleanupLease.Milliseconds()).Int()
+	if err != nil {
+		return err
+	}
+	if renewed == 0 {
+		// The first reservations may have landed after losing the lock.
+		// They cannot establish ownership for a fresh attempt.
+		return ErrRoomLockFailed
+	}
+	if err := clear(token); err != nil {
+		return err
+	}
+
+	for _, keys := range entries {
+		if len(keys) == 4 {
+			pp.Eval(s.ctx, deleteRoomEntry, keys, token, name)
+		} else {
+			pp.Eval(s.ctx, deleteRoomEntry, keys, token)
+		}
+	}
+	cmds, err := pp.Exec(s.ctx)
+	if err != nil {
+		release = false
+		return err
+	}
+	for _, cmd := range cmds {
+		if cmd.(*redis.Cmd).Val() != int64(1) {
+			return routing.ErrRoomCleanupExpired
+		}
+	}
+	return nil
 }
 
 func (s *RedisStore) LockRoom(_ context.Context, roomName livekit.RoomName, duration time.Duration) (string, error) {
@@ -309,6 +522,11 @@ func (s *RedisStore) UnlockRoom(_ context.Context, roomName livekit.RoomName, ui
 	return nil
 }
 
+var storeRoomDataScript = redis.NewScript(`
+redis.call("del", KEYS[2])
+return redis.call("hset", KEYS[1], ARGV[1], ARGV[2])
+`)
+
 func (s *RedisStore) StoreParticipant(_ context.Context, roomName livekit.RoomName, participant *livekit.ParticipantInfo) error {
 	key := RoomParticipantsPrefix + string(roomName)
 
@@ -317,7 +535,46 @@ func (s *RedisStore) StoreParticipant(_ context.Context, roomName livekit.RoomNa
 		return err
 	}
 
-	return s.rc.HSet(s.ctx, key, participant.Identity, data).Err()
+	return storeRoomDataScript.Run(s.ctx, s.rc, roomDataKeys(key), participant.Identity, data).Err()
+}
+
+var repairParticipantScript = redis.NewScript(`
+local observed = redis.call("hget", KEYS[1], ARGV[1])
+if (not ARGV[3] and not observed) or (ARGV[3] and observed == ARGV[3]) then
+	redis.call("del", KEYS[2])
+	redis.call("hset", KEYS[1], ARGV[1], ARGV[2])
+	return 1
+end
+return 0
+`)
+
+func (s *RedisStore) RepairParticipant(_ context.Context, roomName livekit.RoomName, observed, participant *livekit.ParticipantInfo) (bool, error) {
+	key := RoomParticipantsPrefix + string(roomName)
+	data, err := proto.Marshal(participant)
+	if err != nil {
+		return false, err
+	}
+	if observed == nil {
+		return repairParticipantScript.Run(s.ctx, s.rc, roomDataKeys(key), participant.Identity, data).Bool()
+	}
+
+	// Compare the observed value, then use the exact bytes we read for the
+	// atomic comparison. Re-encoding the same protobuf need not produce identical bytes.
+	raw, err := s.rc.HGet(s.ctx, key, participant.Identity).Result()
+	if err == redis.Nil {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var current livekit.ParticipantInfo
+	if err := proto.Unmarshal([]byte(raw), &current); err != nil {
+		return false, err
+	}
+	if !proto.Equal(&current, observed) {
+		return false, nil
+	}
+	return repairParticipantScript.Run(s.ctx, s.rc, roomDataKeys(key), participant.Identity, data, raw).Bool()
 }
 
 func (s *RedisStore) LoadParticipant(_ context.Context, roomName livekit.RoomName, identity livekit.ParticipantIdentity) (*livekit.ParticipantInfo, error) {
@@ -361,10 +618,46 @@ func (s *RedisStore) ListParticipants(_ context.Context, roomName livekit.RoomNa
 	return participants, nil
 }
 
-func (s *RedisStore) DeleteParticipant(_ context.Context, roomName livekit.RoomName, identity livekit.ParticipantIdentity) error {
+// deleteIfUnchangedScript deletes a hash field (ARGV[1]) only while it holds the given value
+// (ARGV[2]), and returns 1 when it deleted the field.
+var deleteIfUnchangedScript = redis.NewScript(`
+if redis.call("hget", KEYS[1], ARGV[1]) == ARGV[2] then
+	return redis.call("hdel", KEYS[1], ARGV[1])
+end
+return 0
+`)
+
+func (s *RedisStore) DeleteParticipant(_ context.Context, roomName livekit.RoomName, identity livekit.ParticipantIdentity, sid livekit.ParticipantID) error {
 	key := RoomParticipantsPrefix + string(roomName)
 
-	return s.rc.HDel(s.ctx, key, string(identity)).Err()
+	// The entry is deleted only while it holds the value read here, compared and deleted in one
+	// script on the participant's own field, so other participants' writes and deletes never
+	// make it fail. Only a write of the same identity between the read and the delete does,
+	// and the read is then made again.
+	for range 10 {
+		data, err := s.rc.HGet(s.ctx, key, string(identity)).Result()
+		if err == redis.Nil {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		pi := livekit.ParticipantInfo{}
+		if err := proto.Unmarshal([]byte(data), &pi); err != nil {
+			return err
+		}
+		if pi.Sid != string(sid) {
+			// a newer session of the identity
+			return nil
+		}
+		deleted, err := deleteIfUnchangedScript.Run(s.ctx, s.rc, []string{key}, string(identity), data).Int()
+		if err != nil {
+			return err
+		}
+		if deleted == 1 {
+			return nil
+		}
+	}
+	return errors.New("could not delete participant: its entry kept changing")
 }
 
 func (s *RedisStore) StoreEgress(_ context.Context, info *livekit.EgressInfo) error {
@@ -883,7 +1176,7 @@ func (s *RedisStore) StoreAgentDispatch(_ context.Context, dispatch *livekit.Age
 		return err
 	}
 
-	return s.rc.HSet(s.ctx, key, di.Id, data).Err()
+	return storeRoomDataScript.Run(s.ctx, s.rc, roomDataKeys(key), di.Id, data).Err()
 }
 
 // This will not delete the jobs created by the dispatch
@@ -949,7 +1242,7 @@ func (s *RedisStore) StoreAgentJob(_ context.Context, job *livekit.Job) error {
 		return err
 	}
 
-	return s.rc.HSet(s.ctx, key, job.Id, data).Err()
+	return storeRoomDataScript.Run(s.ctx, s.rc, roomDataKeys(key), job.Id, data).Err()
 }
 
 func (s *RedisStore) DeleteAgentJob(_ context.Context, job *livekit.Job) error {

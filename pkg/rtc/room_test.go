@@ -383,6 +383,12 @@ func TestPushAndDequeueUpdates(t *testing.T) {
 	}
 }
 
+// Keep the callback and method signatures usable by existing callers.
+var _ interface {
+	Close(types.RoomCloseReason)
+	OnClose(func(types.RoomCloseReason))
+} = (*Room)(nil)
+
 func TestRoomClosure(t *testing.T) {
 	t.Run("room closes after participant leaves", func(t *testing.T) {
 		rm := newRoomWithParticipants(t, testRoomOpts{num: 1})

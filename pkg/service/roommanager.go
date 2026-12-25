@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pkg/errors"
@@ -96,6 +97,27 @@ type RoomManager struct {
 	bus               psrpc.MessageBus
 
 	rooms map[livekit.RoomName]*rtc.Room
+	// roomLocks serializes a room's reassertion with its close cleanup
+	roomLocks roomLocks
+	// roomCreations serializes allocation and publication with destructive cleanup by name.
+	// A join can replace a closed instance even while its reassertion still holds roomLocks.
+	roomCreations roomLocks
+	// One permit per active repair, held through completion even on timeout.
+	reassertSlots chan struct{}
+	// Start a partial scan at the first room deferred by the last one. Protected by lock.
+	reassertNext livekit.RoomName
+	// superseded holds the rooms closing because another node runs them; they write nothing
+	// to the room's store entries, which belong to that node
+	superseded sync.Map
+	// unconfirmed holds, per room, a record naming a node that hasn't confirmed running it
+	unconfirmed sync.Map
+	// idleCleanups counts asynchronous idle and shutdown cleanups.
+	// Idle rooms may still close while Stop waits.
+	idleCleanups atomic.Int64
+	// Room cleanup outlives the create RPC. Stop still makes the initial
+	// cleanup attempt, but does not start another lease after expiry.
+	cleanupCtx         context.Context
+	stopCleanupRetries context.CancelFunc
 
 	roomServers                  utils.MultitonService[rpc.RoomTopic]
 	agentDispatchServers         utils.MultitonService[rpc.RoomTopic]
@@ -152,7 +174,8 @@ func NewLocalRoomManager(
 		forwardStats:      forwardStats,
 		subscribePacer:    rtc.NewSubscribePacer(conf.Limit.SubscribePaceShadowRates),
 
-		rooms: make(map[livekit.RoomName]*rtc.Room),
+		rooms:         make(map[livekit.RoomName]*rtc.Room),
+		reassertSlots: make(chan struct{}, maxReassertInFlight),
 
 		iceConfigCache: sutils.NewIceConfigCache[iceConfigCacheKey](0),
 
@@ -166,9 +189,11 @@ func NewLocalRoomManager(
 		},
 	}
 
+	r.cleanupCtx, r.stopCleanupRetries = context.WithCancel(context.Background())
 	initialized := false
 	defer func() {
 		if !initialized {
+			r.stopCleanupRetries()
 			r.cleanupOwnedResources()
 		}
 	}()
@@ -227,33 +252,108 @@ func (r *RoomManager) GetRoom(_ context.Context, roomName livekit.RoomName) *rtc
 	return r.rooms[roomName]
 }
 
-// deleteRoom completely deletes all room information, including active sessions, room store, and routing info
+// A room may have been allocated since its old instance left the map.
+// Keep the creation lock from this check through both deletes.
 func (r *RoomManager) deleteRoom(ctx context.Context, roomName livekit.RoomName) error {
+	unlock := r.roomCreations.lock(roomName)
+	defer unlock()
+	if r.GetRoom(ctx, roomName) != nil {
+		return nil
+	}
 	logger.Infow("deleting room state", "room", roomName)
+	err := r.roomStore.DeleteRoomIfOwner(ctx, roomName, func(token string) error {
+		return r.router.ClearRoomState(ctx, roomName, token)
+	})
+	if errors.Is(err, routing.ErrRoomNotOnThisNode) {
+		logger.Infow("room ownership changed, keeping its state", "room", roomName)
+		return nil
+	}
+	return err
+}
+
+// cleanUpClosedRoom removes a closed room instance from the room map, and deletes the room's
+// record and store entries unless another instance runs the room: a newer one on this node, or,
+// when the instance was superseded, the one on the recorded node. It waits for any reassertion of
+// the room.
+func (r *RoomManager) cleanUpClosedRoom(ctx context.Context, newRoom *rtc.Room, reason types.RoomCloseReason) error {
+	// Drain before removing the map entry. A creator that still sees this
+	// closed instance also waits for its writes before allocating a replacement.
+	<-newRoom.StoreWritesDone()
+	unlock := r.roomLocks.lock(newRoom.Name())
+	defer unlock()
+	return r.cleanUpClosedRoomLocked(ctx, newRoom, reason)
+}
+
+// cleanUpClosedRoomLocked is cleanUpClosedRoom for a caller holding the room's lock, or Stop
+// cleaning up a room whose cleanup is still waiting for it.
+func (r *RoomManager) cleanUpClosedRoomLocked(ctx context.Context, newRoom *rtc.Room, reason types.RoomCloseReason) error {
+	roomName := newRoom.Name()
+	// The map entry and the superseded mark are taken together under the map's lock, so of two
+	// cleanups of one instance (Stop's, and the room's own when it gets the room's lock), the one
+	// that removes the instance from the map is the one that sees its mark.
 	r.lock.Lock()
-	delete(r.rooms, roomName)
+	current := r.rooms[roomName] == newRoom
+	if current {
+		delete(r.rooms, roomName)
+	}
+	_, superseded := r.superseded.LoadAndDelete(newRoom)
 	r.lock.Unlock()
-
-	var err, err2 error
-	wg := sync.WaitGroup{}
-	wg.Add(2)
-	// clear routing information
-	go func() {
-		defer wg.Done()
-		err = r.router.ClearRoomState(ctx, roomName)
-	}()
-	// also delete room from db
-	go func() {
-		defer wg.Done()
-		err2 = r.roomStore.DeleteRoom(ctx, roomName)
-	}()
-
-	wg.Wait()
-	if err2 != nil {
-		err = err2
+	if !current {
+		// a join that found this room closed made a newer instance of it, which runs the room
+		// now and holds its record, store entries and confirmation; or Stop has cleaned this
+		// instance up already
+		newRoom.Logger().Infow("room closed, its state is kept by a newer instance or already cleaned up")
+		return nil
+	}
+	r.unconfirmed.Delete(roomName)
+	if err := r.router.ReleaseRoomNode(context.Background(), roomName); err != nil {
+		newRoom.Logger().Warnw("could not release room node", err)
+	}
+	// a superseded copy leaves the record and store entries to the node that runs the room
+	if !superseded && reason != types.RoomCloseReasonSuperseded {
+		if err := r.deleteRoom(ctx, roomName); err != nil {
+			newRoom.Logger().Errorw("could not delete room", err)
+			return err
+		}
 	}
 
-	return err
+	newRoom.Logger().Infow("room closed")
+	return nil
+}
+
+// stopCleanupWait bounds the shared wait for outstanding writes and reassertions.
+var stopCleanupWait = 5 * time.Second
+
+// After the deadline, Stop can bypass a stalled repair because its reservation
+// is revoked by deletion. An ordinary write has no such reservation, so leave
+// cleanup to the waiting goroutine if that write still hasn't returned.
+func (r *RoomManager) finishIdleCleanups() {
+	deadline := time.Now().Add(stopCleanupWait)
+	for r.idleCleanups.Load() > 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if r.idleCleanups.Load() == 0 {
+		return
+	}
+
+	r.lock.RLock()
+	var pending []*rtc.Room
+	for _, room := range r.rooms {
+		if room.IsClosed() {
+			pending = append(pending, room)
+		}
+	}
+	r.lock.RUnlock()
+	for _, room := range pending {
+		select {
+		case <-room.StoreWritesDone():
+		default:
+			room.Logger().Warnw("room cleanup deferred until outstanding writes finish", nil)
+			continue
+		}
+		room.Logger().Warnw("room's cleanup is still waiting for its reassertion, cleaning it up now", nil)
+		r.cleanUpClosedRoomLocked(r.cleanupCtx, room, types.RoomCloseReasonIdleTimeout)
+	}
 }
 
 func (r *RoomManager) CloseIdleRooms() {
@@ -279,6 +379,7 @@ func (r *RoomManager) HasParticipants() bool {
 }
 
 func (r *RoomManager) Stop() {
+	r.stopCleanupRetries()
 	// disconnect all clients
 	r.lock.RLock()
 	rooms := slices.Collect(maps.Values(r.rooms))
@@ -287,6 +388,7 @@ func (r *RoomManager) Stop() {
 	for _, room := range rooms {
 		room.Close(types.RoomCloseReasonServerShutdown)
 	}
+	r.finishIdleCleanups()
 
 	r.roomServers.Kill()
 	r.agentDispatchServers.Kill()
@@ -620,16 +722,11 @@ func (r *RoomManager) StartSession(
 		}
 	}
 
-	if err = r.roomStore.StoreParticipant(ctx, room.Name(), participant.ToProto()); err != nil {
-		pLogger.Errorw("could not store participant", err)
-	}
+	r.persistParticipant(ctx, room, participant, false)
 
 	persistRoomForParticipantCount := func(proto *livekit.Room) {
-		if !participant.Hidden() && !room.IsClosed() {
-			err = r.roomStore.StoreRoom(ctx, proto, room.Internal())
-			if err != nil {
-				logger.Errorw("could not store room", err)
-			}
+		if !participant.Hidden() {
+			r.persistRoom(ctx, room, proto)
 		}
 	}
 
@@ -641,7 +738,9 @@ func (r *RoomManager) StartSession(
 	participant.AddOnClose(types.ParticipantCloseKeyNormal, func(p types.LocalParticipant) {
 		participantServerClosers.Close()
 
-		if err := r.roomStore.DeleteParticipant(ctx, room.Name(), p.Identity()); err != nil {
+		// This delete is conditional on the departing session's SID and
+		// must still run when a replacement takes over the room.
+		if err := r.roomStore.DeleteParticipant(ctx, room.Name(), p.Identity(), p.ID()); err != nil {
 			pLogger.Errorw("could not delete participant", err)
 		}
 
@@ -671,16 +770,93 @@ func (r *RoomManager) StartSession(
 	return nil
 }
 
+func (r *RoomManager) persistRoom(ctx context.Context, room *rtc.Room, info *livekit.Room) {
+	room.PersistIfOpen(func() {
+		if !r.isSuperseded(room) {
+			if err := r.roomStore.StoreRoom(ctx, info, room.Internal()); err != nil {
+				room.Logger().Errorw("could not store room", err)
+			}
+		}
+	})
+}
+
+func (r *RoomManager) persistParticipant(ctx context.Context, room *rtc.Room, p types.Participant, joining bool) {
+	room.PersistIfOpen(func() {
+		if p.IsClosed() || p.IsDisconnected() || r.isSuperseded(room) {
+			return
+		}
+		// Only Join can replace another SID. It holds the room lock through
+		// publication, so neither path may look the participant up in the room.
+		var err error
+		if joining {
+			err = r.roomStore.StoreParticipant(ctx, room.Name(), p.ToProto())
+		} else {
+			err = r.updateParticipant(ctx, room.Name(), p)
+		}
+		if err != nil {
+			room.Logger().Errorw("could not store participant", err)
+		}
+		// Even a timed-out write can land after the leave callback's delete.
+		// Reconcile before a replacement room can inherit the store. Join
+		// can hold the room lock here, so check only the participant itself.
+		if p.IsClosed() || p.IsDisconnected() {
+			if err := r.deleteParticipantAfterWrite(ctx, room.Name(), p, 5*time.Second); err != nil {
+				room.Logger().Errorw("could not delete participant", err)
+			}
+		}
+	})
+}
+
+func (r *RoomManager) updateParticipant(ctx context.Context, name livekit.RoomName, p types.Participant) error {
+	for range 10 {
+		observed, err := r.roomStore.LoadParticipant(ctx, name, p.Identity())
+		if err != nil && !errors.Is(err, ErrParticipantNotFound) {
+			return err
+		}
+		if p.IsClosed() || p.IsDisconnected() || (observed != nil && observed.Sid != string(p.ID())) {
+			return nil
+		}
+		// A join or another update can win after the read, even for a missing
+		// entry. On conflict, check the SID again and take a fresh snapshot
+		// so an older callback never retries with stale participant state.
+		stored, err := r.roomStore.RepairParticipant(ctx, name, observed, p.ToProto())
+		if err != nil || stored {
+			return err
+		}
+	}
+	return errors.New("could not update participant: its entry kept changing")
+}
+
+func (r *RoomManager) deleteParticipantAfterWrite(ctx context.Context, name livekit.RoomName, p types.Participant, timeout time.Duration) error {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancel()
+	return r.roomStore.DeleteParticipant(cleanup, name, p.Identity(), p.ID())
+}
+
 // create the actual room object, to be used on RTC node
 func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.CreateRoomRequest) (*rtc.Room, error) {
 	roomName := livekit.RoomName(createRoom.Name)
 
-	r.lock.RLock()
-	lastSeenRoom := r.rooms[roomName]
-	r.lock.RUnlock()
+	if room := r.GetRoom(ctx, roomName); room != nil && room.Hold() {
+		return room, nil
+	}
 
-	if lastSeenRoom != nil && lastSeenRoom.Hold() {
-		return lastSeenRoom, nil
+	// The allocator stores the room before we publish it. Protect the entire gap
+	// from a previous instance's cleanup, then check for a concurrent creator.
+	unlock := r.roomCreations.lock(roomName)
+	if room := r.GetRoom(ctx, roomName); room != nil {
+		if room.Hold() {
+			unlock()
+			return room, nil
+		}
+		// The allocator can reuse the SID. Wait for this instance's writes,
+		// independently of any repair or cleanup waiting on roomLocks.
+		select {
+		case <-room.StoreWritesDone():
+		case <-ctx.Done():
+			unlock()
+			return nil, ctx.Err()
+		}
 	}
 
 	// create new room, get details first
@@ -688,21 +864,14 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 	// composite egress from the preset, which RoomInternal has no field for, is started
 	ri, internal, createRoom, created, err := r.roomAllocator.CreateRoom(ctx, createRoom, true)
 	if err != nil {
+		unlock()
 		return nil, err
 	}
 
 	r.lock.Lock()
-
-	currentRoom := r.rooms[roomName]
-	for currentRoom != lastSeenRoom {
+	finish := func() {
 		r.lock.Unlock()
-		if currentRoom != nil && currentRoom.Hold() {
-			return currentRoom, nil
-		}
-
-		lastSeenRoom = currentRoom
-		r.lock.Lock()
-		currentRoom = r.rooms[roomName]
+		unlock()
 	}
 
 	// construct ice servers
@@ -713,7 +882,7 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 	killRoomServer := r.roomServers.Replace(roomTopic, roomServer)
 	if err := roomServer.RegisterAllRoomTopics(roomTopic); err != nil {
 		killRoomServer()
-		r.lock.Unlock()
+		finish()
 		return nil, err
 	}
 	agentDispatchServer := must.Get(rpc.NewTypedAgentDispatchInternalServer(r, r.bus))
@@ -721,11 +890,11 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 	if err := agentDispatchServer.RegisterAllRoomTopics(roomTopic); err != nil {
 		killRoomServer()
 		killDispServer()
-		r.lock.Unlock()
+		finish()
 		return nil, err
 	}
 
-	newRoom.OnClose(func(reason types.RoomCloseReason) {
+	newRoom.OnCloseWithError(func(reason types.RoomCloseReason) error {
 		killRoomServer()
 		killDispServer()
 
@@ -733,30 +902,31 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 		r.telemetry.RoomEnded(ctx, roomInfo, reason.ToProto())
 		prometheus.RoomEnded(time.Unix(roomInfo.CreationTime, 0))
 		prometheus.RoomIncludedEnded(roomName)
-		if err := r.deleteRoom(ctx, roomName); err != nil {
-			newRoom.Logger().Errorw("could not delete room", err)
+		if reason == types.RoomCloseReasonIdleTimeout || reason == types.RoomCloseReasonServerShutdown {
+			// Even after ordinary writes drain, a repair can still hold the
+			// room's lock. Stop waits for both in finishIdleCleanups.
+			r.idleCleanups.Add(1)
+			go func() {
+				defer r.idleCleanups.Add(-1)
+				r.cleanUpClosedRoom(r.cleanupCtx, newRoom, reason)
+			}()
+			return nil
 		}
-
-		newRoom.Logger().Infow("room closed")
+		return r.cleanUpClosedRoom(r.cleanupCtx, newRoom, reason)
 	})
 
 	newRoom.OnRoomUpdated(func() {
-		if err := r.roomStore.StoreRoom(ctx, newRoom.ToProto(), newRoom.Internal()); err != nil {
-			newRoom.Logger().Errorw("could not handle metadata update", err)
-		}
+		r.persistRoom(ctx, newRoom, newRoom.ToProto())
 	})
 
-	newRoom.OnParticipantChanged(func(p types.Participant) {
-		if !p.IsDisconnected() {
-			if err := r.roomStore.StoreParticipant(ctx, roomName, p.ToProto()); err != nil {
-				newRoom.Logger().Errorw("could not handle participant change", err)
-			}
-		}
-	})
+	newRoom.OnParticipantJoinAndChange(
+		func(p types.Participant) { r.persistParticipant(ctx, newRoom, p, true) },
+		func(p types.Participant) { r.persistParticipant(ctx, newRoom, p, false) },
+	)
 
 	r.rooms[roomName] = newRoom
 
-	r.lock.Unlock()
+	finish()
 
 	newRoom.Hold()
 
@@ -979,18 +1149,15 @@ func (r *RoomManager) PerformRpc(ctx context.Context, req *livekit.PerformRpcReq
 }
 
 func (r *RoomManager) DeleteRoom(ctx context.Context, req *livekit.DeleteRoomRequest) (*livekit.DeleteRoomResponse, error) {
-	room := r.GetRoom(ctx, livekit.RoomName(req.Room))
-	if room == nil {
-		// special case of a non-RTC room e.g. room created but no participants joined
-		logger.Debugw("Deleting non-rtc room, loading from roomstore")
-		err := r.roomStore.DeleteRoom(ctx, livekit.RoomName(req.Room))
-		if err != nil {
-			logger.Debugw("Error deleting non-rtc room", "err", err)
+	name := livekit.RoomName(req.Room)
+	if room := r.GetRoom(ctx, name); room != nil {
+		room.Logger().Infow("deleting room")
+		if err := room.CloseWithError(types.RoomCloseReasonAPIDelete); err != nil {
 			return nil, err
 		}
-	} else {
-		room.Logger().Infow("deleting room")
-		room.Close(types.RoomCloseReasonAPIDelete)
+	} else if err := r.deleteRoom(ctx, name); err != nil {
+		// A stored room need not have an RTC instance.
+		return nil, err
 	}
 	return &livekit.DeleteRoomResponse{}, nil
 }
