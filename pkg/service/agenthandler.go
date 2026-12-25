@@ -753,11 +753,23 @@ func (h *AgentHandler) JobRequest(ctx context.Context, job *livekit.Job) (*rpc.J
 		}
 	}()
 
+	// The queue only offers a job until this time, so that an offer has its full time
+	// before the request expires. An older client does not set created_at. Its requests
+	// may be too short to leave any time.
+	deadline, hasDeadline := ctx.Deadline()
+	latest := deadline.Add(-agent.AssignJobTimeout - time.Second)
+	canWait := func() bool {
+		tooLate := hasDeadline && job.CreatedAt != 0 && !time.Now().Before(latest)
+		return h.jobQueueTimeout >= 0 && !tooLate
+	}
+
 	// Nobody waits: ask a worker without the queue. Then the job goes to the queue,
-	// where later jobs cannot pass it. Without a queue, it asks all workers.
+	// where later jobs cannot pass it. Without a queue, or if it is too late for that,
+	// it asks all workers.
 	for {
+		wait := canWait()
 		h.mu.Lock()
-		if len(h.jobQueues[key]) != 0 {
+		if wait && len(h.jobQueues[key]) != 0 {
 			h.mu.Unlock()
 			break
 		}
@@ -768,7 +780,7 @@ func (h *AgentHandler) JobRequest(ctx context.Context, job *livekit.Job) (*rpc.J
 		selected, err := h.selectWorkerWeightedByLoadLocked(key, func(w *agent.Worker) bool {
 			return notAsked(w) && !h.workerCapacity[w].isSilent()
 		})
-		if err != nil && h.jobQueueTimeout < 0 {
+		if err != nil && !wait {
 			// else the queue asks a silent worker if there is no other one
 			selected, err = h.selectWorkerWeightedByLoadLocked(key, notAsked)
 		}
@@ -790,22 +802,19 @@ func (h *AgentHandler) JobRequest(ctx context.Context, job *livekit.Job) (*rpc.J
 		h.mu.Lock()
 		h.jobDeclinedLocked(j, selected, err)
 		h.mu.Unlock()
-		if h.jobQueueTimeout >= 0 {
+		if canWait() {
 			break
 		}
 	}
 
 	j.stop = time.Now().Add(h.jobQueueTimeout)
 	comesBack := false
-	if deadline, ok := ctx.Deadline(); ok {
-		// Leave an offer its full time before the request expires. The client gets
-		// an answer that way, and asks again if there is time left. An older client
-		// does not come back at once. It does not set created_at, so the job seems too old here.
-		latest := deadline.Add(-agent.AssignJobTimeout - time.Second)
-		if time.Now().Before(latest) && latest.Before(j.stop) {
-			j.stop = latest
-			comesBack = latest.Sub(time.Unix(0, job.CreatedAt)) < h.jobQueueTimeout
-		}
+	if hasDeadline && latest.Before(j.stop) && (job.CreatedAt != 0 || time.Now().Before(latest)) {
+		// The client gets an answer before the request expires, and asks again if there
+		// is time left. An older client does not come back at once. The job seems too
+		// old here without created_at.
+		j.stop = latest
+		comesBack = latest.Sub(time.Unix(0, job.CreatedAt)) < h.jobQueueTimeout
 	}
 	expired := time.NewTimer(time.Until(j.stop))
 	defer expired.Stop()
