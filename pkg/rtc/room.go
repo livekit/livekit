@@ -226,7 +226,7 @@ func (ad *agentDispatch) jobsLaunching() (noWorkers *atomic.Bool, jobsLaunched f
 	}
 }
 
-// hasPendingJobs does not count jobs for which the agent has no workers. For
+// hasPendingJobs does not count jobs of a named agent that has no workers for them. For
 // example, an agent that only takes room jobs is also asked for participant jobs.
 func (ad *agentDispatch) hasPendingJobs() bool {
 	ad.lock.Lock()
