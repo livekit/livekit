@@ -16,6 +16,8 @@ package routing
 
 import (
 	"errors"
+
+	"github.com/livekit/psrpc"
 )
 
 var (
@@ -29,8 +31,18 @@ var (
 	ErrChannelClosed        = errors.New("channel closed")
 	ErrChannelFull          = errors.New("channel is full")
 
+	// ErrRoomOnAnotherNode is what a node answers to a create of a room that another node holds. It is
+	// not retried against the same node: the caller looks the node of the room up again.
+	ErrRoomOnAnotherNode = psrpc.NewErrorf(psrpc.Aborted, "room is hosted on another node, try again")
+
 	// errors when starting signal connection
 	ErrRequestChannelClosed       = errors.New("request channel closed")
 	ErrCouldNotMigrateParticipant = errors.New("could not migrate participant")
 	ErrClientInfoNotSet           = errors.New("client info not set")
 )
+
+// IsRoomOnAnotherNode tells whether err is ErrRoomOnAnotherNode, also when it came from another node.
+func IsRoomOnAnotherNode(err error) bool {
+	code, ok := psrpc.GetErrorCode(err)
+	return ok && code == psrpc.Aborted
+}

@@ -42,6 +42,19 @@ const (
 
 var _ Router = (*RedisRouter)(nil)
 
+// createRoomNodeAttempts is how many times CreateRoom looks up the node of a room, when each node it
+// asks says that another node holds the room.
+const createRoomNodeAttempts = 3
+
+// claimNodeForRoomScript sets the node of a room only if the room has none, and returns the node the
+// room has afterwards.
+var claimNodeForRoomScript = redis.NewScript(`
+if redis.call("hsetnx", KEYS[1], ARGV[1], ARGV[2]) == 1 then
+	return ARGV[2]
+end
+return redis.call("hget", KEYS[1], ARGV[1])
+`)
+
 // RedisRouter uses Redis pub/sub to route signaling messages across different nodes
 // It relies on the RTC node to be the primary driver of the participant connection.
 // Because
@@ -113,6 +126,14 @@ func (r *RedisRouter) SetNodeForRoom(_ context.Context, roomName livekit.RoomNam
 	return r.rc.HSet(r.ctx, NodeRoomKey, string(roomName), string(nodeID)).Err()
 }
 
+func (r *RedisRouter) ClaimNodeForRoom(_ context.Context, roomName livekit.RoomName, nodeID livekit.NodeID) (livekit.NodeID, error) {
+	holder, err := claimNodeForRoomScript.Run(r.ctx, r.rc, []string{NodeRoomKey}, string(roomName), string(nodeID)).Text()
+	if err != nil {
+		return "", errors.Wrap(err, "could not claim node for room")
+	}
+	return livekit.NodeID(holder), nil
+}
+
 func (r *RedisRouter) ClearRoomState(_ context.Context, roomName livekit.RoomName) error {
 	if err := r.rc.HDel(context.Background(), NodeRoomKey, string(roomName)).Err(); err != nil {
 		return errors.Wrap(err, "could not clear room state")
@@ -151,12 +172,20 @@ func (r *RedisRouter) ListNodes() ([]*livekit.Node, error) {
 }
 
 func (r *RedisRouter) CreateRoom(ctx context.Context, req *livekit.CreateRoomRequest) (res *livekit.Room, err error) {
-	rtcNode, err := r.GetNodeForRoom(ctx, livekit.RoomName(req.Name))
-	if err != nil {
-		return
-	}
+	// The node that answers can find that another node took the room while it waited for the room's
+	// teardown. Retrying that node cannot help, so look the node of the room up again.
+	for attempt := 1; ; attempt++ {
+		var rtcNode *livekit.Node
+		rtcNode, err = r.GetNodeForRoom(ctx, livekit.RoomName(req.Name))
+		if err != nil {
+			return
+		}
 
-	return r.CreateRoomWithNodeID(ctx, req, livekit.NodeID(rtcNode.Id))
+		res, err = r.CreateRoomWithNodeID(ctx, req, livekit.NodeID(rtcNode.Id))
+		if !IsRoomOnAnotherNode(err) || attempt >= createRoomNodeAttempts {
+			return
+		}
+	}
 }
 
 // StartParticipantSignal signal connection sets up paths to the RTC node, and starts to route messages to that message queue

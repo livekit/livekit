@@ -145,6 +145,10 @@ type Room struct {
 	publisherUpdatesFlushQueued bool
 
 	closed chan struct{}
+	// cleaned is closed once the room's state (store, routing, manager entry) has been torn down.
+	cleaned     chan struct{}
+	cleanedOnce sync.Once
+	cleanupErr  error
 
 	trailer []byte
 
@@ -301,6 +305,7 @@ func NewRoom(
 		batchedUpdates:                       make(map[livekit.ParticipantIdentity]*ParticipantUpdate),
 		publisherUpdatesSentAt:               make(map[livekit.ParticipantIdentity]time.Time),
 		closed:                               make(chan struct{}),
+		cleaned:                              make(chan struct{}),
 		trailer:                              []byte(utils.RandomSecret()),
 		disconnectSignalOnResumeParticipants: make(map[livekit.ParticipantIdentity]time.Time),
 		disconnectSignalOnResumeNoMessagesParticipants: make(map[livekit.ParticipantIdentity]*disconnectSignalOnResumeNoMessages),
@@ -846,6 +851,20 @@ func (r *Room) Close(reason types.RoomCloseReason) {
 	if r.onClose != nil {
 		r.onClose(reason)
 	}
+}
+
+// Cleaned returns a channel closed once the room's shared state has been torn down after Close.
+func (r *Room) Cleaned() <-chan struct{} { return r.cleaned }
+
+// CleanupError returns the error of the teardown. It is only valid once Cleaned is closed.
+func (r *Room) CleanupError() error { return r.cleanupErr }
+
+// MarkCleaned is called by the room manager once teardown has finished, with its result.
+func (r *Room) MarkCleaned(err error) {
+	r.cleanedOnce.Do(func() {
+		r.cleanupErr = err
+		close(r.cleaned)
+	})
 }
 
 func (r *Room) OnClose(f func(types.RoomCloseReason)) {
