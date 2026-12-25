@@ -270,8 +270,8 @@ func (c *agentClient) dispatchJob(ctx context.Context, desc *JobRequest, topic, 
 		start := time.Now()
 		state, err := c.requestJob(ctx, topic, jobTypeTopic, job, deadline, setWaiting)
 		code, _ := psrpc.GetErrorCode(err)
-		noWorkers := code == psrpc.Unavailable && !waiting
-		setNoWorkers(noWorkers && desc.AgentName != "")
+		// An agent without a name can have one job per namespace, and they share NoWorkers.
+		setNoWorkers(code == psrpc.Unavailable && !waiting && desc.AgentName != "")
 		if err == nil {
 			if state.GetStatus() == livekit.JobStatus_JS_RUNNING {
 				result = JobAssigned
@@ -285,9 +285,7 @@ func (c *agentClient) dispatchJob(ctx context.Context, desc *JobRequest, topic, 
 			logger.Infow("job request cancelled", "jobID", job.Id, "jobType", desc.JobType, "agentName", desc.AgentName)
 			return
 		}
-		// An agent without a name is only asked if there are workers in its namespace, but
-		// they may be for another agent or type of job. A named agent may just be starting.
-		if deadline.IsZero() || !isRetriableJobError(err) || noWorkers && desc.AgentName == "" {
+		if deadline.IsZero() || !isRetriableJobError(err) {
 			logger.Infow("failed to send job request", "error", err, "jobID", job.Id, "jobType", desc.JobType, "agentName", desc.AgentName)
 			return
 		}

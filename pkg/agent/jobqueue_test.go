@@ -1815,20 +1815,28 @@ func TestJobWaitState(t *testing.T) {
 		require.False(t, noWorkers.Load(), "a worker took the job at once")
 	})
 
-	run(t, "an agent without a name is asked once for a type of job that it does not take", func(t *testing.T) {
+	run(t, "an agent without a name gets a job when it is back after a restart", func(t *testing.T) {
 		qt := newQueueTest(t, agent.Config{})
-		newSlotWorker(qt.server, "", nil).release()
-		other := qt.server.SimulateAgentWorker()
-		other.SendRegister(&livekit.RegisterWorkerRequest{Type: livekit.JobType_JT_PARTICIPANT, AgentName: "other"})
+		w := newSlotWorker(qt.server, "", nil)
+		w.release()
+		qt.requireResult(true, qt.launch(context.Background(), "", "first")) // the client knows the agent now
+		w.Close()
 		time.Sleep(100 * time.Millisecond)
-		start := time.Now()
-		inc := qt.client.LaunchJob(context.Background(), &agent.JobRequest{
-			JobType:     livekit.JobType_JT_PARTICIPANT,
-			Room:        &livekit.Room{Name: "room"},
-			Participant: &livekit.ParticipantInfo{Identity: "p"},
+		res := qt.launch(context.Background(), "", "second")
+		var noWorkers uatomic.Bool
+		qt.client.LaunchJob(context.Background(), &agent.JobRequest{
+			JobType:   livekit.JobType_JT_ROOM,
+			Room:      &livekit.Room{Name: "third"},
+			NoWorkers: &noWorkers,
 		})
-		inc.ForEach(func(*livekit.Job) { t.Error("got a worker") })
-		require.LessOrEqual(t, time.Since(start), agent.CheckEnabledTimeout)
+		time.Sleep(3 * time.Second)
+		require.False(t, noWorkers.Load(), "it is only for named agents")
+		w = newSlotWorker(qt.server, "", nil)
+		w.release()
+		w.release()
+		time.Sleep(10 * time.Second)
+		qt.requireResult(true, res)
+		require.ElementsMatch(t, []string{"second", "third"}, w.jobs())
 	})
 
 	run(t, "a job for an agent without workers does not wait", func(t *testing.T) {
