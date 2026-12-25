@@ -189,3 +189,68 @@ func TestConfigurePublisherAnswerRewritesOpusFmtpByKey(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigurePublisherAnswerSimulcastOfSVCTrack(t *testing.T) {
+	const svc = livekit.VideoLayer_MULTIPLE_SPATIAL_LAYERS_PER_STREAM
+	const simulcast = livekit.VideoLayer_ONE_SPATIAL_LAYER_PER_STREAM
+	testCases := []struct {
+		name           string
+		browser        string
+		browserVersion string
+		vp9Mode        livekit.VideoLayer_Mode
+		vp9Simulcast   bool
+	}{
+		{"webkit that offers svc as simulcast", "Safari", "27.2", svc, false},
+		{"webkit on ios", "Mobile Safari", "27.2.1", svc, false},
+		{"older webkit", "Safari", "27.1", svc, true},
+		{"other browser", "Chrome", "150.0", svc, true},
+		{"vp9 published as simulcast", "Safari", "27.2", simulcast, true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newParticipantForTest("test")
+			p.params.ClientInfo = ClientInfo{ClientInfo: &livekit.ClientInfo{
+				Sdk: livekit.ClientInfo_JS, Browser: tc.browser, BrowserVersion: tc.browserVersion,
+			}}
+			p.AddTrack(&livekit.AddTrackRequest{
+				Cid:  "primary",
+				Type: livekit.TrackType_VIDEO,
+				SimulcastCodecs: []*livekit.SimulcastCodec{
+					{Codec: "vp9", Cid: "primary", VideoLayerMode: tc.vp9Mode},
+					{Codec: "vp8", Cid: "backup"},
+				},
+			})
+			section := func(mid, cid, direction string) []string {
+				lines := []string{"m=video 9 UDP/TLS/RTP/SAVPF 96", "c=IN IP4 0.0.0.0", "a=mid:" + mid}
+				if cid != "" {
+					lines = append(lines, "a=msid:- "+cid)
+				}
+				return append(lines, "a=rtpmap:96 VP9/90000",
+					"a=rid:f "+direction, "a=rid:h "+direction, "a=rid:q "+direction, "a=simulcast:"+direction+" f;h;q")
+			}
+			description := func(sections ...[]string) string {
+				lines := []string{"v=0", "o=- 0 0 IN IP4 127.0.0.1", "s=-", "t=0 0"}
+				for _, s := range sections {
+					lines = append(lines, s...)
+				}
+				return strings.Join(append(lines, ""), "\r\n")
+			}
+			offer := &sdp.SessionDescription{}
+			require.NoError(t, offer.UnmarshalString(description(section("0", "primary", "send"), section("1", "backup", "send"))))
+			p.TransportManager.publisher.setRemoteOfferParsed(webrtc.SDPTypeOffer, offer)
+
+			answer := p.configurePublisherAnswer(webrtc.SessionDescription{
+				Type: webrtc.SDPTypeAnswer,
+				SDP:  description(section("0", "", "recv"), section("1", "", "recv")),
+			})
+			parsed, err := answer.Unmarshal()
+			require.NoError(t, err)
+			for i, want := range []bool{tc.vp9Simulcast, true} {
+				for _, key := range []string{"simulcast", "rid"} {
+					_, ok := parsed.MediaDescriptions[i].Attribute(key)
+					require.Equal(t, want, ok, "section %d %s", i, key)
+				}
+			}
+		})
+	}
+}
