@@ -30,6 +30,26 @@ import (
 )
 
 func TestCreateRoom(t *testing.T) {
+	t.Run("respect auto create setting when the room is absent", func(t *testing.T) {
+		conf := config.DefaultConfig
+		conf.Room.AutoCreate = false
+		store := &servicefakes.FakeObjectStore{}
+		store.LoadRoomReturns(nil, nil, service.ErrRoomNotFound)
+		ra, err := service.NewRoomAllocator(&conf, &routingfakes.FakeRouter{}, store)
+		require.NoError(t, err)
+
+		ctx := context.Background()
+		req := &livekit.CreateRoomRequest{Name: "room-a"}
+		_, _, _, _, err = ra.CreateRoom(ctx, req, false)
+		require.ErrorIs(t, err, service.ErrRoomNotFound)
+		require.Zero(t, store.StoreRoomCallCount())
+
+		_, _, _, created, err := ra.CreateRoom(ctx, req, true)
+		require.NoError(t, err)
+		require.True(t, created)
+		require.Equal(t, 1, store.StoreRoomCallCount())
+	})
+
 	t.Run("ensure default room settings are applied", func(t *testing.T) {
 		conf, err := config.NewConfig("", true, nil, nil)
 		require.NoError(t, err)
