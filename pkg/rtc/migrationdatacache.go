@@ -111,6 +111,16 @@ func (c *MigrationDataCache) Get() []*livekit.DataPacket {
 	return out
 }
 
+// Expire transitions the cache into MigrationDataCacheStateTimeout if it is still waiting.
+func (c *MigrationDataCache) Expire() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.state == MigrationDataCacheStateWaiting {
+		c.state = MigrationDataCacheStateTimeout
+	}
+}
+
 // Drain flushes and returns all buffered packets sorted by sequence number.
 func (c *MigrationDataCache) Drain() []*livekit.DataPacket {
 	c.mu.Lock()
