@@ -650,3 +650,104 @@ func TestJobTerminateHandlerReleased(t *testing.T) {
 		requireHandlersReleased(t, client, jobIDs)
 	})
 }
+
+func TestWorkerSelection(t *testing.T) {
+	const agentName = "selection_agent"
+
+	// setup registers three workers, of which the last declines every job when
+	// lastDeclines is set
+	setup := func(t *testing.T, strategy agent.WorkerSelection, lastDeclines bool) (rpc.AgentInternalClient, []*testutils.AgentWorker) {
+		bus := psrpc.NewLocalMessageBus()
+		client := must.Get(rpc.NewAgentInternalClient(bus))
+		server := testutils.NewTestServerWithConfig(bus, agent.Config{
+			TargetLoad:      agent.DefaultTargetLoad,
+			WorkerSelection: strategy,
+		})
+		t.Cleanup(server.Close)
+
+		workers := make([]*testutils.AgentWorker, 3)
+		for i := range workers {
+			workers[i] = server.SimulateAgentWorker(
+				testutils.WithJobLoad(testutils.NewStableJobLoad(0)),
+				testutils.WithJobAvailabilityHandler(func(r testutils.AgentJobRequest) {
+					if lastDeclines && i == len(workers)-1 {
+						r.Reject()
+						return
+					}
+					// the other jobs of a burst are offered in the meantime
+					time.Sleep(20 * time.Millisecond)
+					r.Accept()
+				}),
+			)
+			registered := workers[i].RegisterWorkerResponses.Observe()
+			workers[i].Register(agentName, livekit.JobType_JT_ROOM)
+			select {
+			case <-registered.Events():
+			case <-time.After(time.Second):
+				require.Fail(t, "registration timeout")
+			}
+			registered.Stop()
+		}
+		// the register response is sent before the worker can be picked
+		time.Sleep(100 * time.Millisecond)
+		return client, workers
+	}
+
+	request := func(client rpc.AgentInternalClient) error {
+		_, err := client.JobRequest(context.Background(), agentName, agent.RoomAgentTopic, &livekit.Job{
+			Id:        guid.New(guid.AgentJobPrefix),
+			Type:      livekit.JobType_JT_ROOM,
+			Room:      &livekit.Room{},
+			AgentName: agentName,
+		})
+		return err
+	}
+
+	jobCounts := func(workers []*testutils.AgentWorker) []int {
+		counts := make([]int, len(workers))
+		for i, w := range workers {
+			counts[i] = len(w.Jobs())
+		}
+		return counts
+	}
+
+	for _, strategy := range []agent.WorkerSelection{
+		agent.WorkerSelectionRoundRobin,
+		agent.WorkerSelectionWeightedRoundRobin,
+		agent.WorkerSelectionLeastConnections,
+	} {
+		t.Run(string(strategy)+" spreads a burst evenly", func(t *testing.T) {
+			client, workers := setup(t, strategy, false)
+
+			const jobCount = 30
+			errs := make(chan error, jobCount)
+			for range jobCount {
+				go func() { errs <- request(client) }()
+			}
+			for range jobCount {
+				require.NoError(t, <-errs)
+			}
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				counts := jobCounts(workers)
+				assert.Equal(c, jobCount, counts[0]+counts[1]+counts[2])
+				for _, n := range counts {
+					// a job counts twice for a moment while it is assigned
+					assert.InDelta(c, jobCount/len(workers), n, 1, "jobs per worker: %v", counts)
+				}
+			}, time.Second, 10*time.Millisecond)
+		})
+
+		t.Run(string(strategy)+" moves on when a worker declines", func(t *testing.T) {
+			client, workers := setup(t, strategy, true)
+
+			for range 6 {
+				require.NoError(t, request(client))
+			}
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				counts := jobCounts(workers)
+				assert.Equal(c, 6, counts[0]+counts[1])
+				assert.Zero(c, counts[2])
+			}, time.Second, 10*time.Millisecond)
+		})
+	}
+}

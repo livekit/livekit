@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
 
+	"github.com/livekit/livekit-server/pkg/agent"
 	"github.com/livekit/livekit-server/pkg/config/configtest"
 	"github.com/livekit/livekit-server/pkg/sfu/pacer"
 )
@@ -512,4 +513,14 @@ func TestTURNCredentialsFile(t *testing.T) {
 			require.Equal(t, tc.wantCredential, conf.RTC.TURNServers[0].Credential)
 		})
 	}
+}
+
+func TestAgentWorkerSelection(t *testing.T) {
+	conf, err := NewConfig("agents:\n  worker_selection: least_connections", true, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, agent.WorkerSelectionLeastConnections, conf.Agents.WorkerSelection)
+	require.Equal(t, float32(agent.DefaultTargetLoad), conf.Agents.TargetLoad)
+
+	_, err = NewConfig("agents:\n  worker_selection: fastest", true, nil, nil)
+	require.ErrorContains(t, err, `unknown agents.worker_selection "fastest"`)
 }
