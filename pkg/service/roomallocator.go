@@ -66,7 +66,9 @@ func (r *StandardRoomAllocator) CreateRoom(ctx context.Context, req *livekit.Cre
 		return nil, nil, nil, false, err
 	}
 	defer func() {
-		_ = r.roomStore.UnlockRoom(ctx, livekit.RoomName(req.Name), token)
+		if err := r.roomStore.UnlockRoom(ctx, livekit.RoomName(req.Name), token); err != nil {
+			logger.Warnw("failed to unlock room", err, "room", req.Name)
+		}
 	}()
 
 	// find existing room and update it
