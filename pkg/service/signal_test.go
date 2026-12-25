@@ -155,6 +155,45 @@ func TestSignal(t *testing.T) {
 		resMessageOut := <-resSource.ReadChan()
 		require.True(t, proto.Equal(resMessageIn, resMessageOut), "res message should match %s %s", protojson.Format(resMessageIn), protojson.Format(resMessageOut))
 	})
+
+	t.Run("client is disconnected when requests overflow", func(t *testing.T) {
+		bus := psrpc.NewLocalMessageBus()
+
+		client, err := routing.NewSignalClient(livekit.NodeID("node0"), bus, cfg)
+		require.NoError(t, err)
+
+		handler := &servicefakes.FakeSessionHandler{
+			LoggerStub: func(context.Context) logger.Logger { return logger.GetLogger() },
+		}
+		server, err := service.NewSignalServer(livekit.NodeID("node1"), "region", bus, cfg, handler)
+		require.NoError(t, err)
+		t.Cleanup(server.Stop)
+		require.NoError(t, server.Start())
+
+		_, reqSink, resSource, err := client.StartParticipantSignal(
+			context.Background(),
+			livekit.RoomName("room1"),
+			routing.ParticipantInit{},
+			livekit.NodeID("node1"),
+		)
+		require.NoError(t, err)
+
+		// the session does not read its requests
+		for range routing.DefaultMessageChannelSize + 1 {
+			err = reqSink.WriteMessage(&livekit.SignalRequest{
+				Message: &livekit.SignalRequest_Ping{Ping: 123},
+			})
+			require.NoError(t, err)
+		}
+
+		select {
+		case _, ok := <-resSource.ReadChan():
+			require.False(t, ok, "no response expected")
+		case <-time.After(5 * time.Second):
+			t.Fatal("client was not disconnected")
+		}
+		require.True(t, reqSink.IsClosed())
+	})
 }
 
 func TestSignalStartSessionAckOrdering(t *testing.T) {
