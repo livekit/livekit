@@ -235,6 +235,49 @@ func TestEgressStore(t *testing.T) {
 	require.Len(t, list, 0)
 }
 
+func TestRedisRoomScopedMediaListReportsHashReadErrors(t *testing.T) {
+	ctx := context.Background()
+	rc := redisClientDocker(t)
+	rs := service.NewRedisStore(rc)
+	const roomName = "media-list-read-error"
+
+	tests := []struct {
+		name    string
+		roomKey string
+		hashKey string
+		list    func(*testing.T) error
+	}{
+		{
+			name:    "egress",
+			roomKey: service.RoomEgressPrefix + roomName,
+			hashKey: service.EgressKey,
+			list: func(t *testing.T) error {
+				items, err := rs.ListEgress(ctx, roomName, false)
+				require.Empty(t, items)
+				return err
+			},
+		},
+		{
+			name:    "ingress",
+			roomKey: service.RoomIngressPrefix + roomName,
+			hashKey: service.IngressKey,
+			list: func(t *testing.T) error {
+				items, err := rs.ListIngress(ctx, roomName)
+				require.Empty(t, items)
+				return err
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.NoError(t, tt.list(t))
+			require.NoError(t, rc.SAdd(ctx, tt.roomKey, "item").Err())
+			require.NoError(t, rc.Set(ctx, tt.hashKey, "not a hash", 0).Err())
+			require.ErrorContains(t, tt.list(t), "WRONGTYPE")
+		})
+	}
+}
+
 func TestCleanEndedEgressRoomNameWithSeparator(t *testing.T) {
 	ctx := context.Background()
 	rc := redisClient(t)

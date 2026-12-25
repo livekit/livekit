@@ -435,7 +435,14 @@ func (s *RedisStore) ListEgress(_ context.Context, roomName livekit.RoomName, ac
 			return nil, err
 		}
 
-		data, _ := s.rc.HMGet(s.ctx, EgressKey, egressIDs...).Result()
+		if len(egressIDs) == 0 {
+			return nil, nil
+		}
+
+		data, err := s.rc.HMGet(s.ctx, EgressKey, egressIDs...).Result()
+		if err != nil {
+			return nil, err
+		}
 		for _, d := range data {
 			if d == nil {
 				continue
@@ -818,7 +825,14 @@ func (s *RedisStore) ListIngress(_ context.Context, roomName livekit.RoomName) (
 			return nil, err
 		}
 
-		data, _ := s.rc.HMGet(s.ctx, IngressKey, ingressIDs...).Result()
+		if len(ingressIDs) == 0 {
+			return nil, nil
+		}
+
+		data, err := s.rc.HMGet(s.ctx, IngressKey, ingressIDs...).Result()
+		if err != nil {
+			return nil, err
+		}
 		for _, d := range data {
 			if d == nil {
 				continue
