@@ -460,6 +460,13 @@ keys:
 #       lat: 44.19434095976287
 #       lon: -123.0674908379146
 
+# # agent workers
+# agents:
+#   # how long a job waits for a worker when all workers are at capacity. jobs that wait on the
+#   # same node get workers in the order in which they were created. defaults to 2m. set to -1s to let
+#   # jobs fail at once instead
+#   job_queue_timeout: 2m
+
 # # node limits
 # # set to -1 to disable a limit
 # limit:
