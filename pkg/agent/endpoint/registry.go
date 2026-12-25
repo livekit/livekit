@@ -32,8 +32,7 @@ func IsReservedAgentName(agentName string) bool {
 	return agentName == UnnamedSegment || agentName == "." || agentName == ".."
 }
 
-// DefaultMaxStreams is the soft per-session concurrency cap used only for
-// capacity weighting; QUIC's own stream limit is the hard bound.
+// DefaultMaxStreams bounds concurrent endpoint exchanges per worker session.
 const DefaultMaxStreams = 256
 
 // ErrNoSession means the registration has no live data-plane session, so no
@@ -136,7 +135,7 @@ func (r *Registration) SpareStreams() int {
 	return 0
 }
 
-// maxStreams is the session's soft concurrency cap, or 0 without a session.
+// maxStreams is the session's concurrency cap, or 0 without a session.
 func (r *Registration) maxStreams() int {
 	s := r.getSession()
 	if s == nil {

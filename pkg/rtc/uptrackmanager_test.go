@@ -15,10 +15,13 @@
 package rtc
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zapcore"
 
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
@@ -349,4 +352,48 @@ func TestSubscriptionPermission(t *testing.T) {
 		require.False(t, um.hasPermissionLocked("screen", "p3"))
 		require.False(t, um.hasPermissionLocked("watch", "p3"))
 	})
+}
+
+type capturedClientLogs struct {
+	logger.Logger
+	bytes    int
+	warnings int
+}
+
+func (c *capturedClientLogs) capture(message string, fields ...any) {
+	values := map[string]any{"message": message}
+	for i := 0; i+1 < len(fields); i += 2 {
+		key, _ := fields[i].(string)
+		value := fields[i+1]
+		if object, ok := value.(zapcore.ObjectMarshaler); ok {
+			encoder := zapcore.NewMapObjectEncoder()
+			_ = object.MarshalLogObject(encoder)
+			value = encoder.Fields
+		}
+		values[key] = value
+	}
+	data, _ := json.Marshal(values)
+	c.bytes += len(data)
+}
+
+func (c *capturedClientLogs) Warnw(message string, err error, fields ...any) {
+	c.warnings++
+	c.capture(message, fields...)
+}
+
+func (c *capturedClientLogs) Errorw(message string, err error, fields ...any) {
+	c.capture(message, fields...)
+}
+
+func TestPermissionUpdateDiagnosticsAreBounded(t *testing.T) {
+	capture := &capturedClientLogs{Logger: logger.GetLogger()}
+	manager := &UpTrackManager{params: UpTrackManagerParams{Logger: capture}}
+	permission := &livekit.SubscriptionPermission{}
+	for range 16 {
+		permission.TrackPermissions = append(permission.TrackPermissions, &livekit.TrackPermission{ParticipantSid: strings.Repeat("x", 2000)})
+	}
+	require.NoError(t, manager.parseSubscriptionPermissionsLocked(permission, func(livekit.ParticipantID) types.LocalParticipant { return nil }))
+	require.Equal(t, 16, capture.warnings)
+	// each warning carries its own entry, not the whole permission message
+	require.Less(t, capture.bytes, 2*16*2000)
 }

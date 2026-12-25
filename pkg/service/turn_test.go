@@ -20,6 +20,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/livekit/mediatransportutil/pkg/rtcconfig"
+
 	"github.com/jxskiss/base62"
 	"github.com/pion/stun/v4"
 	"github.com/pion/turn/v5"
@@ -503,4 +505,92 @@ func TestHasIPv6BindAddress(t *testing.T) {
 	require.False(t, hasIPv6BindAddress([]string{"0.0.0.0", "10.0.0.1"}))
 	require.True(t, hasIPv6BindAddress([]string{"::"}))
 	require.True(t, hasIPv6BindAddress([]string{"0.0.0.0", "2001:db8::1"}))
+}
+
+func TestTURNPermissionBudgetLifecycle(t *testing.T) {
+	q := newTURNPermissionBudget(2)
+	src := udpAddr(t, 5000)
+	dstA := udpAddr(t, 3478)
+	dstB := udpAddr(t, 5349)
+	peerA := net.IPv4(203, 0, 113, 1)
+	peerB := net.IPv4(203, 0, 113, 2)
+	peerC := net.IPv4(203, 0, 113, 3)
+	// Unknown sources cannot populate bookkeeping before authentication.
+	require.False(t, q.Allow(src, peerA))
+	require.Empty(t, q.clients)
+	q.OnCreated(src, dstA)
+	require.True(t, q.Allow(src, peerA))
+	require.True(t, q.Allow(src, peerA.To16()))
+	require.True(t, q.Allow(src, peerB))
+	require.False(t, q.Allow(src, peerC))
+	q.OnCreated(src, dstB)
+	q.OnDeleted(src, dstA)
+	require.False(t, q.Allow(src, peerC), "source collisions conservatively share budget")
+	q.OnDeleted(src, dstB)
+	require.Empty(t, q.clients)
+	require.False(t, q.Allow(src, peerA))
+	q.OnCreated(src, dstA)
+	require.True(t, q.Allow(src, peerC), "new allocation regains full budget")
+	q.OnDeleted(src, dstA)
+}
+
+func TestNewTurnServerPermissionBudget(t *testing.T) {
+	port := listenUDP(t)
+	portNumber := port.LocalAddr().(*net.UDPAddr).Port
+	require.NoError(t, port.Close())
+	conf := &config.Config{
+		RTC:  config.RTCConfig{RTCConfig: rtcconfig.RTCConfig{NodeIP: rtcconfig.NodeIP{V4: "127.0.0.1"}}},
+		TURN: config.TURNConfig{Enabled: true, UDPPort: portNumber, BindAddresses: []string{"127.0.0.1"}, RelayPortRangeStart: 41000, RelayPortRangeEnd: 41200, AllowRestrictedPeerCIDRs: []string{"127.0.0.0/8"}, PerUserRelayAllocationLimit: 1, PerAllocationPermissionLimit: 1},
+	}
+	h := newTestTurnAuthHandler()
+	server, err := NewTurnServer(conf, h.HandleAuth, true)
+	require.NoError(t, err)
+	defer server.Close()
+	username, expiry := h.CreateUsername(turnTestAPIKey, "principal", 300)
+	password, err := h.CreatePassword(turnTestAPIKey, "principal", expiry)
+	require.NoError(t, err)
+	addr := net.JoinHostPort("127.0.0.1", fmt.Sprint(portNumber))
+	client, err := turn.NewClient(&turn.ClientConfig{STUNServerAddr: addr, TURNServerAddr: addr, Username: username, Password: password, Realm: LivekitRealm, Conn: listenUDP(t)})
+	require.NoError(t, err)
+	defer client.Close()
+	require.NoError(t, client.Listen())
+	relay, err := client.Allocate()
+	require.NoError(t, err)
+	defer relay.Close()
+	require.NoError(t, client.CreatePermission(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5000}))
+	require.NoError(t, client.CreatePermission(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 6000}), "same peer IP may refresh across ports")
+	require.Error(t, client.CreatePermission(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 5000}), "new peer IP exceeds configured budget")
+}
+
+func TestTURNPermissionBudgetReplacementBeforeDelete(t *testing.T) {
+	q := newTURNPermissionBudget(1)
+	src, dst := udpAddr(t, 5000), udpAddr(t, 3478)
+	q.OnCreated(src, dst)
+	// Pion can publish the replacement before reporting old allocation deletion.
+	q.OnCreated(src, dst)
+	q.OnDeleted(src, dst)
+	require.True(t, q.Allow(src, net.IPv4(203, 0, 113, 1)))
+	q.OnDeleted(src, dst)
+	require.Empty(t, q.clients)
+}
+
+func TestTURNQuotaPrincipalStableAndScoped(t *testing.T) {
+	principal := turnQuotaPrincipal(turnTestAPIKey, "room", "alice")
+	require.Equal(t, principal, turnQuotaPrincipal(turnTestAPIKey, "room", "alice"))
+	require.NotEqual(t, principal, turnQuotaPrincipal("other-key", "room", "alice"))
+	require.NotEqual(t, principal, turnQuotaPrincipal(turnTestAPIKey, "other-room", "alice"))
+	require.NotEqual(t, principal, turnQuotaPrincipal(turnTestAPIKey, "room", "bob"))
+	require.NotEqual(t, turnQuotaPrincipal(turnTestAPIKey, "a", "bc"), turnQuotaPrincipal(turnTestAPIKey, "ab", "c"))
+	h := newTestTurnAuthHandler()
+	username, _ := mustAuthCreds(t, h, principal, 300)
+	userID, _, ok := h.HandleAuth(&turn.RequestAttributes{Username: username, Realm: LivekitRealm, Method: stun.MethodAllocate})
+	require.True(t, ok)
+	require.Equal(t, string(principal), userID)
+	q := newTURNAllocationQuota(1)
+	require.True(t, q.Allow(userID, LivekitRealm, udpAddr(t, 5000)))
+	// A fresh credential after rejoin resolves to the same quota principal.
+	secondUsername, _ := mustAuthCreds(t, h, turnQuotaPrincipal(turnTestAPIKey, "room", "alice"), 300)
+	secondID, _, ok := h.HandleAuth(&turn.RequestAttributes{Username: secondUsername, Realm: LivekitRealm, Method: stun.MethodAllocate})
+	require.True(t, ok)
+	require.False(t, q.Allow(secondID, LivekitRealm, udpAddr(t, 5001)))
 }

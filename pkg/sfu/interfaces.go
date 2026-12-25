@@ -74,6 +74,10 @@ type TrackReceiver interface {
 
 	GetTrackStats() *livekit.RTPStats
 
+	// GetStartTimes returns the mono times at which the receiver was ready for media and
+	// got its first packet with payload, zero if not known
+	GetStartTimes() (readyAt time.Time, firstPacketAt time.Time)
+
 	// AddOnReady adds a function to be called when the receiver is ready, the callback
 	// could be called immediately if the receiver is ready when the callback is added
 	AddOnReady(func())

@@ -23,7 +23,6 @@ import (
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/pion/webrtc/v4"
-	"go.uber.org/atomic"
 
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/sfu"
@@ -40,6 +39,7 @@ type MediaTrackSubscriptions struct {
 
 	subscribedTracksMu sync.RWMutex
 	subscribedTracks   map[livekit.ParticipantID]types.SubscribedTrack
+	addingSubscribers  map[livekit.ParticipantID]struct{}
 
 	onDownTrackCreated           func(downTrack *sfu.DownTrack)
 	onSubscriberMaxQualityChange func(subscriberID livekit.ParticipantID, mime mime.MimeType, layer int32)
@@ -97,11 +97,21 @@ func (t *MediaTrackSubscriptions) AddSubscriber(sub types.LocalParticipant, wr *
 
 	// don't subscribe to the same track multiple times
 	t.subscribedTracksMu.Lock()
-	if _, ok := t.subscribedTracks[subscriberID]; ok {
+	_, adding := t.addingSubscribers[subscriberID]
+	if _, ok := t.subscribedTracks[subscriberID]; ok || adding {
 		t.subscribedTracksMu.Unlock()
 		return nil, errAlreadySubscribed
 	}
+	if t.addingSubscribers == nil {
+		t.addingSubscribers = make(map[livekit.ParticipantID]struct{})
+	}
+	t.addingSubscribers[subscriberID] = struct{}{}
 	t.subscribedTracksMu.Unlock()
+	defer func() {
+		t.subscribedTracksMu.Lock()
+		delete(t.addingSubscribers, subscriberID)
+		t.subscribedTracksMu.Unlock()
+	}()
 
 	subTrack, err := NewSubscribedTrack(SubscribedTrackParams{
 		ReceiverConfig:              t.params.ReceiverConfig,
@@ -127,17 +137,20 @@ func (t *MediaTrackSubscriptions) AddSubscriber(sub types.LocalParticipant, wr *
 	}
 
 	// Bind callback can happen from replaceTrack, so set it up early
-	var reusingTransceiver atomic.Bool
-	var dtState sfu.DownTrackState
 	downTrack := subTrack.DownTrack()
+	added := false
+	defer func() {
+		if !added {
+			downTrack.CloseWithFlush(false, true)
+		}
+	}()
 	downTrack.OnBinding(func(err error) {
 		if err != nil {
 			go subTrack.Bound(err)
 			return
 		}
-		if reusingTransceiver.Load() {
-			sub.GetLogger().Debugw("seeding downtrack state", "trackID", trackID)
-			downTrack.SeedState(dtState)
+		if dtState := subTrack.pendingSeed.Swap(nil); dtState != nil {
+			downTrack.SeedState(*dtState)
 		}
 		if err = wr.AddDownTrack(downTrack); err != nil && err != sfu.ErrReceiverClosed {
 			sub.GetLogger().Errorw(
@@ -159,7 +172,7 @@ func (t *MediaTrackSubscriptions) AddSubscriber(sub types.LocalParticipant, wr *
 	// try cached RTP senders for a chance to replace track
 	var existingTransceiver *webrtc.RTPTransceiver
 	replacedTrack := false
-	existingTransceiver, dtState = sub.GetCachedDownTrack(trackID)
+	existingTransceiver, dtState := sub.GetCachedDownTrack(trackID)
 	if existingTransceiver != nil {
 		sub.GetLogger().Debugw(
 			"trying to use existing transceiver",
@@ -167,7 +180,7 @@ func (t *MediaTrackSubscriptions) AddSubscriber(sub types.LocalParticipant, wr *
 			"publisherID", subTrack.PublisherID(),
 			"trackID", trackID,
 		)
-		reusingTransceiver.Store(true)
+		subTrack.pendingSeed.Store(&dtState)
 		rtpSender := existingTransceiver.Sender()
 		if rtpSender != nil {
 			// replaced track will bind immediately without negotiation, SetTransceiver first before bind
@@ -196,7 +209,7 @@ func (t *MediaTrackSubscriptions) AddSubscriber(sub types.LocalParticipant, wr *
 			// will happen and that will notify remote of this stopped
 			// transceiver
 			existingTransceiver.Stop()
-			reusingTransceiver.Store(false)
+			subTrack.pendingSeed.Store(nil)
 		}
 	}
 
@@ -261,6 +274,7 @@ func (t *MediaTrackSubscriptions) AddSubscriber(sub types.LocalParticipant, wr *
 
 	t.subscribedTracksMu.Lock()
 	t.subscribedTracks[subscriberID] = subTrack
+	added = true
 	t.subscribedTracksMu.Unlock()
 
 	return subTrack, nil

@@ -16,12 +16,14 @@ package signalling
 
 import (
 	"errors"
+
+	"github.com/livekit/psrpc"
 )
 
 var (
 	ErrInvalidMessageType          = errors.New("invalid message type")
-	ErrNameExceedsLimits           = errors.New("name length exceeds limits")
-	ErrMetadataExceedsLimits       = errors.New("metadata size exceeds limits")
-	ErrAttributesExceedsLimits     = errors.New("attributes size exceeds limits")
+	ErrNameExceedsLimits           = psrpc.NewErrorf(psrpc.InvalidArgument, "name length exceeds limits")
+	ErrMetadataExceedsLimits       = psrpc.NewErrorf(psrpc.InvalidArgument, "metadata size exceeds limits")
+	ErrAttributesExceedsLimits     = psrpc.NewErrorf(psrpc.InvalidArgument, "attributes size exceeds limits")
 	ErrUpdateOwnMetadataNotAllowed = errors.New("update own metadata not allowed")
 )

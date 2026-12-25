@@ -22,6 +22,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pion/stun/v3"
+	"github.com/pion/turn/v5"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -66,14 +69,17 @@ func TestTURNAllocationQuota_ReleaseFreesSlot(t *testing.T) {
 	require.True(t, q.Allow("A", LivekitRealm, udpAddr(t, 5001)))
 }
 
-func TestTURNAllocationQuota_RetransmitIsIdempotent(t *testing.T) {
+func TestTURNAllocationQuota_RejectsReusedSourceReservation(t *testing.T) {
 	q := newTURNAllocationQuota(1)
 
 	addr := udpAddr(t, 5000)
-	// same 5-tuple retried multiple times must consume only one slot
+	// The callback lacks the destination address. A reused source must not
+	// acquire a second allocation (including while the first is pending).
+	// Pion handles legitimate Allocate retransmits before invoking Allow.
 	require.True(t, q.Allow("A", LivekitRealm, addr))
-	require.True(t, q.Allow("A", LivekitRealm, addr))
-	require.True(t, q.Allow("A", LivekitRealm, addr))
+	require.False(t, q.Allow("A", LivekitRealm, addr))
+	q.OnCreated(addr, nil, "udp", "A", LivekitRealm, nil, 0)
+	require.False(t, q.Allow("A", LivekitRealm, addr))
 
 	// a different 5-tuple is still over quota
 	require.False(t, q.Allow("A", LivekitRealm, udpAddr(t, 5001)))
@@ -200,4 +206,43 @@ func BenchmarkTURNAllocationQuota_Allow(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		q.Allow(fmt.Sprintf("u%d", i%128), LivekitRealm, addrs[i%len(addrs)])
 	}
+}
+
+type dropFirstTURNAllocateResponse struct {
+	net.PacketConn
+	dropped atomic.Bool
+}
+
+func (c *dropFirstTURNAllocateResponse) WriteTo(p []byte, addr net.Addr) (int, error) {
+	msg := &stun.Message{Raw: p}
+	if msg.Decode() == nil && msg.Type == stun.NewType(stun.MethodAllocate, stun.ClassSuccessResponse) && c.dropped.CompareAndSwap(false, true) {
+		return len(p), nil
+	}
+	return c.PacketConn.WriteTo(p, addr)
+}
+
+func TestTURNQuotaRetransmissionHandledBeforeAdmission(t *testing.T) {
+	conn := &dropFirstTURNAllocateResponse{PacketConn: listenUDP(t)}
+	q := newTURNAllocationQuota(1)
+	var checks atomic.Int32
+	server, err := turn.NewServer(turn.ServerConfig{
+		Realm: LivekitRealm,
+		AuthHandler: func(ra *turn.RequestAttributes) (string, []byte, bool) {
+			return "user", turn.GenerateAuthKey(ra.Username, LivekitRealm, "secret"), true
+		},
+		QuotaHandler:      func(user, realm string, src net.Addr) bool { checks.Add(1); return q.Allow(user, realm, src) },
+		EventHandler:      q.eventHandler(),
+		PacketConnConfigs: []turn.PacketConnConfig{{PacketConn: conn, RelayAddressGenerator: &turn.RelayAddressGeneratorStatic{RelayAddress: net.IPv4(127, 0, 0, 1), Address: "127.0.0.1"}}},
+	})
+	require.NoError(t, err)
+	defer server.Close()
+	client, err := turn.NewClient(&turn.ClientConfig{STUNServerAddr: conn.LocalAddr().String(), TURNServerAddr: conn.LocalAddr().String(), Username: "user", Password: "secret", Realm: LivekitRealm, Conn: listenUDP(t), RTO: time.Millisecond * 20})
+	require.NoError(t, err)
+	defer client.Close()
+	require.NoError(t, client.Listen())
+	relay, err := client.Allocate()
+	require.NoError(t, err)
+	defer relay.Close()
+	require.True(t, conn.dropped.Load())
+	require.Equal(t, int32(1), checks.Load(), "cached Allocate retry must bypass quota admission")
 }

@@ -101,6 +101,8 @@ type TransportManagerParams struct {
 	EnableDataTracks                  bool
 	ExcludeIPv6LocalCandidates        bool
 	EnableWarp                        bool
+	EnableDTLSPQC                     bool
+	DisableNominationFollower         bool
 }
 
 type TransportManager struct {
@@ -142,6 +144,8 @@ func NewTransportManager(params TransportManagerParams) (*TransportManager, erro
 	}
 	t.mediaLossProxy.OnMediaLossUpdate(t.onMediaLossUpdate)
 
+	// Both transports report overflow through the same participant handler.
+	bufferFactoryOverflowOnce := &sync.Once{}
 	lgr := LoggerWithPCTarget(params.Logger, livekit.SignalTarget_PUBLISHER)
 	// In single-PC mode the one PC carries both directions, so it needs both
 	// codec lists registered on its MediaEngine. In dual-PC mode the publisher
@@ -175,6 +179,9 @@ func NewTransportManager(params TransportManagerParams) (*TransportManager, erro
 		EnableDataTracks:                  params.EnableDataTracks,
 		ExcludeIPv6LocalCandidates:        params.ExcludeIPv6LocalCandidates,
 		EnableWarp:                        params.EnableWarp,
+		bufferFactoryOverflowOnce:         bufferFactoryOverflowOnce,
+		EnableDTLSPQC:                     params.EnableDTLSPQC,
+		DisableNominationFollower:         params.DisableNominationFollower,
 	})
 	if err != nil {
 		return nil, err
@@ -204,6 +211,8 @@ func NewTransportManager(params TransportManagerParams) (*TransportManager, erro
 			EnableDataTracks:                  params.EnableDataTracks,
 			ExcludeIPv6LocalCandidates:        params.ExcludeIPv6LocalCandidates,
 			EnableWarp:                        params.EnableWarp,
+			bufferFactoryOverflowOnce:         bufferFactoryOverflowOnce,
+			EnableDTLSPQC:                     params.EnableDTLSPQC,
 		})
 		if err != nil {
 			return nil, err
@@ -236,6 +245,10 @@ func (t *TransportManager) Close() {
 
 func (t *TransportManager) SubscriberClose() {
 	t.subscriber.Close()
+}
+
+func (t *TransportManager) PublisherShutdownICE() {
+	t.publisher.ShutdownICE()
 }
 
 func (t *TransportManager) HasPublisherICEEverConnected() bool {
@@ -696,6 +709,11 @@ func (t *TransportManager) HandleClientReconnect(reason livekit.ReconnectReason)
 
 func (t *TransportManager) ICERestart(iceConfig *livekit.ICEConfig) error {
 	t.SetICEConfig(iceConfig)
+
+	// A resume back onto this node after ICE shutdown can't recover, the client needs a full reconnect.
+	if t.publisher.IsICEShutdown() {
+		return ErrIceRestartAfterShutdown
+	}
 
 	if t.subscriber != nil {
 		return t.subscriber.ICERestart()

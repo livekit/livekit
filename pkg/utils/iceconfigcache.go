@@ -21,16 +21,17 @@ func NewIceConfigCache[T comparable](ttl time.Duration) *IceConfigCache[T] {
 		ttlcache.WithTTL[T, *livekit.ICEConfig](max(ttl, iceConfigTTLMin)),
 		ttlcache.WithDisableTouchOnHit[T, *livekit.ICEConfig](),
 	)
-	go cache.Start()
-
 	return &IceConfigCache[T]{cache}
 }
 
-func (icc *IceConfigCache[T]) Stop() {
-	icc.c.Stop()
-}
+// Stop is a no-op. Expired entries are evicted in Put, so the cache has no
+// background worker to stop.
+func (icc *IceConfigCache[T]) Stop() {}
 
 func (icc *IceConfigCache[T]) Put(key T, iceConfig *livekit.ICEConfig) {
+	// All entries share one TTL, so this only pops entries from the head of the
+	// expiration queue. Get ignores expired entries on its own.
+	icc.c.DeleteExpired()
 	icc.c.Set(key, iceConfig, ttlcache.DefaultTTL)
 }
 

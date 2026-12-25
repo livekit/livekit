@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/pion/datachannel"
@@ -18,6 +19,7 @@ const (
 var (
 	ErrDataDroppedBySlowReader         = errors.New("data dropped by slow reader")
 	ErrDataDroppedByHighBufferedAmount = errors.New("data dropped due to high buffered amount")
+	ErrDataChannelBufferFull           = errors.New("data channel send buffer limit exceeded")
 )
 
 type BufferedAmountGetter interface {
@@ -25,6 +27,7 @@ type BufferedAmountGetter interface {
 }
 
 type DataChannelWriter[T BufferedAmountGetter] struct {
+	writeMu           sync.Mutex
 	bufferGetter      T
 	rawDC             datachannel.ReadWriteCloserDeadliner
 	slowThreshold     int
@@ -76,6 +79,22 @@ func (w *DataChannelWriter[T]) BufferedAmountGetter() T {
 }
 
 func (w *DataChannelWriter[T]) Write(p []byte) (n int, err error) {
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
+	return w.write(p)
+}
+
+// WriteWithBufferLimit checks the buffered amount and writes under the same per-channel lock.
+func (w *DataChannelWriter[T]) WriteWithBufferLimit(p []byte, maxBufferedAmount uint64) (int, error) {
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
+	if w.bufferGetter.BufferedAmount()+uint64(len(p)) > maxBufferedAmount {
+		return 0, ErrDataChannelBufferFull
+	}
+	return w.write(p)
+}
+
+func (w *DataChannelWriter[T]) write(p []byte) (n int, err error) {
 	if w.reliable {
 		return w.writeReliable(p)
 	} else {

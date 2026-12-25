@@ -93,3 +93,27 @@ func TestNilScopeIsEmpty(t *testing.T) {
 	require.Nil(t, s.routeTable())
 	require.True(t, s.Empty())
 }
+
+func TestWebTransportAdmissionReservesAndReleasesExactlyOnce(t *testing.T) {
+	s := &wtSession{maxStreams: 1, slots: make(chan struct{}, 1)}
+	require.NoError(t, s.reserve(context.Background()))
+	require.Equal(t, 1, s.OpenStreams())
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, s.reserve(ctx), context.Canceled)
+	require.Equal(t, 1, s.OpenStreams())
+	st := &wtStream{sess: s}
+	st.release()
+	st.release()
+	require.Zero(t, s.OpenStreams())
+	require.NoError(t, s.reserve(context.Background()))
+	s.releaseSlot()
+}
+func TestWebTransportAdmissionStopsWhenSessionCloses(t *testing.T) {
+	done := make(chan struct{})
+	s := &wtSession{maxStreams: 1, slots: make(chan struct{}, 1), done: done}
+	require.NoError(t, s.reserve(context.Background()))
+	close(done)
+	require.ErrorIs(t, s.reserve(context.Background()), ErrNoSession)
+	s.releaseSlot()
+}

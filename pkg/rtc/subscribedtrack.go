@@ -34,6 +34,7 @@ import (
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/sfu"
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
+	"github.com/livekit/livekit-server/pkg/telemetry/prometheus"
 )
 
 const (
@@ -64,6 +65,9 @@ type SubscribedTrack struct {
 	downTrack        *sfu.DownTrack
 	sender           atomic.Pointer[webrtc.RTPSender]
 	needsNegotiation atomic.Bool
+
+	// state of a reused transceiver, held until the down track binds and is seeded with it
+	pendingSeed atomic.Pointer[sfu.DownTrackState]
 
 	versionGenerator utils.TimedVersionGenerator
 	settingsLock     sync.Mutex
@@ -153,6 +157,8 @@ func NewSubscribedTrack(params SubscribedTrackParams) (*SubscribedTrack, error) 
 		Pacer:              params.Subscriber.GetPacer(),
 		Trailer:            trailer,
 		StripPacketTrailer: stripPacketTrailer,
+		// a Go SDK egress muxes or decodes the stream, where a blank frame is a resolution change
+		DisableBlankVideoFrames: params.Subscriber.Kind() == livekit.ParticipantInfo_EGRESS && subClientInfo.isGo(),
 		Logger: LoggerWithTrack(
 			params.Subscriber.GetLogger().WithComponent(sutils.ComponentSub),
 			params.MediaTrack.ID(),
@@ -163,6 +169,8 @@ func NewSubscribedTrack(params SubscribedTrackParams) (*SubscribedTrack, error) 
 		SupportsCodecChange:            params.Subscriber.SupportsCodecChange(),
 		EnableStartAtDesiredQuality:    params.EnableStartAtDesiredQuality,
 		RTXBudget:                      params.SubscriberConfig.RTXBudget,
+		EnableFlexFEC:                  params.SubscriberConfig.FlexFEC.Enabled,
+		OnFECSent:                      prometheus.RecordFECDownstream,
 		Listener:                       s,
 	})
 	if err != nil {
@@ -217,6 +225,7 @@ func (t *SubscribedTrack) Bound(err error) {
 		if t.settings != nil {
 			if t.params.AdaptiveStream {
 				// remove `disabled` flag to force a visibility update
+				t.settings = utils.CloneProto(t.settings)
 				t.settings.Disabled = false
 				t.logger.Debugw("enabling subscriber track settings on bind", "settings", logger.Proto(t.settings))
 			}
@@ -334,6 +343,9 @@ func (t *SubscribedTrack) SetPublisherMuted(muted bool) {
 	t.downTrack.PubMute(muted)
 }
 
+// UpdateSubscriberSettings takes settings already merged with earlier updates
+// by the subscription, see mergeSubscriberSettings. They are stored as is and
+// must not be changed after the call.
 func (t *SubscribedTrack) UpdateSubscriberSettings(settings *livekit.UpdateTrackSettings, isImmediate bool) {
 	t.settingsLock.Lock()
 	if proto.Equal(t.settings, settings) {
@@ -343,7 +355,7 @@ func (t *SubscribedTrack) UpdateSubscriberSettings(settings *livekit.UpdateTrack
 	}
 
 	isImmediate = isImmediate || (!settings.Disabled && settings.Disabled != t.isMutedLocked())
-	t.settings = proto.CloneOf(settings)
+	t.settings = settings
 	t.logger.Debugw("saving subscriber track settings", "settings", logger.Proto(t.settings))
 	t.settingsLock.Unlock()
 
@@ -390,14 +402,17 @@ func (t *SubscribedTrack) applySettings() {
 	}
 
 	t.settingsLock.Lock()
-	if settingsVersion != t.settingsVersion {
+	if settingsVersion != t.settingsVersion || settings != t.settings {
 		// a newer settings has superseded this one
 		t.settingsLock.Unlock()
 		return
 	}
 
-	t.logger.Debugw("applying subscriber track settings", "settings", logger.Proto(t.settings))
-	if t.settings.Disabled {
+	t.logger.Debugw("applying subscriber track settings", "settings", logger.Proto(settings))
+	if settings.Fec != nil {
+		dt.SetFECProtection(settings.Fec)
+	}
+	if settings.Disabled {
 		dt.Mute(true)
 		t.settingsLock.Unlock()
 		return
@@ -509,7 +524,12 @@ func (t *SubscribedTrack) OnDownTrackClose(isExpectedToResume bool) {
 	// delete the subscribed track only after caching.
 	if isExpectedToResume {
 		if tr := t.downTrack.GetTransceiver(); tr != nil {
-			t.params.Subscriber.CacheDownTrack(t.ID(), tr, t.downTrack.GetState())
+			state := t.downTrack.GetState()
+			if pending := t.pendingSeed.Load(); pending != nil {
+				// closed before bind, pass on the state it took over
+				state = *pending
+			}
+			t.params.Subscriber.CacheDownTrack(t.ID(), tr, state)
 		}
 	}
 

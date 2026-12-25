@@ -193,3 +193,14 @@ func TestMigratedReliableDataChannelIsOrdered(t *testing.T) {
 	server.lock.RUnlock()
 	require.True(t, dc.Ordered())
 }
+
+func TestICERestartAfterShutdownICE(t *testing.T) {
+	p := newParticipantForTestWithOpts("test", nil)
+	defer p.Close(false, types.ParticipantCloseReasonNone, false)
+
+	tm := p.TransportManager
+	require.NoError(t, tm.ICERestart(nil))
+
+	tm.PublisherShutdownICE()
+	require.ErrorIs(t, tm.ICERestart(nil), ErrIceRestartAfterShutdown)
+}

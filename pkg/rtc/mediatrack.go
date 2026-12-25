@@ -322,7 +322,7 @@ func (t *MediaTrack) AddReceiver(receiver *webrtc.RTPReceiver, track sfu.TrackRe
 				for _, report := range pkt.Reports {
 					if rr, ok := report.(*rtcp.DLRRReportBlock); ok {
 						for _, dlrrReport := range rr.Reports {
-							if dlrrReport.LastRR <= lastRR {
+							if !isNewerDLRR(dlrrReport.LastRR, lastRR) {
 								continue
 							}
 							nowNTP := util.ToNtpTime(time.Now())
@@ -499,7 +499,7 @@ func (t *MediaTrack) AddReceiver(receiver *webrtc.RTPReceiver, track sfu.TrackRe
 		// update subscriber video layers when video size changes
 		newWR.OnVideoSizeChanged(func() {
 			if t.params.UpdateTrackInfoByVideoSizeChange {
-				t.MediaTrackReceiver.UpdateVideoSize(mimeType, newWR.VideoSizes())
+				t.MediaTrackReceiver.UpdateVideoSize(mimeType)
 			}
 
 			t.MediaTrackSubscriptions.UpdateVideoLayers()
@@ -703,6 +703,27 @@ func (t *MediaTrack) SetPublished(published bool) {
 
 func (t *MediaTrack) Published() bool {
 	return t.published.Load()
+}
+
+// isNewerDLRR reports whether a DLRR report block answers a receiver reference time report
+// that is newer than the last one an RTT was calculated from.
+//
+// LRR is the middle 32 bits of an NTP timestamp, its 16 bits of seconds wrap around
+// every 65536 seconds (~18.2 hours). So, the two values are compared using serial number
+// arithmetic. A plain comparison rejects all reports after a wrap around
+// and RTT of the track does not get updated any more.
+func isNewerDLRR(lrr uint32, lastLRR uint32) bool {
+	if lrr == 0 {
+		// remote has not received a receiver reference time report yet
+		return false
+	}
+	if lastLRR == 0 {
+		// first report
+		return true
+	}
+
+	diff := lrr - lastLRR
+	return diff != 0 && diff < (1<<31)
 }
 
 // codecPriority returns the index of mimeType in the codecs of the track, or -1 when the track does not list it

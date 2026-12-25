@@ -16,7 +16,9 @@ package service_test
 
 import (
 	"bytes"
+	"io"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
@@ -71,4 +73,16 @@ func TestWSSignalConnectionMessageSizeLimit(t *testing.T) {
 		_, _, err = c.ReadRequest()
 		require.NoError(t, err)
 	})
+}
+
+func TestSignalWritesBoundedAndCloseFailure(t *testing.T) {
+	socket := &typesfakes.FakeWebsocketClient{}
+	socket.WriteMessageReturns(io.ErrClosedPipe)
+	conn := service.NewWSSignalConnection(socket, 1024)
+	defer conn.Close()
+	_, err := conn.WriteResponse(&livekit.SignalResponse{})
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	require.Equal(t, 1, socket.SetWriteDeadlineCallCount())
+	require.WithinDuration(t, time.Now().Add(10*time.Second), socket.SetWriteDeadlineArgsForCall(0), time.Second)
+	require.GreaterOrEqual(t, socket.CloseCallCount(), 1)
 }

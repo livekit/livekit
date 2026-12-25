@@ -44,10 +44,11 @@ const maxFrameNumJump = 1 << 14
 type DDForwarder struct {
 	logger logger.Logger
 
-	initialized       bool // a key frame with a structure set the stream
-	ssrc              uint32
-	restartGeneration int
-	structure         *dd.FrameDependencyStructure
+	initialized          bool // a key frame with a structure set the stream
+	ssrc                 uint32
+	restartGeneration    int
+	structure            *dd.FrameDependencyStructure
+	structureExtFrameNum uint64
 
 	frameNumOffset  uint64 // added to the incoming extended frame number
 	hasLast         bool
@@ -130,8 +131,11 @@ func (d *DDForwarder) Forward(extPkt *buffer.ExtPacket, temporal int32, result *
 	}
 	if hasStructure {
 		d.structure = descriptor.AttachedStructure
+		d.structureExtFrameNum = ddwdt.ExtKeyFrameNum
 	}
-	if d.structure == nil {
+	// A structure-bearing packet can be filtered before it reaches Forward.
+	// Never serialize a later packet against the previous structure.
+	if d.structure == nil || ddwdt.ExtKeyFrameNum != d.structureExtFrameNum {
 		return false
 	}
 	// the publisher can switch to a structure with other chains on a packet this forwarder dropped

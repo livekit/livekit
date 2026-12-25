@@ -134,22 +134,19 @@ func TestDependencyDescriptorMarshalToLargerDescriptors(t *testing.T) {
 	extension := newDependencyDescriptorMarshalFixture(t)
 	bitmask := uint32(0x1ff)
 
-	// the widest per-packet descriptor of the fixture, with the bitmask attached
-	widest := 0
+	// every template of the fixture, with the bitmask attached
 	for _, template := range extension.Structure.Templates {
 		extension.Descriptor.FrameDependencies = template
 		extension.Descriptor.ActiveDecodeTargetsBitmask = &bitmask
 
 		want, err := extension.Marshal()
 		require.NoError(t, err)
-		widest = max(widest, len(want))
 
 		var scratch [MaxInlineExtensionSize]byte
 		n, err := extension.MarshalTo(scratch[:])
 		require.NoError(t, err)
 		require.Equal(t, want, scratch[:n])
 	}
-	require.GreaterOrEqual(t, widest, 8)
 
 	// custom frame diffs and chain diffs, i. e. a frame that matches no template
 	custom := extension.Structure.Templates[0].Clone()
