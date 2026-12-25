@@ -60,12 +60,13 @@ type JobRequest struct {
 	JobType    livekit.JobType
 	Room       *livekit.Room
 	// only set for participant jobs
-	Participant *livekit.ParticipantInfo
-	Metadata    string
-	AgentName   string
-	Deployment  string
-	Attributes  map[string]string
-	ThreadId    string
+	Participant          *livekit.ParticipantInfo
+	Metadata             string
+	AgentName            string
+	Deployment           string
+	Attributes           map[string]string
+	ThreadId             string
+	ThreadSessionChannel livekit.ThreadSessionChannel
 }
 
 type agentClient struct {
@@ -196,19 +197,20 @@ func (c *agentClient) LaunchJob(ctx context.Context, desc *JobRequest) *serverut
 // scale-from-zero recoveries.
 func (c *agentClient) dispatchJob(ctx context.Context, desc *JobRequest, topic, jobTypeTopic, namespace string, deadline time.Time, ret *serverutils.IncrementalDispatcher[*livekit.Job]) {
 	job := &livekit.Job{
-		Id:              utils.NewGuid(utils.AgentJobPrefix),
-		DispatchId:      desc.DispatchId,
-		Type:            desc.JobType,
-		Room:            desc.Room,
-		Participant:     desc.Participant,
-		Namespace:       namespace,
-		AgentName:       desc.AgentName,
-		Metadata:        desc.Metadata,
-		EnableRecording: c.config.EnableUserDataRecording,
-		EnableRedaction: c.config.EnableUserDataRedaction,
-		Deployment:      desc.Deployment,
-		Attributes:      desc.Attributes,
-		ThreadId:        desc.ThreadId,
+		Id:                   utils.NewGuid(utils.AgentJobPrefix),
+		DispatchId:           desc.DispatchId,
+		Type:                 desc.JobType,
+		Room:                 desc.Room,
+		Participant:          desc.Participant,
+		Namespace:            namespace,
+		AgentName:            desc.AgentName,
+		Metadata:             desc.Metadata,
+		EnableRecording:      c.config.EnableUserDataRecording,
+		EnableRedaction:      c.config.EnableUserDataRedaction,
+		Deployment:           desc.Deployment,
+		Attributes:           desc.Attributes,
+		ThreadId:             desc.ThreadId,
+		ThreadSessionChannel: desc.ThreadSessionChannel,
 	}
 
 	type rpcResult struct {

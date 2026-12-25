@@ -90,7 +90,7 @@ func testResubscribeNotifications(t *testing.T, data bool) {
 		for _, history := range []string{"close while desired", "unsubscribe then subscribe", "fast toggle"} {
 			t.Run(kind+"/"+history, func(t *testing.T) {
 				// Exercise the room's notification paths without starting telemetry workers.
-				room := NewRoom(&livekit.Room{Name: "room"}, nil, WebRTCConfig{}, config.DefaultConfig.Room,
+				room := NewRoom(&livekit.Room{Name: "room"}, nil, WebRTCConfig{}, config.DefaultConfig.Room, config.DefaultConfig.Limit,
 					&config.DefaultConfig.Audio, &livekit.ServerInfo{NodeId: "testnode"}, telemetry.NullTelemetryService{}, nil, nil, nil)
 				t.Cleanup(func() { room.Close(types.RoomCloseReasonUnknown) })
 				listener := room.LocalParticipantListener()

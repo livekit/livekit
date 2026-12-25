@@ -122,10 +122,31 @@ func NewTurnServer(conf *config.Config, authHandler turn.AuthHandler, standalone
 		serverConfig.EventHandler = quota.eventHandler()
 	}
 
+	var permissionBudget *turnPermissionBudget
+	if turnConf.PerAllocationPermissionLimit > 0 {
+		permissions := newTURNPermissionBudget(turnConf.PerAllocationPermissionLimit)
+		allocationEvents := serverConfig.EventHandler
+		serverConfig.EventHandler.OnAllocationCreated = func(src, dst net.Addr, protocol, userID, realm string, relay net.Addr, requestedPort int) {
+			if allocationEvents.OnAllocationCreated != nil {
+				allocationEvents.OnAllocationCreated(src, dst, protocol, userID, realm, relay, requestedPort)
+			}
+			permissions.OnCreated(src, dst)
+		}
+		serverConfig.EventHandler.OnAllocationDeleted = func(src, dst net.Addr, protocol, userID, realm string) {
+			permissions.OnDeleted(src, dst)
+			if allocationEvents.OnAllocationDeleted != nil {
+				allocationEvents.OnAllocationDeleted(src, dst, protocol, userID, realm)
+			}
+		}
+		// Checked after the configured address policy, below.
+		permissionBudget = permissions
+	}
+
 	var logValues []any
 	logValues = append(logValues, "turn.relay_range_start", turnConf.RelayPortRangeStart)
 	logValues = append(logValues, "turn.relay_range_end", turnConf.RelayPortRangeEnd)
 	logValues = append(logValues, "turn.per_user_relay_allocation_limit", turnConf.PerUserRelayAllocationLimit)
+	logValues = append(logValues, "turn.per_allocation_permission_limit", turnConf.PerAllocationPermissionLimit)
 
 	// embedded TURN shares the host with the SFU, limit relays to this host to its media ports
 	var localIPs map[netip.Addr]struct{}
@@ -157,7 +178,7 @@ func NewTurnServer(conf *config.Config, authHandler turn.AuthHandler, standalone
 			MaxRetries:   allocateRetries,
 		}
 
-		permissionHandler := func(_clientAddr net.Addr, peerIP net.IP) bool {
+		permissionHandler := func(clientAddr net.Addr, peerIP net.IP) bool {
 			// restricted peer IP is denied by default, unless allowed by the allow list,
 			if isRestrictedPeerIP(peerIP) {
 				allowed := false
@@ -180,9 +201,10 @@ func NewTurnServer(conf *config.Config, authHandler turn.AuthHandler, standalone
 				}
 			}
 
-			return true
+			return permissionBudget == nil || permissionBudget.Allow(clientAddr, peerIP)
 		}
 
+		relayAddrGen = newNoBroadcastRelayAddressGenerator(relayAddrGen)
 		relayAddrGen = newRejectTCPRelayAddressGenerator(relayAddrGen)
 		if standalone {
 			relayAddrGen = telemetry.NewRelayAddressGenerator(relayAddrGen)
@@ -304,6 +326,16 @@ func NewTURNAuthHandler(keyProvider auth.KeyProvider) *TURNAuthHandler {
 	return &TURNAuthHandler{
 		keyProvider: keyProvider,
 	}
+}
+
+// turnQuotaPrincipal is stable across reconnects and new participant SIDs. The
+// credential remains an opaque signed three-field username, so existing TURN
+// nodes can authenticate it without a protocol migration. Length prefixes keep
+// different room/identity tuples distinct even if they contain separators.
+func turnQuotaPrincipal(apiKey string, room livekit.RoomName, identity livekit.ParticipantIdentity) livekit.ParticipantID {
+	input := fmt.Appendf(nil, "%d:%s%d:%s%d:%s", len(apiKey), apiKey, len(room), room, len(identity), identity)
+	digest := sha256.Sum256(input)
+	return livekit.ParticipantID("TQ_" + base62.EncodeToString(digest[:]))
 }
 
 func (h *TURNAuthHandler) CreateUsername(apiKey string, pID livekit.ParticipantID, ttlSeconds int) (string, int64) {

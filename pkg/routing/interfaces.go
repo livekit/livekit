@@ -189,6 +189,7 @@ type ParticipantInit struct {
 	Name                    livekit.ParticipantName
 	Reconnect               bool
 	ReconnectReason         livekit.ReconnectReason
+	LastPongTimestamp       int64
 	AutoSubscribe           bool
 	AutoSubscribeDataTrack  *bool
 	Client                  *livekit.ClientInfo
@@ -224,6 +225,7 @@ func (pi *ParticipantInit) MarshalLogObject(e zapcore.ObjectEncoder) error {
 	e.AddString("Identity", string(pi.Identity))
 	logBoolPtr("Reconnect", &pi.Reconnect)
 	e.AddString("ReconnectReason", pi.ReconnectReason.String())
+	e.AddInt64("LastPongTimestamp", pi.LastPongTimestamp)
 	logBoolPtr("AutoSubscribe", &pi.AutoSubscribe)
 	logBoolPtr("AutoSubscribeDataTrack", pi.AutoSubscribeDataTrack)
 	e.AddObject("Client", logger.Proto(utils.ClientInfoWithoutAddress(pi.Client)))
@@ -263,6 +265,7 @@ func (pi *ParticipantInit) ToStartSession(roomName livekit.RoomName, connectionI
 		ConnectionId:            string(connectionID),
 		Reconnect:               pi.Reconnect,
 		ReconnectReason:         pi.ReconnectReason,
+		LastPongTimestamp:       pi.LastPongTimestamp,
 		AutoSubscribe:           pi.AutoSubscribe,
 		Client:                  pi.Client,
 		GrantsJson:              string(claims),
@@ -305,6 +308,7 @@ func ParticipantInitFromStartSession(ss *livekit.StartSession, region string) (*
 		Name:                    livekit.ParticipantName(ss.Name),
 		Reconnect:               ss.Reconnect,
 		ReconnectReason:         ss.ReconnectReason,
+		LastPongTimestamp:       ss.LastPongTimestamp,
 		Client:                  ss.Client,
 		AutoSubscribe:           ss.AutoSubscribe,
 		Grants:                  claims,

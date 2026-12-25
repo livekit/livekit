@@ -25,6 +25,7 @@ import (
 	pionflexfec "github.com/pion/interceptor/pkg/flexfec"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
+	"github.com/pion/sdp/v3"
 	"github.com/pion/transport/v5/packetio"
 	"github.com/pion/webrtc/v4"
 	promclient "github.com/prometheus/client_golang/prometheus"
@@ -165,7 +166,7 @@ func TestBufferFECPendingPacketLimit(t *testing.T) {
 
 	const packetCount = maxPendingFECRepairPackets + 50
 	t.Run("pair declared before repair stream", func(t *testing.T) {
-		factory := NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()
+		factory := NewFactoryOfBufferFactory(500, 200).WithFlexFEC(true).CreateBufferFactory()
 		factory.SetFECPair(fecTestFECSSRC, fecTestMediaSSRC)
 		fecBuff := factory.GetOrNew(packetio.RTPBufferPacket, fecTestFECSSRC).(*Buffer)
 
@@ -174,7 +175,7 @@ func TestBufferFECPendingPacketLimit(t *testing.T) {
 	})
 
 	t.Run("pair declared after repair packets", func(t *testing.T) {
-		factory := NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()
+		factory := NewFactoryOfBufferFactory(500, 200).WithFlexFEC(true).CreateBufferFactory()
 		fecBuff := factory.GetOrNew(packetio.RTPBufferPacket, fecTestFECSSRC).(*Buffer)
 		writeRepairPackets(t, fecBuff, packetCount)
 		require.Len(t, fecBuff.pPackets, packetCount)
@@ -186,7 +187,7 @@ func TestBufferFECPendingPacketLimit(t *testing.T) {
 }
 
 func TestBufferFECRecoversDroppedPacket(t *testing.T) {
-	factory := NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()
+	factory := NewFactoryOfBufferFactory(500, 200).WithFlexFEC(true).CreateBufferFactory()
 
 	primary := factory.GetOrNew(packetio.RTPBufferPacket, fecTestMediaSSRC).(*Buffer)
 	fecBuff := factory.GetOrNew(packetio.RTPBufferPacket, fecTestFECSSRC).(*Buffer)
@@ -238,7 +239,7 @@ func TestBufferFECRecoversDroppedPacket(t *testing.T) {
 }
 
 func TestBufferFECRecoversEncryptedPayload(t *testing.T) {
-	factory := NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()
+	factory := NewFactoryOfBufferFactory(500, 200).WithFlexFEC(true).CreateBufferFactory()
 	factory.SetFECPair(fecTestFECSSRC, fecTestMediaSSRC)
 
 	primary := factory.GetOrNew(packetio.RTPBufferPacket, fecTestMediaSSRC).(*Buffer)
@@ -292,6 +293,71 @@ func TestBufferFECRecoversEncryptedPayload(t *testing.T) {
 	assert.Equal(t, plaintexts[droppedIdx], decrypted)
 }
 
+// libwebrtc generates FEC before it writes abs-send-time and the transport-wide
+// sequence number, so FEC covers them as zeros. The buffer must give their
+// negotiated IDs to the decoder. The first packet has two-byte extension
+// headers, as a key frame with a large dependency descriptor has, so recovery
+// without zeroing corrupts the other extension of the dropped packet.
+func TestBufferFECZeroesMutableExtensions(t *testing.T) {
+	const (
+		absSendTimeExtID = 2
+		transportCCExtID = 4
+		otherExtID       = 7
+		droppedIdx       = 2
+	)
+	factory := NewFactoryOfBufferFactory(500, 200).WithFlexFEC(true).CreateBufferFactory()
+	factory.SetFECPair(fecTestFECSSRC, fecTestMediaSSRC)
+	primary := factory.GetOrNew(packetio.RTPBufferPacket, fecTestMediaSSRC).(*Buffer)
+	fecBuff := factory.GetOrNew(packetio.RTPBufferPacket, fecTestFECSSRC).(*Buffer)
+	require.NoError(t, prometheus.Init("test", livekit.NodeType_SERVER))
+	require.NoError(t, primary.Bind(webrtc.RTPParameters{
+		HeaderExtensions: []webrtc.RTPHeaderExtensionParameter{
+			{URI: sdp.ABSSendTimeURI, ID: absSendTimeExtID},
+			{URI: sdp.TransportCCURI, ID: transportCCExtID},
+		},
+		Codecs: []webrtc.RTPCodecParameters{vp8Codec, flexFECCodec},
+	}, vp8Codec.RTPCodecCapability, 0))
+
+	protected := rtptest.GenerateVP8Packets(120, 5, uint8(vp8Codec.PayloadType), fecTestMediaSSRC)
+	received := rtptest.GenerateVP8Packets(120, 5, uint8(vp8Codec.PayloadType), fecTestMediaSSRC)
+	for i := range protected {
+		other := []byte{byte(i), 0x01, 0x02}
+		if i == 0 {
+			other = make([]byte, 20)
+		}
+		for _, p := range []*rtp.Packet{&protected[i], &received[i]} {
+			if i == 0 {
+				p.Extension = true
+				p.ExtensionProfile = rtp.ExtensionProfileTwoByte
+			}
+			require.NoError(t, p.SetExtension(absSendTimeExtID, []byte{0, 0, 0}))
+			require.NoError(t, p.SetExtension(transportCCExtID, []byte{0, 0}))
+			require.NoError(t, p.SetExtension(otherExtID, other))
+		}
+		require.NoError(t, received[i].SetExtension(absSendTimeExtID, []byte{0xA0 + byte(i), 0xB0, 0xC0}))
+		require.NoError(t, received[i].SetExtension(transportCCExtID, []byte{0x10, 0x80 + byte(i)}))
+	}
+	fecPackets := pionflexfec.NewFlexEncoder03(fecTestFECPT, fecTestFECSSRC).EncodeFec(protected, 1)
+	require.Len(t, fecPackets, 1)
+
+	for i := range received {
+		if i != droppedIdx {
+			writePacket(t, primary, &received[i])
+		}
+	}
+	writePacket(t, fecBuff, &fecPackets[0])
+	require.EqualValues(t, 1, primary.FECDecoderStats().PacketsRecovered)
+
+	extSNBySN := readExtSequenceNumbers(t, primary, len(received)-1)
+	droppedExtSN := extSNBySN[received[0].SequenceNumber] + droppedIdx
+	var raw [1500]byte
+	n, err := primary.GetPacket(raw[:], droppedExtSN)
+	require.NoError(t, err)
+	expectedRaw, err := protected[droppedIdx].Marshal()
+	require.NoError(t, err)
+	assert.Equal(t, expectedRaw, raw[:n])
+}
+
 func TestBufferBaseFECRecovery(t *testing.T) {
 	for _, test := range []struct {
 		name        string
@@ -310,6 +376,8 @@ func TestBufferBaseFECRecovery(t *testing.T) {
 				SSRC:         fecTestMediaSSRC,
 				MaxVideoPkts: 500,
 				MaxAudioPkts: 200,
+
+				IsFlexFECEnabled: true,
 			})
 			t.Cleanup(func() { base.CloseWithReason("test") })
 			if test.pairOnBind {
@@ -370,7 +438,7 @@ func TestBufferFECPairAfterPackets(t *testing.T) {
 	// FEC packets arriving before the ssrc-group is known are queued as
 	// pending and replayed when the pair is established. Protected media is
 	// recovered from the primary packet bucket even when pairing is late.
-	factory := NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()
+	factory := NewFactoryOfBufferFactory(500, 200).WithFlexFEC(true).CreateBufferFactory()
 
 	primary := factory.GetOrNew(packetio.RTPBufferPacket, fecTestMediaSSRC).(*Buffer)
 	bindFECTestBuffer(t, primary)
@@ -430,7 +498,7 @@ func TestBufferFECPairAfterPackets(t *testing.T) {
 
 func TestBufferFECCoupledBeforeBuffersExist(t *testing.T) {
 	// pair declared first (from SDP), buffers created later on first packet
-	factory := NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()
+	factory := NewFactoryOfBufferFactory(500, 200).WithFlexFEC(true).CreateBufferFactory()
 	factory.SetFECPair(fecTestFECSSRC, fecTestMediaSSRC)
 
 	primary := factory.GetOrNew(packetio.RTPBufferPacket, fecTestMediaSSRC).(*Buffer)
@@ -461,7 +529,7 @@ func TestBufferFECCoupledBeforeBuffersExist(t *testing.T) {
 }
 
 func TestBufferFECSequenceNumberWrap(t *testing.T) {
-	factory := NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()
+	factory := NewFactoryOfBufferFactory(500, 200).WithFlexFEC(true).CreateBufferFactory()
 	factory.SetFECPair(fecTestFECSSRC, fecTestMediaSSRC)
 
 	primary := factory.GetOrNew(packetio.RTPBufferPacket, fecTestMediaSSRC).(*Buffer)
@@ -491,7 +559,7 @@ func TestBufferFECSequenceNumberWrap(t *testing.T) {
 }
 
 func TestBufferFECRecoveryAfterPaddingRemoval(t *testing.T) {
-	factory := NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()
+	factory := NewFactoryOfBufferFactory(500, 200).WithFlexFEC(true).CreateBufferFactory()
 	factory.SetFECPair(fecTestFECSSRC, fecTestMediaSSRC)
 
 	primary := factory.GetOrNew(packetio.RTPBufferPacket, fecTestMediaSSRC).(*Buffer)
@@ -555,7 +623,7 @@ func TestBufferFECRecoveryAfterPaddingRemoval(t *testing.T) {
 }
 
 func TestBufferFECIgnoresUnexpectedPayloadType(t *testing.T) {
-	factory := NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()
+	factory := NewFactoryOfBufferFactory(500, 200).WithFlexFEC(true).CreateBufferFactory()
 
 	primary := factory.GetOrNew(packetio.RTPBufferPacket, fecTestMediaSSRC).(*Buffer)
 	fecBuff := factory.GetOrNew(packetio.RTPBufferPacket, fecTestFECSSRC).(*Buffer)
@@ -586,7 +654,7 @@ func TestBufferFECIgnoresUnexpectedPayloadType(t *testing.T) {
 }
 
 func TestBufferFECIgnoresShortTWCCExtension(t *testing.T) {
-	factory := NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()
+	factory := NewFactoryOfBufferFactory(500, 200).WithFlexFEC(true).CreateBufferFactory()
 
 	primary := factory.GetOrNew(packetio.RTPBufferPacket, fecTestMediaSSRC).(*Buffer)
 	fecBuff := factory.GetOrNew(packetio.RTPBufferPacket, fecTestFECSSRC).(*Buffer)
@@ -613,7 +681,7 @@ func TestBufferFECIgnoresShortTWCCExtension(t *testing.T) {
 
 func TestBufferFECNACKSuppression(t *testing.T) {
 	// a recovered packet must clear the pending NACK for its sequence number
-	factory := NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()
+	factory := NewFactoryOfBufferFactory(500, 200).WithFlexFEC(true).CreateBufferFactory()
 
 	primary := factory.GetOrNew(packetio.RTPBufferPacket, fecTestMediaSSRC).(*Buffer)
 	fecBuff := factory.GetOrNew(packetio.RTPBufferPacket, fecTestFECSSRC).(*Buffer)
@@ -649,7 +717,7 @@ func TestBufferFECNACKNotSentForRecoveredPacket(t *testing.T) {
 	// A late media arrival can complete a retained FEC window. RTCP feedback
 	// must be generated after FEC recovery so the sequence number repaired by
 	// FEC is not NACKed, while an unrelated unrecoverable gap is still NACKed.
-	factory := NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()
+	factory := NewFactoryOfBufferFactory(500, 200).WithFlexFEC(true).CreateBufferFactory()
 
 	primary := factory.GetOrNew(packetio.RTPBufferPacket, fecTestMediaSSRC).(*Buffer)
 	fecBuff := factory.GetOrNew(packetio.RTPBufferPacket, fecTestFECSSRC).(*Buffer)
@@ -717,8 +785,67 @@ func TestBufferFECNACKNotSentForRecoveredPacket(t *testing.T) {
 	assert.False(t, nackedSNs[media[3].SequenceNumber], "FEC-recovered packet %d must not be NACKed", media[3].SequenceNumber)
 }
 
+func TestBufferReportsRepairedAsLostOnlyWithFlexFEC(t *testing.T) {
+	const (
+		rtxSSRC = uint32(0x33333333)
+		rtxPT   = uint8(97)
+	)
+	rtxCodec := webrtc.RTPCodecParameters{
+		RTPCodecCapability: webrtc.RTPCodecCapability{
+			MimeType:    webrtc.MimeTypeRTX,
+			ClockRate:   90000,
+			SDPFmtpLine: "apt=96",
+		},
+		PayloadType: webrtc.PayloadType(rtxPT),
+	}
+
+	for _, tc := range []struct {
+		name      string
+		codecs    []webrtc.RTPCodecParameters
+		upstream  bool
+		totalLost uint32
+	}{
+		{"without FlexFEC", []webrtc.RTPCodecParameters{vp8Codec, rtxCodec}, true, 0},
+		{"with FlexFEC", []webrtc.RTPCodecParameters{vp8Codec, rtxCodec, flexFECCodec}, true, 1},
+		// negotiated on a shared transport only for downstream FEC
+		{"with FlexFEC, upstream disabled", []webrtc.RTPCodecParameters{vp8Codec, rtxCodec, flexFECCodec}, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			factory := NewFactoryOfBufferFactory(500, 200).WithFlexFEC(tc.upstream).CreateBufferFactory()
+			primary := factory.GetOrNew(packetio.RTPBufferPacket, fecTestMediaSSRC).(*Buffer)
+			rtxBuff := factory.GetOrNew(packetio.RTPBufferPacket, rtxSSRC).(*Buffer)
+			factory.SetRTXPair(rtxSSRC, fecTestMediaSSRC, "")
+
+			primary.codecType = webrtc.RTPCodecTypeVideo
+			require.NoError(t, primary.Bind(webrtc.RTPParameters{Codecs: tc.codecs}, vp8Codec.RTPCodecCapability, 0))
+
+			media := rtptest.GenerateVP8Packets(100, 10, uint8(vp8Codec.PayloadType), fecTestMediaSSRC)
+			const lostIdx = 4
+			for i := range media {
+				if i != lostIdx {
+					writePacket(t, primary, &media[i])
+				}
+			}
+
+			retransmitted := media[lostIdx].Clone()
+			retransmitted.SSRC = rtxSSRC
+			retransmitted.PayloadType = rtxPT
+			retransmitted.SequenceNumber = 500
+			retransmitted.Payload = binary.BigEndian.AppendUint16(nil, media[lostIdx].SequenceNumber)
+			retransmitted.Payload = append(retransmitted.Payload, media[lostIdx].Payload...)
+			writePacket(t, rtxBuff, retransmitted)
+
+			primary.Lock()
+			rr := primary.GetRtcpReceptionReportLocked(0)
+			primary.Unlock()
+			require.NotNil(t, rr)
+			require.Equal(t, tc.totalLost, rr.TotalLost)
+		})
+	}
+}
+
 func TestBufferFECDecoderRecreatedOnStreamRestart(t *testing.T) {
-	factory := NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()
+	factory := NewFactoryOfBufferFactory(500, 200).WithFlexFEC(true).CreateBufferFactory()
 
 	primary := factory.GetOrNew(packetio.RTPBufferPacket, fecTestMediaSSRC).(*Buffer)
 	fecBuff := factory.GetOrNew(packetio.RTPBufferPacket, fecTestFECSSRC).(*Buffer)
@@ -799,7 +926,7 @@ func newRTXFECTest(t *testing.T) *rtxFECTest {
 		PayloadType: webrtc.PayloadType(rtxFECTestPT),
 	}
 
-	factory := NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()
+	factory := NewFactoryOfBufferFactory(500, 200).WithFlexFEC(true).CreateBufferFactory()
 	r := &rtxFECTest{
 		primary: factory.GetOrNew(packetio.RTPBufferPacket, fecTestMediaSSRC).(*Buffer),
 		fecBuff: factory.GetOrNew(packetio.RTPBufferPacket, fecTestFECSSRC).(*Buffer),
@@ -889,7 +1016,7 @@ func TestBufferFECUsesPacketsRetransmittedAfterArrival(t *testing.T) {
 }
 
 func TestBufferBaseRTXRepairedHistory(t *testing.T) {
-	factory := NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()
+	factory := NewFactoryOfBufferFactory(500, 200).WithFlexFEC(true).CreateBufferFactory()
 	buff := factory.GetOrNew(packetio.RTPBufferPacket, fecTestMediaSSRC).(*Buffer)
 	bindFECTestBuffer(t, buff)
 
@@ -940,7 +1067,7 @@ func TestBufferBaseRTXRepairedHistory(t *testing.T) {
 // sharing its slot. The newer repair carries the RTX header and must stay
 // excluded from FlexFEC recovery.
 func TestBufferBaseRTXRepairedHistoryLateOlderRepair(t *testing.T) {
-	factory := NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()
+	factory := NewFactoryOfBufferFactory(500, 200).WithFlexFEC(true).CreateBufferFactory()
 	buff := factory.GetOrNew(packetio.RTPBufferPacket, fecTestMediaSSRC).(*Buffer)
 	bindFECTestBuffer(t, buff)
 
@@ -970,4 +1097,19 @@ func TestBufferBaseRTXRepairedHistoryLateOlderRepair(t *testing.T) {
 
 	require.True(t, buff.isRTXRepairedLocked(newerSN), "newer repair must stay excluded")
 	require.True(t, buff.isRTXRepairedLocked(olderSN))
+}
+
+// TestFactorySetFlexFECEnabled checks that a factory's upstream FlexFEC setting
+// applies to the buffers it creates afterwards, and leaves earlier ones as they
+// were.
+func TestFactorySetFlexFECEnabled(t *testing.T) {
+	factory := NewFactoryOfBufferFactory(500, 200).WithFlexFEC(false).CreateBufferFactory()
+	before := factory.GetOrNew(packetio.RTPBufferPacket, 1001).(*Buffer)
+
+	factory.SetFlexFECEnabled(true)
+	require.True(t, factory.IsFlexFECEnabled())
+	after := factory.GetOrNew(packetio.RTPBufferPacket, 1002).(*Buffer)
+
+	require.False(t, before.params.IsFlexFECEnabled)
+	require.True(t, after.params.IsFlexFECEnabled)
 }

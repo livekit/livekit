@@ -216,7 +216,17 @@ func (s *RedisStore) ListRooms(_ context.Context, roomNames []livekit.RoomName) 
 			return nil, errors.Wrap(err, "could not get rooms")
 		}
 	} else {
-		names := livekit.IDsAsStrings(roomNames)
+		names := make([]string, 0, len(roomNames))
+		seen := make(map[livekit.RoomName]struct{}, len(roomNames))
+		for _, name := range roomNames {
+			if _, ok := seen[name]; !ok {
+				seen[name] = struct{}{}
+				names = append(names, string(name))
+			}
+		}
+		if len(names) == 0 {
+			return []*livekit.Room{}, nil
+		}
 		var results []any
 		results, err = s.rc.HMGet(s.ctx, RoomsKey, names...).Result()
 		if err != nil && err != redis.Nil {
@@ -519,14 +529,15 @@ func egressEndedValue(roomName string, endedAt int64) string {
 }
 
 func parseEgressEnded(value string) (roomName string, endedAt int64, err error) {
-	s := strings.Split(value, "|")
-	if len(s) != 2 {
+	// a room name can contain the separator, the timestamp after it cannot
+	i := strings.LastIndexByte(value, '|')
+	if i < 0 {
 		err = errors.New("invalid egressEnded value")
 		return
 	}
 
-	roomName = s[0]
-	endedAt, err = strconv.ParseInt(s[1], 10, 64)
+	roomName = value[:i]
+	endedAt, err = strconv.ParseInt(value[i+1:], 10, 64)
 	return
 }
 

@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/pion/webrtc/v4"
-	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/livekit/livekit-server/pkg/routing"
@@ -23,6 +22,10 @@ import (
 
 // whipSessionNotifyInterval is a var (rather than a const) so tests can shorten it.
 var whipSessionNotifyInterval = 10 * time.Second
+
+// whipSubscribeWaitInterval is how often a participant's subscriptions are checked while waiting
+// for the tracks of a one-shot WHIP request. It is a var so tests can shorten it.
+var whipSubscribeWaitInterval = 50 * time.Millisecond
 
 type whipService struct {
 	*RoomManager
@@ -41,6 +44,36 @@ func newWhipService(rm *RoomManager) (*whipService, error) {
 		RoomManager:   rm,
 		ingressRpcCli: cli,
 	}, nil
+}
+
+// waitForSubscribedTracks blocks until the participant is subscribed to every listed track. It gives
+// up when ctx is done or the participant has closed: a track that never appears (a wrong name, a
+// publisher that left) would otherwise be waited on forever. Tracks are checked one after another,
+// so a long track list does not start a goroutine per track.
+func (s whipService) waitForSubscribedTracks(
+	ctx context.Context,
+	lp types.LocalParticipant,
+	tracks map[string]*rpc.WHIPCreateRequest_TrackList,
+) error {
+	ticker := time.NewTicker(whipSubscribeWaitInterval)
+	defer ticker.Stop()
+
+	for publisherIdentity, trackList := range tracks {
+		for _, trackName := range trackList.GetTrackNames() {
+			for !lp.IsTrackNameSubscribed(livekit.ParticipantIdentity(publisherIdentity), trackName) {
+				if lp.IsClosed() {
+					return ErrParticipantNotFound
+				}
+
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-ticker.C:
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (s whipService) Create(ctx context.Context, req *rpc.WHIPCreateRequest) (*rpc.WHIPCreateResponse, error) {
@@ -88,22 +121,10 @@ func (s whipService) Create(ctx context.Context, req *rpc.WHIPCreateRequest) (*r
 	// NOTE: this is outside the WHIP spec, but added as a convenience for clients doing
 	// one-shot signalling (i. e. send an offer and get an answer once) to publish and subscribe to
 	// well-known tracks (i. e. remote participant identity and track names are well known)
-	eg, _ := errgroup.WithContext(ctx)
-	for publisherIdentity, trackList := range req.SubscribedParticipantTracks {
-		for _, trackName := range trackList.TrackNames {
-			eg.Go(func() error {
-				for {
-					if lp.IsTrackNameSubscribed(livekit.ParticipantIdentity(publisherIdentity), trackName) {
-						return nil
-					}
-					time.Sleep(50 * time.Millisecond)
-				}
-			})
-		}
-	}
-	err = eg.Wait()
-	if err != nil {
+	if err := s.waitForSubscribedTracks(ctx, lp, req.SubscribedParticipantTracks); err != nil {
 		lp.GetLogger().Errorw("whip service: could not subscribe to tracks", err)
+		// the caller gets no answer, so do not leave the participant in the room
+		room.RemoveParticipant(pi.Identity, lp.ID(), types.ParticipantCloseReasonJoinFailed)
 		return nil, err
 	}
 
@@ -153,6 +174,7 @@ func (s whipService) Create(ctx context.Context, req *rpc.WHIPCreateRequest) (*r
 	if err == nil {
 		iceServers = s.RoomManager.iceServersForParticipant(
 			apiKey,
+			room.Name(),
 			lp,
 			false,
 		)

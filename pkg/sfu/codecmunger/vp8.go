@@ -215,7 +215,15 @@ func (v *VP8) UpdateAndGet(extPkt *buffer.ExtPacket, snOutOfOrder bool, snHasGap
 	// and check if that was the last packet of Picture 10), it could get complicated when
 	// the gap is larger.
 	if snHasGap {
-		for lostPictureId := prevMaxPictureId; lostPictureId <= extPictureId; lostPictureId++ {
+		// Only the newest entries can survive cache trimming. Use a bounded
+		// int64 walk so an extended picture ID at MaxInt32 cannot wrap the loop.
+		first := int64(prevMaxPictureId)
+		last := int64(extPictureId)
+		if last-first >= missingPictureIdsThreshold {
+			first = last - missingPictureIdsThreshold + 1
+		}
+		for pictureID := first; pictureID <= last; pictureID++ {
+			lostPictureId := int32(pictureID)
 			// Record missing only if picture id was not dropped. This is to avoid a subsequent packet of dropped frame going through.
 			// A sequence like this
 			//   o Packet 10 - Picture 11 - TID that should be dropped

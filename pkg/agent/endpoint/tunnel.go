@@ -109,14 +109,21 @@ func (f *Front) spliceWebSocket(
 	_ = conn.SetDeadline(time.Time{})
 
 	t := &tunnel{conn: conn, stream: stream, done: make(chan struct{})}
+	// Drain may close the tunnel as soon as Add publishes it. Keep the handshake
+	// and its deadline changes serialized with the close-frame write.
+	t.mu.Lock()
 	admitted := f.tunnels.Add(t)
 	defer f.tunnels.Remove(t)
 	defer close(t.done)
 
+	_ = conn.SetWriteDeadline(time.Now().Add(clientWriteTimeout))
 	if _, err := conn.Write(webSocketSwitchHead(resp.Header)); err != nil {
+		t.mu.Unlock()
 		t.abort("client write failed")
 		return
 	}
+	_ = conn.SetWriteDeadline(time.Time{})
+	t.mu.Unlock()
 	if !admitted {
 		_ = t.Close()
 	} else {
@@ -210,6 +217,7 @@ func (t *tunnel) toClient(src io.Reader, buf []byte) error {
 				t.mu.Unlock()
 				return net.ErrClosed
 			}
+			_ = t.conn.SetWriteDeadline(time.Now().Add(clientWriteTimeout))
 			nw, werr := t.conn.Write(buf[:n])
 			t.frames.advance(buf[:nw])
 			t.mu.Unlock()
@@ -226,11 +234,15 @@ func (t *tunnel) toClient(src io.Reader, buf []byte) error {
 // Close sends the 1001 close frame only at a frame boundary, since a frame
 // injected mid-frame corrupts the stream.
 func (t *tunnel) Close() error {
-	_ = t.conn.SetWriteDeadline(time.Now().Add(closeFrameWriteTimeout))
+	// Interrupt a blocked handshake or data write even if it changes the write
+	// deadline while Close waits for mu.
+	timer := time.AfterFunc(closeFrameWriteTimeout, func() { _ = t.conn.Close() })
+	defer timer.Stop()
 	t.mu.Lock()
 	if !t.closed {
 		t.closed = true
 		if t.frames.atBoundary() {
+			_ = t.conn.SetWriteDeadline(time.Now().Add(closeFrameWriteTimeout))
 			_, _ = t.conn.Write(wsGoingAwayCloseFrame)
 		}
 	}

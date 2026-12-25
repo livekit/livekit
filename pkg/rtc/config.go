@@ -91,7 +91,7 @@ func NewWebRTCConfig(conf *config.Config) (*WebRTCConfig, error) {
 		rtcConf.PacketBufferSizeAudio = rtcConf.PacketBufferSize
 	}
 
-	subscriberConfig := getSubscriberConfig(rtcConf.CongestionControl.UseSendSideBWEInterceptor || rtcConf.CongestionControl.UseSendSideBWE)
+	subscriberConfig := getSubscriberConfig(rtcConf.CongestionControl.UseSendSideBWEInterceptor || rtcConf.CongestionControl.UseSendSideBWE, flexFEC)
 	subscriberConfig.RTXBudget = rtcConf.RTXBudget
 
 	return &WebRTCConfig{
@@ -116,12 +116,34 @@ func (c *WebRTCConfig) UpdatePublisherConfig(consolidated bool) {
 
 func (c *WebRTCConfig) UpdateSubscriberConfig(ccConf config.CongestionControlConfig) {
 	rtxBudget := c.Subscriber.RTXBudget
-	c.Subscriber = getSubscriberConfig(ccConf.UseSendSideBWEInterceptor || ccConf.UseSendSideBWE)
+	c.Subscriber = getSubscriberConfig(ccConf.UseSendSideBWEInterceptor || ccConf.UseSendSideBWE, c.flexFEC)
 	c.Subscriber.RTXBudget = rtxBudget
+}
+
+// SetFlexFEC replaces the FlexFEC settings of this config, for example with
+// per-session values. It updates both directions now and is kept for later
+// UpdatePublisherConfig and UpdateSubscriberConfig calls, so the order of the
+// calls does not matter. Upstream also applies to the buffer factory, set
+// before or after this call, so that the publisher's buffers use the repairs
+// the session negotiates. Call it before the session creates buffers.
+func (c *WebRTCConfig) SetFlexFEC(flexFEC config.FlexFECConfig) {
+	c.flexFEC = flexFEC
+	c.Publisher.FlexFEC.Enabled = flexFEC.UpstreamEnabled
+	c.Subscriber.FlexFEC.Enabled = flexFEC.DownstreamEnabled
+	if c.BufferFactory != nil {
+		c.BufferFactory.SetFlexFECEnabled(flexFEC.UpstreamEnabled)
+	}
+}
+
+// FlexFEC returns the FlexFEC settings of this config.
+func (c *WebRTCConfig) FlexFEC() config.FlexFECConfig {
+	return c.flexFEC
 }
 
 func (c *WebRTCConfig) SetBufferFactory(factory *buffer.Factory) {
 	c.BufferFactory = factory
+	// buffers follow this config's upstream FlexFEC, which SetFlexFEC can set per session
+	factory.SetFlexFECEnabled(c.flexFEC.UpstreamEnabled)
 	c.SettingEngine.BufferFactory = factory.GetOrNew
 }
 
@@ -198,8 +220,9 @@ func getPublisherConfig(consolidated bool, flexFEC config.FlexFECConfig) Directi
 	}
 }
 
-func getSubscriberConfig(enableTWCC bool) DirectionConfig {
+func getSubscriberConfig(enableTWCC bool, flexFEC config.FlexFECConfig) DirectionConfig {
 	subscriberConfig := DirectionConfig{
+		FlexFEC: FlexFECDirectionConfig{Enabled: flexFEC.DownstreamEnabled},
 		RTPHeaderExtension: RTPHeaderExtensionConfig{
 			Video: []string{
 				dd.ExtensionURI,

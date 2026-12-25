@@ -42,18 +42,16 @@ type FakeLocalParticipantHelper struct {
 	getRegionSettingsReturnsOnCall map[int]struct {
 		result1 *livekit.RegionSettings
 	}
-	GetSubscriberForwarderStateStub        func(types.LocalParticipant) (map[livekit.TrackID]*livekit.RTPForwarderState, error)
-	getSubscriberForwarderStateMutex       sync.RWMutex
-	getSubscriberForwarderStateArgsForCall []struct {
+	IsMigratingOutStub        func(types.LocalParticipant) bool
+	isMigratingOutMutex       sync.RWMutex
+	isMigratingOutArgsForCall []struct {
 		arg1 types.LocalParticipant
 	}
-	getSubscriberForwarderStateReturns struct {
-		result1 map[livekit.TrackID]*livekit.RTPForwarderState
-		result2 error
+	isMigratingOutReturns struct {
+		result1 bool
 	}
-	getSubscriberForwarderStateReturnsOnCall map[int]struct {
-		result1 map[livekit.TrackID]*livekit.RTPForwarderState
-		result2 error
+	isMigratingOutReturnsOnCall map[int]struct {
+		result1 bool
 	}
 	ResolveDataTrackStub        func(types.LocalParticipant, livekit.TrackID) types.DataResolverResult
 	resolveDataTrackMutex       sync.RWMutex
@@ -276,68 +274,65 @@ func (fake *FakeLocalParticipantHelper) GetRegionSettingsReturnsOnCall(i int, re
 	}{result1}
 }
 
-func (fake *FakeLocalParticipantHelper) GetSubscriberForwarderState(arg1 types.LocalParticipant) (map[livekit.TrackID]*livekit.RTPForwarderState, error) {
-	fake.getSubscriberForwarderStateMutex.Lock()
-	ret, specificReturn := fake.getSubscriberForwarderStateReturnsOnCall[len(fake.getSubscriberForwarderStateArgsForCall)]
-	fake.getSubscriberForwarderStateArgsForCall = append(fake.getSubscriberForwarderStateArgsForCall, struct {
+func (fake *FakeLocalParticipantHelper) IsMigratingOut(arg1 types.LocalParticipant) bool {
+	fake.isMigratingOutMutex.Lock()
+	ret, specificReturn := fake.isMigratingOutReturnsOnCall[len(fake.isMigratingOutArgsForCall)]
+	fake.isMigratingOutArgsForCall = append(fake.isMigratingOutArgsForCall, struct {
 		arg1 types.LocalParticipant
 	}{arg1})
-	stub := fake.GetSubscriberForwarderStateStub
-	fakeReturns := fake.getSubscriberForwarderStateReturns
-	fake.recordInvocation("GetSubscriberForwarderState", []interface{}{arg1})
-	fake.getSubscriberForwarderStateMutex.Unlock()
+	stub := fake.IsMigratingOutStub
+	fakeReturns := fake.isMigratingOutReturns
+	fake.recordInvocation("IsMigratingOut", []interface{}{arg1})
+	fake.isMigratingOutMutex.Unlock()
 	if stub != nil {
 		return stub(arg1)
 	}
 	if specificReturn {
-		return ret.result1, ret.result2
+		return ret.result1
 	}
-	return fakeReturns.result1, fakeReturns.result2
+	return fakeReturns.result1
 }
 
-func (fake *FakeLocalParticipantHelper) GetSubscriberForwarderStateCallCount() int {
-	fake.getSubscriberForwarderStateMutex.RLock()
-	defer fake.getSubscriberForwarderStateMutex.RUnlock()
-	return len(fake.getSubscriberForwarderStateArgsForCall)
+func (fake *FakeLocalParticipantHelper) IsMigratingOutCallCount() int {
+	fake.isMigratingOutMutex.RLock()
+	defer fake.isMigratingOutMutex.RUnlock()
+	return len(fake.isMigratingOutArgsForCall)
 }
 
-func (fake *FakeLocalParticipantHelper) GetSubscriberForwarderStateCalls(stub func(types.LocalParticipant) (map[livekit.TrackID]*livekit.RTPForwarderState, error)) {
-	fake.getSubscriberForwarderStateMutex.Lock()
-	defer fake.getSubscriberForwarderStateMutex.Unlock()
-	fake.GetSubscriberForwarderStateStub = stub
+func (fake *FakeLocalParticipantHelper) IsMigratingOutCalls(stub func(types.LocalParticipant) bool) {
+	fake.isMigratingOutMutex.Lock()
+	defer fake.isMigratingOutMutex.Unlock()
+	fake.IsMigratingOutStub = stub
 }
 
-func (fake *FakeLocalParticipantHelper) GetSubscriberForwarderStateArgsForCall(i int) types.LocalParticipant {
-	fake.getSubscriberForwarderStateMutex.RLock()
-	defer fake.getSubscriberForwarderStateMutex.RUnlock()
-	argsForCall := fake.getSubscriberForwarderStateArgsForCall[i]
+func (fake *FakeLocalParticipantHelper) IsMigratingOutArgsForCall(i int) types.LocalParticipant {
+	fake.isMigratingOutMutex.RLock()
+	defer fake.isMigratingOutMutex.RUnlock()
+	argsForCall := fake.isMigratingOutArgsForCall[i]
 	return argsForCall.arg1
 }
 
-func (fake *FakeLocalParticipantHelper) GetSubscriberForwarderStateReturns(result1 map[livekit.TrackID]*livekit.RTPForwarderState, result2 error) {
-	fake.getSubscriberForwarderStateMutex.Lock()
-	defer fake.getSubscriberForwarderStateMutex.Unlock()
-	fake.GetSubscriberForwarderStateStub = nil
-	fake.getSubscriberForwarderStateReturns = struct {
-		result1 map[livekit.TrackID]*livekit.RTPForwarderState
-		result2 error
-	}{result1, result2}
+func (fake *FakeLocalParticipantHelper) IsMigratingOutReturns(result1 bool) {
+	fake.isMigratingOutMutex.Lock()
+	defer fake.isMigratingOutMutex.Unlock()
+	fake.IsMigratingOutStub = nil
+	fake.isMigratingOutReturns = struct {
+		result1 bool
+	}{result1}
 }
 
-func (fake *FakeLocalParticipantHelper) GetSubscriberForwarderStateReturnsOnCall(i int, result1 map[livekit.TrackID]*livekit.RTPForwarderState, result2 error) {
-	fake.getSubscriberForwarderStateMutex.Lock()
-	defer fake.getSubscriberForwarderStateMutex.Unlock()
-	fake.GetSubscriberForwarderStateStub = nil
-	if fake.getSubscriberForwarderStateReturnsOnCall == nil {
-		fake.getSubscriberForwarderStateReturnsOnCall = make(map[int]struct {
-			result1 map[livekit.TrackID]*livekit.RTPForwarderState
-			result2 error
+func (fake *FakeLocalParticipantHelper) IsMigratingOutReturnsOnCall(i int, result1 bool) {
+	fake.isMigratingOutMutex.Lock()
+	defer fake.isMigratingOutMutex.Unlock()
+	fake.IsMigratingOutStub = nil
+	if fake.isMigratingOutReturnsOnCall == nil {
+		fake.isMigratingOutReturnsOnCall = make(map[int]struct {
+			result1 bool
 		})
 	}
-	fake.getSubscriberForwarderStateReturnsOnCall[i] = struct {
-		result1 map[livekit.TrackID]*livekit.RTPForwarderState
-		result2 error
-	}{result1, result2}
+	fake.isMigratingOutReturnsOnCall[i] = struct {
+		result1 bool
+	}{result1}
 }
 
 func (fake *FakeLocalParticipantHelper) ResolveDataTrack(arg1 types.LocalParticipant, arg2 livekit.TrackID) types.DataResolverResult {

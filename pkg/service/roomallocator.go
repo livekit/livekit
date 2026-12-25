@@ -21,6 +21,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/livekit/protocol/egress"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/utils"
@@ -95,6 +96,9 @@ func (r *StandardRoomAllocator) CreateRoom(ctx context.Context, req *livekit.Cre
 	if err != nil {
 		return nil, nil, nil, false, err
 	}
+	if err = egress.ValidateRoomEgress(req.Egress); err != nil {
+		return nil, nil, nil, false, err
+	}
 
 	if req.EmptyTimeout > 0 {
 		rm.EmptyTimeout = req.EmptyTimeout
@@ -109,11 +113,16 @@ func (r *StandardRoomAllocator) CreateRoom(ctx context.Context, req *livekit.Cre
 		rm.Metadata = req.Metadata
 	}
 	if req.Egress != nil {
+		// the egress builders prefer v2 config, so a stored config of the other shape must not outlive a new one
 		if req.Egress.Participant != nil {
-			internal.ParticipantEgress = req.Egress.Participant
+			internal.ParticipantEgress, internal.ParticipantEgressConfig = req.Egress.Participant, nil
+		} else if req.Egress.ParticipantEgress != nil {
+			internal.ParticipantEgress, internal.ParticipantEgressConfig = nil, req.Egress.ParticipantEgress
 		}
 		if req.Egress.Tracks != nil {
-			internal.TrackEgress = req.Egress.Tracks
+			internal.TrackEgress, internal.TrackEgressConfig = req.Egress.Tracks, nil
+		} else if req.Egress.TrackEgress != nil {
+			internal.TrackEgress, internal.TrackEgressConfig = nil, req.Egress.TrackEgress
 		}
 	}
 	if req.Agents != nil {

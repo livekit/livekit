@@ -44,6 +44,12 @@
       "groupName": "pion deps"
     },
     {
+      "description": "pion/rtp's v2.0.0 tag is an abandoned 2021 attempt at a /v2 module: upstream went back to v1 and keeps releasing there, so the v2 module is years behind and is never a real upgrade",
+      "matchManagers": ["gomod"],
+      "matchPackageNames": ["github.com/pion/rtp"],
+      "allowedVersions": "!/^v?2\\./"
+    },
+    {
       "description": "First-party deps, no need to quarantine new releases; they are co-released and depend on each other, so they are grouped into a single PR",
       "matchManagers": ["gomod"],
       "matchPackageNames": [

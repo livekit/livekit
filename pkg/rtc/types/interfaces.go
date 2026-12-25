@@ -48,6 +48,7 @@ type WebsocketClient interface {
 	WriteMessage(messageType int, data []byte) error
 	WriteControl(messageType int, data []byte, deadline time.Time) error
 	SetReadDeadline(deadline time.Time) error
+	SetWriteDeadline(deadline time.Time) error
 	Close() error
 }
 
@@ -121,6 +122,7 @@ const (
 	ParticipantCloseReasonMoveFailed
 	ParticipantCloseReasonAgentError
 	ParticipantCloseReasonSIPTrunkFailure
+	ParticipantCloseReasonMigrationSyncStateTimeout
 )
 
 func (p ParticipantCloseReason) String() string {
@@ -185,6 +187,8 @@ func (p ParticipantCloseReason) String() string {
 		return "AGENT_ERROR"
 	case ParticipantCloseReasonSIPTrunkFailure:
 		return "SIP_TRUNK_FAILURE"
+	case ParticipantCloseReasonMigrationSyncStateTimeout:
+		return "MIGRATION_SYNC_STATE_TIMEOUT"
 	default:
 		return fmt.Sprintf("%d", int(p))
 	}
@@ -212,7 +216,8 @@ func (p ParticipantCloseReason) ToDisconnectReason() livekit.DisconnectReason {
 	case ParticipantCloseReasonSimulateNodeFailure, ParticipantCloseReasonSimulateServerLeave:
 		return livekit.DisconnectReason_SERVER_SHUTDOWN
 	case ParticipantCloseReasonNegotiateFailed, ParticipantCloseReasonPublicationError, ParticipantCloseReasonSubscriptionError,
-		ParticipantCloseReasonDataChannelError, ParticipantCloseReasonMigrateCodecMismatch, ParticipantCloseReasonMoveFailed:
+		ParticipantCloseReasonDataChannelError, ParticipantCloseReasonMigrateCodecMismatch, ParticipantCloseReasonMoveFailed,
+		ParticipantCloseReasonMigrationSyncStateTimeout:
 		return livekit.DisconnectReason_STATE_MISMATCH
 	case ParticipantCloseReasonSignalSourceClose:
 		return livekit.DisconnectReason_SIGNAL_CLOSE
@@ -302,8 +307,9 @@ func (s SignallingCloseReason) String() string {
 // ---------------------------------------------
 
 const (
-	ParticipantCloseKeyNormal = "normal"
-	ParticipantCloseKeyWHIP   = "whip"
+	ParticipantCloseKeyNormal    = "normal"
+	ParticipantCloseKeyWHIP      = "whip"
+	ParticipantCloseKeyJoinTimer = "joinTimer"
 )
 
 // ---------------------------------------------
@@ -450,11 +456,16 @@ type MoveToRoomParams struct {
 	Helper            LocalParticipantHelper
 }
 
+type ReceiveFilter interface {
+	CanReceiveDataPacket(grants *auth.ClaimGrants, dp *livekit.DataPacket) bool
+}
+
 type DataMessageCache struct {
 	Data           []byte
 	SenderID       livekit.ParticipantID
 	Seq            uint32
 	DestIdentities []livekit.ParticipantIdentity
+	DestSIDs       []livekit.ParticipantID
 }
 
 //counterfeiter:generate . LocalParticipantHelper
@@ -463,9 +474,10 @@ type LocalParticipantHelper interface {
 	ResolveDataTrack(LocalParticipant, livekit.TrackID) DataResolverResult
 	GetParticipantInfo(pID livekit.ParticipantID) *livekit.ParticipantInfo
 	GetRegionSettings(ip string) *livekit.RegionSettings
-	GetSubscriberForwarderState(p LocalParticipant) (map[livekit.TrackID]*livekit.RTPForwarderState, error)
 	ShouldRegressCodec() bool
 	GetCachedReliableDataMessage(seqs map[livekit.ParticipantID]uint32) []*DataMessageCache
+	// IsMigratingOut reports whether another node is taking over the participant
+	IsMigratingOut(p LocalParticipant) bool
 }
 
 //counterfeiter:generate . LocalParticipant
@@ -481,6 +493,7 @@ type LocalParticipant interface {
 	GetLoggerResolver() logger.DeferredFieldResolver
 	GetReporter() roomobs.ParticipantSessionReporter
 	GetReporterResolver() roomobs.ParticipantReporterResolver
+	GetStatsReporterGroup() *StatsReporterGroup
 	GetAdaptiveStream() bool
 	GetEnableStartAtDesiredQuality() bool
 	ProtocolVersion() ProtocolVersion
@@ -532,6 +545,7 @@ type LocalParticipant interface {
 	CanPublishSource(source livekit.TrackSource) bool
 	CanSubscribe() bool
 	CanPublishData() bool
+	CanReceiveDataPacket(dp *livekit.DataPacket) bool
 
 	// PeerConnection
 	HandleICETrickle(trickleRequest *livekit.TrickleRequest)
@@ -568,7 +582,6 @@ type LocalParticipant interface {
 	// WaitUntilSubscribed waits until all subscriptions have been settled, or if the timeout
 	// has been reached. If the timeout expires, it will return an error.
 	WaitUntilSubscribed(timeout time.Duration) error
-	StopAndGetSubscribedTracksForwarderState() map[livekit.TrackID]*livekit.RTPForwarderState
 	SupportsCodecChange() bool
 
 	// returns list of participant identities that the current participant is subscribed to
@@ -587,11 +600,11 @@ type LocalParticipant interface {
 	SendConnectionQualityUpdate(update *livekit.ConnectionQualityUpdate) error
 	SendSubscriptionPermissionUpdate(publisherID livekit.ParticipantID, trackID livekit.TrackID, allowed bool) error
 	SendRefreshToken(token string) error
-	HandleReconnectAndSendResponse(reconnectResponse *livekit.ReconnectResponse, recentlyDisconnectedParticipants []*livekit.ParticipantInfo) error
+	HandleReconnectAndSendResponse(reconnectResponse *livekit.ReconnectResponse, recentlyDisconnectedParticipants []*livekit.ParticipantInfo, lastPongTimestamp int64) error
 	IssueFullReconnect(reason ParticipantCloseReason)
 	SendRoomMovedResponse(moved *livekit.RoomMovedResponse) error
 	SendDataTrackSubscriberHandles(handles map[uint32]*livekit.DataTrackSubscriberHandles_PublishedDataTrack) error
-	GetRecentlyDisconnectedParticipants() []*livekit.ParticipantInfo
+	GetRecentlyDisconnectedParticipants(lastPongTimestamp int64) []*livekit.ParticipantInfo
 
 	AddOnClose(key string, callback func(LocalParticipant))
 	OnClaimsChanged(callback func(LocalParticipant))
@@ -937,7 +950,12 @@ type DataTrack interface {
 	AddSubscriber(sub LocalParticipant) (DataDownTrack, error)
 	RemoveSubscriber(participantID livekit.ParticipantID)
 	IsSubscriber(subID livekit.ParticipantID) bool
+	GetAllSubscribers() []livekit.ParticipantID
 	RevokeDisallowedSubscribers(allowedSubscriberIdentities []livekit.ParticipantIdentity) []livekit.ParticipantIdentity
+
+	NotifySubscriptionNode(nodeID livekit.NodeID, enabled bool)
+	ClearSubscriberNodes()
+	ResendDemand()
 
 	AddDataDownTrack(sender DataTrackSender) error
 	DeleteDataDownTrack(subscriberID livekit.ParticipantID)

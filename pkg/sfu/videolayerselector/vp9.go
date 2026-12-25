@@ -52,6 +52,7 @@ func (v *VP9) Select(extPkt *buffer.ExtPacket, _layer int32) (result VideoLayerS
 				return
 			}
 
+			currentLayer = extPkt.VideoLayer
 			updatedLayer = extPkt.VideoLayer
 		} else {
 			if v.currentLayer.Temporal != v.targetLayer.Temporal {
