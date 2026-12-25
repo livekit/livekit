@@ -474,7 +474,6 @@ type LocalParticipantHelper interface {
 	ResolveDataTrack(LocalParticipant, livekit.TrackID) DataResolverResult
 	GetParticipantInfo(pID livekit.ParticipantID) *livekit.ParticipantInfo
 	GetRegionSettings(ip string) *livekit.RegionSettings
-	GetSubscriberForwarderState(p LocalParticipant) (map[livekit.TrackID]*livekit.RTPForwarderState, error)
 	ShouldRegressCodec() bool
 	GetCachedReliableDataMessage(seqs map[livekit.ParticipantID]uint32) []*DataMessageCache
 	// IsMigratingOut reports whether another node is taking over the participant
@@ -583,7 +582,6 @@ type LocalParticipant interface {
 	// WaitUntilSubscribed waits until all subscriptions have been settled, or if the timeout
 	// has been reached. If the timeout expires, it will return an error.
 	WaitUntilSubscribed(timeout time.Duration) error
-	StopAndGetSubscribedTracksForwarderState() map[livekit.TrackID]*livekit.RTPForwarderState
 	SupportsCodecChange() bool
 
 	// returns list of participant identities that the current participant is subscribed to
