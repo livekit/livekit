@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/livekit/livekit-server/pkg/sfu/buffer"
 	act "github.com/livekit/livekit-server/pkg/sfu/rtpextension/abscapturetime"
 	"github.com/livekit/livekit-server/pkg/sfu/utils"
 	"github.com/livekit/protocol/logger"
@@ -117,17 +118,20 @@ func (epm extPacketMeta) MarshalLogObject(e zapcore.ObjectEncoder) error {
 // Sequencer stores the packet sequence received by the down track
 type sequencer struct {
 	sync.Mutex
-	size         int
-	startTime    int64
-	initialized  bool
-	extStartSN   uint64
-	extHighestSN uint64
-	snOffset     uint64
-	extHighestTS uint64
-	meta         []packetMeta
-	snRangeMap   *utils.RangeMap[uint64, uint64]
-	rtt          uint32
-	logger       logger.Logger
+	size              int
+	startTime         int64
+	initialized       bool
+	extStartSN        uint64
+	extHighestSN      uint64
+	snOffset          uint64
+	extHighestTS      uint64
+	hasKeyFrame       bool
+	extLastKeyFrameSN uint64
+	extLastKeyFrameTS uint64
+	meta              []packetMeta
+	snRangeMap        *utils.RangeMap[uint64, uint64]
+	rtt               uint32
+	logger            logger.Logger
 }
 
 func newSequencer(size int, maybeSparse bool, logger logger.Logger) *sequencer {
@@ -173,6 +177,9 @@ func (s *sequencer) flush() {
 	s.extStartSN = 0
 	s.extHighestSN = 0
 	s.extHighestTS = 0
+	s.hasKeyFrame = false
+	s.extLastKeyFrameSN = 0
+	s.extLastKeyFrameTS = 0
 	s.snOffset = 0
 	clear(s.meta)
 	if s.snRangeMap != nil {
@@ -192,6 +199,7 @@ func (s *sequencer) push(
 	actBytes []byte,
 	trailerStripped int,
 	sourceStreamGeneration uint64,
+	isKeyFrame bool,
 ) {
 	s.Lock()
 	defer s.Unlock()
@@ -282,6 +290,17 @@ func (s *sequencer) push(
 
 	pm.actBytesSize = uint8(copy(pm.actBytes[:], actBytes))
 
+	if isKeyFrame {
+		if !s.hasKeyFrame || extModifiedTS > s.extLastKeyFrameTS {
+			s.hasKeyFrame = true
+			s.extLastKeyFrameSN = extModifiedSN
+			s.extLastKeyFrameTS = extModifiedTS
+		} else if extModifiedTS == s.extLastKeyFrameTS && extModifiedSN < s.extLastKeyFrameSN {
+			// Track the first packet of the key frame, even if its packets arrive out of order.
+			s.extLastKeyFrameSN = extModifiedSN
+		}
+	}
+
 	if extModifiedSN > s.extHighestSN {
 		s.extHighestSN = extModifiedSN
 	}
@@ -342,18 +361,20 @@ func (s *sequencer) pushPadding(extStartSNInclusive uint64, extEndSNInclusive ui
 	s.updateSNOffset()
 }
 
-func (s *sequencer) getExtPacketMetas(seqNo []uint16) []extPacketMeta {
+func (s *sequencer) getExtPacketMetas(seqNo []uint16) ([]extPacketMeta, [buffer.DefaultMaxLayerSpatial + 1]bool) {
 	s.Lock()
 	defer s.Unlock()
 
+	var exhaustedLayers [buffer.DefaultMaxLayerSpatial + 1]bool
 	if !s.initialized {
-		return nil
+		return nil, exhaustedLayers
 	}
 
 	snOffset := uint64(0)
 	var err error
 	extPacketMetas := make([]extPacketMeta, 0, len(seqNo))
 	refTime := s.getRefTime(time.Now().UnixNano())
+	ignoreWindow := uint32(math.Min(float64(ignoreRetransmission), float64(2*s.rtt)))
 	highestSN := uint16(s.extHighestSN)
 	highestTS := uint32(s.extHighestTS)
 	for _, sn := range seqNo {
@@ -391,7 +412,11 @@ func (s *sequencer) getExtPacketMetas(seqNo []uint16) []extPacketMeta {
 			continue
 		}
 
-		if meta.nacked < maxAck && refTime-meta.lastNack > uint32(math.Min(float64(ignoreRetransmission), float64(2*s.rtt))) {
+		if refTime-meta.lastNack <= ignoreWindow {
+			continue
+		}
+
+		if meta.nacked < maxAck {
 			meta.nacked++
 			meta.lastNack = refTime
 
@@ -408,10 +433,13 @@ func (s *sequencer) getExtPacketMetas(seqNo []uint16) []extPacketMeta {
 			epm.codecBytesSlice = append([]byte{}, meta.codecBytesSlice...)
 			epm.ddBytesSlice = append([]byte{}, meta.ddBytesSlice...)
 			extPacketMetas = append(extPacketMetas, epm)
+		} else if (!s.hasKeyFrame || extSN >= s.extLastKeyFrameSN) && meta.layer >= 0 && int(meta.layer) < len(exhaustedLayers) {
+			meta.lastNack = refTime
+			exhaustedLayers[meta.layer] = true
 		}
 	}
 
-	return extPacketMetas
+	return extPacketMetas, exhaustedLayers
 }
 
 // unmarkNacked reverts the NACK count getExtPacketMetas added for packets that were not
