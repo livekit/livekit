@@ -1288,7 +1288,11 @@ func (r *Room) onStateChange(p types.LocalParticipant) {
 	if r.onParticipantChanged != nil {
 		r.onParticipantChanged(p)
 	}
-	r.broadcastParticipantState(p, broadcastOptions{skipSource: true})
+	// Peers waiting for an active subscriber should not have to wait for the next batch.
+	r.broadcastParticipantState(p, broadcastOptions{
+		skipSource: true,
+		immediate:  p.State() == livekit.ParticipantInfo_ACTIVE,
+	})
 
 	r.onStateChangeMu.Lock()
 	defer r.onStateChangeMu.Unlock()
