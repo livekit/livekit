@@ -133,6 +133,7 @@ type Router interface {
 	ListNodes() ([]*livekit.Node, error)
 
 	GetNodeForRoom(ctx context.Context, roomName livekit.RoomName) (*livekit.Node, error)
+	GetNodeIDsForRooms(ctx context.Context, roomNames []livekit.RoomName) (map[livekit.RoomName]livekit.NodeID, error)
 	SetNodeForRoom(ctx context.Context, roomName livekit.RoomName, nodeId livekit.NodeID) error
 	ClearRoomState(ctx context.Context, roomName livekit.RoomName) error
 
