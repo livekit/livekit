@@ -32,3 +32,9 @@ ACL SETUSER livekit on >mypassword ~* &* +@read +@write +@pubsub +@transaction +
 connect; without it startup fails with `NOPERM ... 'ping'`. `+cluster`
 covers `CLUSTER SLOTS`, which the client runs in cluster mode to discover
 the slot map; without it startup fails with `NOPERM ... 'cluster|slots'`.
+
+## TLS termination
+
+LiveKit Server does not terminate TLS for its HTTP/WebSocket signaling endpoint. For local development or a self-hosted deployment, place a reverse proxy or load balancer such as Caddy, nginx, or Tailscale in front of the server and terminate HTTPS there. Configure the proxy to forward HTTP requests and WebSocket upgrade requests to the server's HTTP port (`7880` by default), and connect clients with a `wss://` URL.
+
+RTC media uses separate ports and is not proxied through this HTTP endpoint. Follow the [VM deployment guide](https://docs.livekit.io/deploy/vm) or [Kubernetes deployment guide](https://docs.livekit.io/deploy/kubernetes) for firewall, media, and TURN configuration.
