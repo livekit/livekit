@@ -913,9 +913,11 @@ func (r *Room) AddAgentDispatch(dispatch *livekit.AgentDispatch) (*livekit.Agent
 		}
 		r.launchTargetAgents([]*agentDispatch{ad}, p, livekit.JobType_JT_PARTICIPANT)
 	}
+	// the launched jobs are added to the dispatch under the lock, the caller reads its copy without it
+	created := proto.CloneOf(ad.AgentDispatch)
 	r.lock.RUnlock()
 
-	return ad.AgentDispatch, nil
+	return created, nil
 }
 
 func (r *Room) DeleteAgentDispatch(dispatchID string) (*livekit.AgentDispatch, error) {
@@ -930,6 +932,8 @@ func (r *Room) DeleteAgentDispatch(dispatchID string) (*livekit.AgentDispatch, e
 	}
 
 	delete(r.agentDispatches, dispatchID)
+	// pending jobs and job states still change the dispatch under the lock, the caller reads its copy without it
+	deleted := proto.CloneOf(ad.AgentDispatch)
 	r.lock.Unlock()
 
 	if r.agentStore != nil {
@@ -976,7 +980,7 @@ func (r *Room) DeleteAgentDispatch(dispatchID string) (*livekit.AgentDispatch, e
 		}
 	}()
 
-	return ad.AgentDispatch, nil
+	return deleted, nil
 }
 
 func (r *Room) OnRoomUpdated(f func()) {
