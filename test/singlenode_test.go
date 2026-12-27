@@ -704,6 +704,67 @@ func TestSingleNodeJoinAfterClose(t *testing.T) {
 	scenarioJoinClosedRoom(t)
 }
 
+// A client that resumes after its media failed, and loses signalling again
+// before it restarts ICE, has left and should be removed from the room.
+func TestSingleNodeSignalLostAfterResumeWithFailedMedia(t *testing.T) {
+	if testing.Short() {
+		t.SkipNow()
+		return
+	}
+
+	s, finish := setupSingleNodeTest("TestSingleNodeSignalLostAfterResumeWithFailedMedia")
+	t.Cleanup(finish)
+
+	// On a resume, the server restarts ICE only on a subscriber peer connection that has started.
+	// These clients do not have one, so nothing reports the failure a second time.
+	testCases := []struct {
+		name               string
+		testRTCServicePath testRTCServicePath
+		canSubscribe       bool
+	}{
+		{"single-peer-connection", testRTCServicePathv1, true},
+		{"dual-peer-connection-publish-only", testRTCServicePathv0, false},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			// waits for ICE to fail, which takes most of the time
+			t.Parallel()
+
+			token := joinToken(testRoom, tc.name, func(_ *auth.AccessToken, grants *auth.VideoGrant) {
+				grants.SetCanSubscribe(tc.canSubscribe)
+			})
+			c := createRTCClientWithToken(token, defaultServerPort, tc.testRTCServicePath, nil)
+			defer c.Stop()
+			writer, err := c.AddStaticTrack("audio/opus", "audio", "webcam")
+			require.NoError(t, err)
+			defer writer.Stop()
+			waitUntilConnected(t, c)
+
+			room := s.RoomManager().GetRoom(context.Background(), testRoom)
+			participant, ok := room.GetParticipant(livekit.ParticipantIdentity(tc.name)).(*rtc.ParticipantImpl)
+			require.True(t, ok)
+
+			c.LoseNetwork()
+			require.Eventually(t, participant.TransportManager.HasFailedTransport, 30*time.Second, waitTick)
+
+			opts := &testclient.Options{ResumeParticipantID: c.ID()}
+			testRTCServicePathToTestClientOptions(tc.testRTCServicePath, opts)
+			ws, err := testclient.NewWebSocketConn(fmt.Sprintf("ws://localhost:%d", defaultServerPort), token, opts)
+			require.NoError(t, err)
+			defer ws.Close()
+
+			// not removed as long as the client has a signal connection to restart ICE on
+			require.Never(t, participant.IsClosed, 7*time.Second, 50*time.Millisecond)
+
+			require.NoError(t, ws.Close())
+			// the close reason is stored after the participant is marked as closed
+			require.Eventually(t, func() bool {
+				return participant.CloseReason() == types.ParticipantCloseReasonPeerConnectionDisconnected
+			}, 10*time.Second, waitTick)
+		})
+	}
+}
+
 func TestSingleNodeCloseNonRTCRoom(t *testing.T) {
 	if testing.Short() {
 		t.SkipNow()

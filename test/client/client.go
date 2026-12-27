@@ -154,6 +154,8 @@ type Options struct {
 	SubscriberRTPFilter func(pkt *rtp.Packet) bool
 	// Zero keeps the normal SCTP receive window; slow-reader tests can reduce it.
 	DatachannelMaxReceiverBufferSize int
+	// ResumeParticipantID resumes the session of an existing participant.
+	ResumeParticipantID livekit.ParticipantID
 }
 
 func NewWebSocketConn(host, token string, opts *Options) (*websocket.Conn, error) {
@@ -188,6 +190,8 @@ func NewWebSocketConn(host, token string, opts *Options) (*websocket.Conn, error
 			ClientInfo:            clientInfo,
 			ConnectionSettings:    connectionSettings,
 			ParticipantAttributes: opts.Attributes,
+			Reconnect:             opts.ResumeParticipantID != "",
+			ParticipantSid:        string(opts.ResumeParticipantID),
 		}
 
 		if marshalled, err := proto.Marshal(joinRequest); err == nil {
@@ -207,6 +211,9 @@ func NewWebSocketConn(host, token string, opts *Options) (*websocket.Conn, error
 			connectUrl += fmt.Sprintf("&auto_subscribe_data_track=%t", opts.AutoSubscribeDataTrack)
 			if opts.Publish != "" {
 				connectUrl += encodeQueryParam("publish", opts.Publish)
+			}
+			if opts.ResumeParticipantID != "" {
+				connectUrl += "&reconnect=1" + encodeQueryParam("sid", string(opts.ResumeParticipantID))
 			}
 			if len(opts.Attributes) != 0 {
 				data, err := json.Marshal(opts.Attributes)
@@ -870,6 +877,18 @@ func (c *RTCClient) Stop() {
 		c.subscriber.Close()
 	}
 	c.cancel()
+}
+
+// LoseNetwork drops the media and signal connections without telling the server.
+func (c *RTCClient) LoseNetwork() {
+	logger.Infow("client losing network", "ID", c.ID())
+	_ = c.conn.Close()
+	if c.publisher != nil {
+		c.publisher.ShutdownICE()
+	}
+	if c.subscriber != nil {
+		c.subscriber.ShutdownICE()
+	}
 }
 
 func (c *RTCClient) RefreshToken() string {

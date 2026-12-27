@@ -311,6 +311,14 @@ func (t *TransportManager) HasSubscriberEverConnected() bool {
 	}
 }
 
+func (t *TransportManager) HasFailedTransport() bool {
+	if t.params.UseOneShotSignallingMode || t.params.UseSinglePeerConnection {
+		return t.publisher.HasFailed()
+	} else {
+		return t.publisher.HasFailed() || t.subscriber.HasFailed()
+	}
+}
+
 func (t *TransportManager) SubscriberFirstConnectedAt() time.Time {
 	if t.params.UseOneShotSignallingMode || t.params.UseSinglePeerConnection {
 		return t.publisher.PeerConnectionFirstConnectedAt()

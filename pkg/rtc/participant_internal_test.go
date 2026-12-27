@@ -2711,6 +2711,19 @@ func TestNegotiationFailedWhileMigratingOut(t *testing.T) {
 	})
 }
 
+func TestSignalSourceCloseKeepsConnectedMedia(t *testing.T) {
+	p := newParticipantForTestWithOpts("test", &participantOpts{publisher: true})
+	defer p.Close(false, types.ParticipantCloseReasonNone, false)
+	p.TransportManager.publisher.setICEConnectedAt(time.Now())
+
+	p.HandleSignalSourceClose()
+
+	require.False(t, p.IsClosed())
+	p.lock.RLock()
+	defer p.lock.RUnlock()
+	require.Nil(t, p.disconnectTimer)
+}
+
 func disconnectExpiry(p *ParticipantImpl) func() {
 	return func() {
 		_ = p.Close(true, types.ParticipantCloseReasonPeerConnectionDisconnected, false)

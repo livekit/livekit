@@ -1579,6 +1579,11 @@ func (t *PCTransport) IsEstablished() bool {
 	return t.pc.ConnectionState() != webrtc.PeerConnectionStateNew
 }
 
+// HasFailed returns true if the peer connection has failed and has not been restarted since.
+func (t *PCTransport) HasFailed() bool {
+	return t.pc.ConnectionState() == webrtc.PeerConnectionStateFailed
+}
+
 func (t *PCTransport) ICEHasEverConnected() bool {
 	t.lock.RLock()
 	defer t.lock.RUnlock()

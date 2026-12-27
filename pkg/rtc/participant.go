@@ -1133,6 +1133,18 @@ func (p *ParticipantImpl) HandleSignalSourceClose() {
 
 	if !p.HasICEConnected() {
 		_ = p.Close(false, types.ParticipantCloseReasonSignalSourceClose, false)
+		return
+	}
+
+	// A resume clears the disconnect timer to let the client restart ICE. If the client goes away
+	// before restarting, the failed transport does not report a failure again.
+	if p.TransportManager.HasFailedTransport() {
+		p.setupDisconnectTimer(disconnectCleanupDuration, disconnectMigrationWaitMax, func() {
+			// an ICE restart that was in progress reports its own failure
+			if p.TransportManager.HasFailedTransport() {
+				_ = p.Close(true, types.ParticipantCloseReasonPeerConnectionDisconnected, false)
+			}
+		})
 	}
 }
 
