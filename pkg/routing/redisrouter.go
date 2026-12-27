@@ -42,13 +42,13 @@ const (
 
 var _ Router = (*RedisRouter)(nil)
 
-// createRoomNodeAttempts is how many times CreateRoom looks up the node of a room, when each node it
+// CreateRoomNodeAttempts is how many times a create looks up the node of a room, when each node it
 // asks says that another node holds the room.
-const createRoomNodeAttempts = 3
+const CreateRoomNodeAttempts = 3
 
-// claimNodeForRoomScript sets the node of a room only if the room has none, and returns the node the
+// getOrClaimNodeForRoomScript sets the node of a room only if the room has none, and returns the node the
 // room has afterwards.
-var claimNodeForRoomScript = redis.NewScript(`
+var getOrClaimNodeForRoomScript = redis.NewScript(`
 if redis.call("hsetnx", KEYS[1], ARGV[1], ARGV[2]) == 1 then
 	return ARGV[2]
 end
@@ -126,8 +126,8 @@ func (r *RedisRouter) SetNodeForRoom(_ context.Context, roomName livekit.RoomNam
 	return r.rc.HSet(r.ctx, NodeRoomKey, string(roomName), string(nodeID)).Err()
 }
 
-func (r *RedisRouter) ClaimNodeForRoom(_ context.Context, roomName livekit.RoomName, nodeID livekit.NodeID) (livekit.NodeID, error) {
-	holder, err := claimNodeForRoomScript.Run(r.ctx, r.rc, []string{NodeRoomKey}, string(roomName), string(nodeID)).Text()
+func (r *RedisRouter) GetOrClaimNodeForRoom(_ context.Context, roomName livekit.RoomName, nodeID livekit.NodeID) (livekit.NodeID, error) {
+	holder, err := getOrClaimNodeForRoomScript.Run(r.ctx, r.rc, []string{NodeRoomKey}, string(roomName), string(nodeID)).Text()
 	if err != nil {
 		return "", errors.Wrap(err, "could not claim node for room")
 	}
@@ -182,7 +182,7 @@ func (r *RedisRouter) CreateRoom(ctx context.Context, req *livekit.CreateRoomReq
 		}
 
 		res, err = r.CreateRoomWithNodeID(ctx, req, livekit.NodeID(rtcNode.Id))
-		if !IsRoomOnAnotherNode(err) || attempt >= createRoomNodeAttempts {
+		if !errors.Is(err, ErrRoomClaimed) || attempt >= CreateRoomNodeAttempts {
 			return
 		}
 	}

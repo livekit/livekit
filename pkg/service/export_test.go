@@ -31,3 +31,11 @@ func SetClosingRoomWait(wait time.Duration) func() {
 	closingRoomWait = wait
 	return func() { closingRoomWait = prev }
 }
+
+// SetMaxRoomNameLocks changes how many room names can have a lock at the same time, and returns a
+// func that restores it.
+func SetMaxRoomNameLocks(n int) func() {
+	prev := maxRoomNameLocks
+	maxRoomNameLocks = n
+	return func() { maxRoomNameLocks = prev }
+}

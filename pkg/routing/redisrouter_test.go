@@ -33,7 +33,7 @@ import (
 	"github.com/livekit/livekit-server/pkg/routing/routingfakes"
 )
 
-func TestRedisRouterClaimNodeForRoom(t *testing.T) {
+func TestRedisRouterGetOrClaimNodeForRoom(t *testing.T) {
 	rc := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
 	t.Cleanup(func() { _ = rc.Close() })
 	if err := rc.Ping(context.Background()).Err(); err != nil {
@@ -54,7 +54,7 @@ func TestRedisRouterClaimNodeForRoom(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			holder, err := router.ClaimNodeForRoom(ctx, room, livekit.NodeID(fmt.Sprintf("node-%d", i)))
+			holder, err := router.GetOrClaimNodeForRoom(ctx, room, livekit.NodeID(fmt.Sprintf("node-%d", i)))
 			assert.NoError(t, err)
 			holders[i] = holder
 		}()
@@ -73,13 +73,13 @@ func TestRedisRouterClaimNodeForRoom(t *testing.T) {
 	require.Equal(t, 1, won)
 
 	// a later claim leaves the entry alone
-	holder, err := router.ClaimNodeForRoom(ctx, room, "late-node")
+	holder, err := router.GetOrClaimNodeForRoom(ctx, room, "late-node")
 	require.NoError(t, err)
 	require.Equal(t, livekit.NodeID(winner), holder)
 
 	// once the entry is gone, the next claim wins
 	require.NoError(t, router.ClearRoomState(ctx, room))
-	holder, err = router.ClaimNodeForRoom(ctx, room, "late-node")
+	holder, err = router.GetOrClaimNodeForRoom(ctx, room, "late-node")
 	require.NoError(t, err)
 	require.Equal(t, livekit.NodeID("late-node"), holder)
 }
@@ -119,7 +119,7 @@ func TestRedisRouterCreateRoomFollowsTheRoomToAnotherNode(t *testing.T) {
 		if nodeID == "node-a" {
 			// another node took the room while node-a waited for the teardown
 			require.NoError(t, rc.HSet(ctx, routing.NodeRoomKey, string(room), "node-b").Err())
-			return nil, routing.ErrRoomOnAnotherNode
+			return nil, routing.ErrRoomOnOtherNode
 		}
 		return &livekit.Room{Name: req.Name, Sid: "RM_new"}, nil
 	}
@@ -130,13 +130,14 @@ func TestRedisRouterCreateRoomFollowsTheRoomToAnotherNode(t *testing.T) {
 	require.Equal(t, "RM_new", res.Sid)
 	require.Equal(t, []livekit.NodeID{"node-a", "node-b"}, asked)
 
-	// when every node it asks refuses, it stops and returns the refusal
+	// When every node it asks refuses, it gives up after CreateRoomNodeAttempts asks. The room's entry
+	// names node-b, and a refusal here does not change it, so each ask goes to node-b.
 	asked = nil
 	client.CreateRoomStub = func(_ context.Context, nodeID livekit.NodeID, _ *livekit.CreateRoomRequest, _ ...psrpc.RequestOption) (*livekit.Room, error) {
 		asked = append(asked, nodeID)
-		return nil, routing.ErrRoomOnAnotherNode
+		return nil, routing.ErrRoomOnOtherNode
 	}
 	_, err = router.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: string(room)})
-	require.True(t, routing.IsRoomOnAnotherNode(err))
-	require.Len(t, asked, 3)
+	require.ErrorIs(t, err, routing.ErrRoomClaimed)
+	require.Equal(t, []livekit.NodeID{"node-b", "node-b", "node-b"}, asked)
 }

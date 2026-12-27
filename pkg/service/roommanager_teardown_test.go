@@ -208,6 +208,70 @@ func TestCreateRoomFailsWhileTeardownIsStuck(t *testing.T) {
 	require.True(t, exists)
 }
 
+// TestCreateRoomDoesNotWaitForAnotherRoomsTeardown checks that a create of one room is not held up by
+// the teardown of another room that is stuck.
+func TestCreateRoomDoesNotWaitForAnotherRoomsTeardown(t *testing.T) {
+	store := &teardownStore{LocalStore: service.NewLocalStore(), deleteBlock: make(chan struct{})}
+	rm := newTeardownRoomManager(t, store)
+	ctx := context.Background()
+
+	_, err := rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: "room-a"})
+	require.NoError(t, err)
+	deleted := make(chan error, 1)
+	go func() {
+		_, err := rm.DeleteRoom(ctx, &livekit.DeleteRoomRequest{Room: "room-a"})
+		deleted <- err
+	}()
+	require.Eventually(t, func() bool { return store.deleting.Load() > 0 }, 5*time.Second, time.Millisecond)
+
+	created := make(chan error, 1)
+	go func() {
+		_, err := rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: "room-b"})
+		created <- err
+	}()
+	select {
+	case err := <-created:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("a create waited for the teardown of another room")
+	}
+
+	close(store.deleteBlock)
+	require.NoError(t, <-deleted)
+}
+
+// TestCreateRoomFailsWhenTooManyRoomLocks checks that a create is refused, not queued, when the
+// locks of too many room names are in use, and that the teardown that holds one is not affected.
+func TestCreateRoomFailsWhenTooManyRoomLocks(t *testing.T) {
+	defer service.SetMaxRoomNameLocks(1)()
+	defer service.SetClosingRoomWait(20 * time.Millisecond)()
+
+	store := &teardownStore{LocalStore: service.NewLocalStore(), deleteBlock: make(chan struct{})}
+	rm := newTeardownRoomManager(t, store)
+	ctx := context.Background()
+
+	_, err := rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: "room-a"})
+	require.NoError(t, err)
+	deleted := make(chan error, 1)
+	go func() {
+		_, err := rm.DeleteRoom(ctx, &livekit.DeleteRoomRequest{Room: "room-a"})
+		deleted <- err
+	}()
+	require.Eventually(t, func() bool { return store.deleting.Load() > 0 }, 5*time.Second, time.Millisecond)
+
+	_, err = rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: "room-b"})
+	require.ErrorIs(t, err, service.ErrTooManyRoomLocks)
+	stored, err := store.RoomExists(ctx, "room-b")
+	require.NoError(t, err)
+	require.False(t, stored, "a refused create stored the room")
+
+	close(store.deleteBlock)
+	require.NoError(t, <-deleted)
+
+	_, err = rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: "room-b"})
+	require.NoError(t, err)
+}
+
 // nodeEntries stands in for the room-to-node entries that the Redis router keeps, one per room.
 type nodeEntries struct {
 	mu      sync.Mutex
@@ -246,7 +310,7 @@ func (n *nodeEntries) backRouter(onClear func(livekit.RoomName)) func(*routingfa
 			n.set(name, id)
 			return nil
 		}
-		router.ClaimNodeForRoomStub = func(_ context.Context, name livekit.RoomName, id livekit.NodeID) (livekit.NodeID, error) {
+		router.GetOrClaimNodeForRoomStub = func(_ context.Context, name livekit.RoomName, id livekit.NodeID) (livekit.NodeID, error) {
 			n.mu.Lock()
 			defer n.mu.Unlock()
 			if held, ok := n.entries[name]; ok {
@@ -317,7 +381,7 @@ func TestCreateRoomFailsWhenAnotherNodeHoldsTheRoom(t *testing.T) {
 
 	entries.set(name, "other-node")
 	_, err := rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: string(name)})
-	require.ErrorIs(t, err, routing.ErrRoomOnAnotherNode)
+	require.ErrorIs(t, err, routing.ErrRoomOnOtherNode)
 
 	id, ok := entries.get(name)
 	require.True(t, ok)

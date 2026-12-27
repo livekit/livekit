@@ -96,7 +96,7 @@ type RoomManager struct {
 
 	rooms map[livekit.RoomName]*rtc.Room
 	// nameLocks serialize, per room name, registering a room with tearing down a closed one
-	nameLocks [roomNameLockShards]chan struct{}
+	nameLocks *roomNameLocks
 
 	roomServers                  utils.MultitonService[rpc.RoomTopic]
 	agentDispatchServers         utils.MultitonService[rpc.RoomTopic]
@@ -167,9 +167,7 @@ func NewLocalRoomManager(
 		},
 	}
 
-	for i := range r.nameLocks {
-		r.nameLocks[i] = make(chan struct{}, 1)
-	}
+	r.nameLocks = newRoomNameLocks(maxRoomNameLocks)
 
 	initialized := false
 	defer func() {
@@ -238,7 +236,7 @@ func (r *RoomManager) deleteRoom(ctx context.Context, room *rtc.Room, roomName l
 
 	// a create of the same name either registers its room before this teardown starts, and then finds
 	// this room closed and waits for it, or after it ends, and then allocates again
-	unlock, _ := r.lockRoomName(context.Background(), roomName)
+	unlock, _ := r.nameLocks.lock(context.Background(), roomName, false)
 	defer unlock()
 
 	// the closed room stays in r.rooms until its shared state is gone, so that a create for the same
@@ -265,16 +263,16 @@ func (r *RoomManager) deleteRoom(ctx context.Context, room *rtc.Room, roomName l
 }
 
 // claimRoomNode records this node as the host of the room when no node is recorded. It fails with
-// routing.ErrRoomOnAnotherNode when another node holds the room, so that the caller retries and is routed
+// routing.ErrRoomOnOtherNode when another node holds the room, so that the caller retries and is routed
 // there, instead of this node hosting a second copy of the room.
 func (r *RoomManager) claimRoomNode(ctx context.Context, roomName livekit.RoomName) error {
-	hostID, err := r.router.ClaimNodeForRoom(ctx, roomName, r.currentNode.NodeID())
+	hostID, err := r.router.GetOrClaimNodeForRoom(ctx, roomName, r.currentNode.NodeID())
 	if err != nil {
 		return err
 	}
 	// a router that keeps no room-to-node map answers with no node
 	if hostID != "" && hostID != r.currentNode.NodeID() {
-		return routing.ErrRoomOnAnotherNode
+		return routing.ErrRoomOnOtherNode
 	}
 	return nil
 }
@@ -697,32 +695,10 @@ func (r *RoomManager) StartSession(
 // how long a create waits for the teardown of a closed room of the same name
 var closingRoomWait = 5 * time.Second
 
-const roomNameLockShards = 64
-
 func (r *RoomManager) currentRoom(roomName livekit.RoomName) *rtc.Room {
 	r.lock.RLock()
 	defer r.lock.RUnlock()
 	return r.rooms[roomName]
-}
-
-// lockRoomName takes the lock of the shard roomName hashes to, and returns the func that releases it.
-// Callers queue for the lock in the order they asked for it, and give up when ctx is done. getOrCreateRoom holds it from allocating
-// a room to registering it, and deleteRoom while it removes the room's state, which keeps a create from
-// writing a room's store entry before a teardown that is queued or running removes it by name.
-func (r *RoomManager) lockRoomName(ctx context.Context, roomName livekit.RoomName) (unlock func(), err error) {
-	hash := uint32(2166136261)
-	for i := 0; i < len(roomName); i++ {
-		hash = (hash ^ uint32(roomName[i])) * 16777619
-	}
-	lock := r.nameLocks[hash%roomNameLockShards]
-
-	select {
-	case lock <- struct{}{}:
-		var once sync.Once
-		return func() { once.Do(func() { <-lock }) }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
 }
 
 // create the actual room object, to be used on RTC node
@@ -753,7 +729,7 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 		}
 
 		var err error
-		unlock, err = r.lockRoomName(waitCtx, roomName)
+		unlock, err = r.nameLocks.lock(waitCtx, roomName, true)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			// the lock may have been granted to a request that is already canceled
 			if unlock != nil {
@@ -762,8 +738,10 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 			return nil, ctxErr
 		}
 		if err != nil {
-			// the shard is held by a teardown that is still removing a room, possibly of another room that
-			// hashes to it
+			if err == ErrTooManyRoomLocks {
+				return nil, err
+			}
+			// a teardown of this room is still removing its state
 			return nil, ErrRoomLockFailed
 		}
 		if r.currentRoom(roomName) != nil {
