@@ -19,11 +19,15 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/pion/webrtc/v4"
 	"github.com/stretchr/testify/require"
 
+	"github.com/livekit/protocol/livekit"
 	lksdp "github.com/livekit/protocol/sdp"
 )
 
@@ -122,4 +126,40 @@ func TestWHIPPatchEntityTag(t *testing.T) {
 		res := do(http.MethodPatch, "/whip/v1/PA_unknown", "application/trickle-ice-sdpfrag", etag, localFragment())
 		require.Equal(t, http.StatusNotFound, res.StatusCode)
 	})
+}
+
+// The client of a failed create gets no resource URL to delete, so the server has
+// to take the participant out of the room.
+func TestWHIPFailedCreateRemovesParticipant(t *testing.T) {
+	_, finish := setupSingleNodeTest("TestWHIPFailedCreateRemovesParticipant")
+	defer finish()
+
+	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	defer pc.Close()
+	_, err = pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
+	require.NoError(t, err)
+	offer, err := pc.CreateOffer(nil)
+	require.NoError(t, err)
+
+	// without ICE credentials the offer parses, but cannot be applied
+	invalidOffer := regexp.MustCompile(`a=ice-(ufrag|pwd):.*\r\n`).ReplaceAllString(offer.SDP, "")
+	require.NotEqual(t, offer.SDP, invalidOffer)
+
+	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("http://localhost:%d/whip/v1", defaultServerPort), strings.NewReader(invalidOffer))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/sdp")
+	req.Header.Set("Authorization", "Bearer "+joinToken(testRoom, "whip-publisher", nil))
+	res, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer res.Body.Close()
+	body, _ := io.ReadAll(res.Body)
+	require.Equal(t, http.StatusServiceUnavailable, res.StatusCode, string(body))
+	// the participant had joined, the offer is what failed
+	require.Contains(t, string(body), "ice-ufrag")
+
+	require.Eventually(t, func() bool {
+		list, err := roomClient.ListParticipants(contextWithToken(adminRoomToken(testRoom)), &livekit.ListParticipantsRequest{Room: testRoom})
+		return err == nil && len(list.Participants) == 0
+	}, 5*time.Second, 20*time.Millisecond, "participant is still in the room")
 }
