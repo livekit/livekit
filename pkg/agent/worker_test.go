@@ -3,7 +3,9 @@
 package agent_test
 
 import (
+	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,6 +13,7 @@ import (
 
 	"github.com/livekit/livekit-server/pkg/agent"
 	"github.com/livekit/livekit-server/pkg/agent/endpoint/wire"
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/rpc"
@@ -125,5 +128,46 @@ func TestParseJobAttempt(t *testing.T) {
 	for _, s := range []string{"", "AJ_abc", ":123", "AJ_abc:", "AJ_abc:x"} {
 		_, _, ok := agent.ParseJobAttempt(s)
 		require.False(t, ok, s)
+	}
+}
+
+func TestWorkerRegistrationStringBounds(t *testing.T) {
+	worker := &agent.WorkerRegisterer{}
+	for _, req := range []*livekit.RegisterWorkerRequest{{AgentName: strings.Repeat("a", limits.MaxIdentifierLength+1)}, {Version: strings.Repeat("v", limits.MaxIdentifierLength+1)}} {
+		require.Error(t, worker.HandleRegister(req))
+		require.False(t, worker.Registered())
+	}
+}
+
+func TestSimulationsHaveBoundedConcurrency(t *testing.T) {
+	c := &countingSignalConn{}
+	w := agent.NewWorker(agent.MakeWorkerRegistration(), "key", "secret", c, logger.GetLogger())
+	defer w.Close()
+	req := &livekit.SimulateJobRequest{Room: &livekit.Room{Name: "room"}}
+	require.NoError(t, w.HandleSimulateJob(req))
+	require.NoError(t, w.HandleSimulateJob(req), "an overlapping simulation must not disconnect the worker")
+	require.Eventually(t, func() bool { return c.writes.Load() == 1 }, time.Second, time.Millisecond)
+	require.Never(t, func() bool { return c.writes.Load() > 1 }, 50*time.Millisecond, time.Millisecond)
+}
+
+type countingSignalConn struct {
+	nopSignalConn
+	writes atomic.Int32
+}
+
+func (c *countingSignalConn) WriteServerMessage(*livekit.ServerMessage) (int, error) {
+	c.writes.Add(1)
+	return 0, nil
+}
+
+func TestJobWithoutRoomIsRejectedBeforeSignalling(t *testing.T) {
+	w := agent.NewWorker(agent.MakeWorkerRegistration(), "key", "secret", nopSignalConn{}, logger.GetLogger())
+	defer w.Close()
+	for _, job := range []*livekit.Job{nil, {}} {
+		_, err := w.AssignJob(context.Background(), job, nil)
+		require.ErrorIs(t, err, agent.ErrInvalidJob)
+	}
+	for _, req := range []*livekit.SimulateJobRequest{nil, {}} {
+		require.ErrorIs(t, w.HandleSimulateJob(req), agent.ErrInvalidJob)
 	}
 }

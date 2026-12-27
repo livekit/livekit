@@ -623,3 +623,75 @@ func TestDecoderResetsOnBigSequenceGap(t *testing.T) {
 	require.Len(t, recovered, 1)
 	requirePacketEqual(t, &farMedia[1], recovered[0])
 }
+
+const (
+	testAbsSendTimeExtID  = 2
+	testTransportCCExtID  = 4
+	testDependencyDescID  = 7
+	extensionProfile2Byte = 0x1000 // RFC 8285 two-byte header profile
+)
+
+// makeLibwebrtcStylePackets returns the packets as libwebrtc protects them and
+// as the SFU receives them. libwebrtc generates FEC before it writes
+// abs-send-time and the transport-wide sequence number, so FEC covers them as
+// zeros, and its FlexFEC receiver zeroes them again before recovery. The
+// packet at index twoByteIdx has a dependency descriptor of more than 16 bytes,
+// which makes libwebrtc use two-byte extension headers for that packet only.
+// A negative twoByteIdx gives all packets the same layout.
+func makeLibwebrtcStylePackets(t *testing.T, baseSN uint16, count int, twoByteIdx int) (protected []rtp.Packet, received []rtp.Packet) {
+	t.Helper()
+	protected = makeMediaPackets(t, baseSN, count)
+	received = makeMediaPackets(t, baseSN, count)
+	for i := range protected {
+		dd := []byte{byte(i), 0x01, 0x02}
+		if i == twoByteIdx {
+			dd = make([]byte, 20)
+			dd[0] = byte(i)
+		}
+		for _, pkts := range [][]rtp.Packet{protected, received} {
+			p := &pkts[i]
+			if i == twoByteIdx {
+				p.Extension = true
+				p.ExtensionProfile = extensionProfile2Byte
+			}
+			// libwebrtc reserves the mutable extensions first.
+			require.NoError(t, p.SetExtension(testAbsSendTimeExtID, []byte{0, 0, 0}))
+			require.NoError(t, p.SetExtension(testTransportCCExtID, []byte{0, 0}))
+			require.NoError(t, p.SetExtension(testDependencyDescID, dd))
+		}
+		require.NoError(t, received[i].SetExtension(testAbsSendTimeExtID, []byte{0xA0 + byte(i), 0xB0 + byte(i), 0xC0 + byte(i)}))
+		require.NoError(t, received[i].SetExtension(testTransportCCExtID, []byte{0x10 + byte(i), 0x80 + byte(i)}))
+	}
+	return protected, received
+}
+
+func requireRecoversLibwebrtcStyleLoss(t *testing.T, twoByteIdx int, lost int) {
+	t.Helper()
+	protected, received := makeLibwebrtcStylePackets(t, 700, 5, twoByteIdx)
+	fec := encodeFEC(t, protected, 1)
+	decoder := newTestDecoder(testFECSSRC, testMediaSSRC, logger.GetLogger())
+	decoder.SetMutableExtensionIDs(testAbsSendTimeExtID, testTransportCCExtID)
+
+	for i := range received {
+		if i != lost {
+			require.Empty(t, decoder.DecodeFEC(&received[i]))
+		}
+	}
+	recovered := decoder.DecodeFEC(&fec[0])
+	require.Len(t, recovered, 1)
+
+	// The recovered packet is the protected one, with zeroed mutable extensions.
+	expectedRaw, err := protected[lost].Marshal()
+	require.NoError(t, err)
+	actualRaw, err := recovered[0].Marshal()
+	require.NoError(t, err)
+	require.Equal(t, expectedRaw, actualRaw)
+}
+
+func TestDecoderRecoversWithMutableExtensions(t *testing.T) {
+	t.Run("same layout", func(t *testing.T) { requireRecoversLibwebrtcStyleLoss(t, -1, 2) })
+	// One received packet has two-byte extension headers, so its mutable
+	// extension bytes are at other offsets than in the lost packet.
+	t.Run("mixed layout, one-byte packet lost", func(t *testing.T) { requireRecoversLibwebrtcStyleLoss(t, 0, 2) })
+	t.Run("mixed layout, two-byte packet lost", func(t *testing.T) { requireRecoversLibwebrtcStyleLoss(t, 0, 0) })
+}

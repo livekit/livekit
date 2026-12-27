@@ -17,9 +17,11 @@ package service_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/livekit"
 
 	"github.com/livekit/livekit-server/pkg/config"
@@ -31,19 +33,18 @@ import (
 
 func TestCreateRoom(t *testing.T) {
 	t.Run("respect auto create setting when the room is absent", func(t *testing.T) {
-		conf := config.DefaultConfig
+		conf, err := config.NewConfig("rtc:\n  node_ip: 127.0.0.1\n  use_external_ip: false\n", true, nil, nil)
+		require.NoError(t, err)
 		conf.Room.AutoCreate = false
 		store := &servicefakes.FakeObjectStore{}
 		store.LoadRoomReturns(nil, nil, service.ErrRoomNotFound)
-		ra, err := service.NewRoomAllocator(&conf, &routingfakes.FakeRouter{}, store)
+		ra, err := service.NewRoomAllocator(conf, &routingfakes.FakeRouter{}, store)
 		require.NoError(t, err)
-
 		ctx := context.Background()
 		req := &livekit.CreateRoomRequest{Name: "room-a"}
 		_, _, _, _, err = ra.CreateRoom(ctx, req, false)
 		require.ErrorIs(t, err, service.ErrRoomNotFound)
 		require.Zero(t, store.StoreRoomCallCount())
-
 		_, _, _, created, err := ra.CreateRoom(ctx, req, true)
 		require.NoError(t, err)
 		require.True(t, created)
@@ -121,6 +122,33 @@ room:
 		require.Equal(t, uint32(100), internal.GetPlayoutDelay().GetMin())
 		require.Equal(t, uint32(77), room.EmptyTimeout)
 	})
+
+	t.Run("switching auto-egress shape replaces the stored one", func(t *testing.T) {
+		conf, err := config.NewConfig("", true, nil, nil)
+		require.NoError(t, err)
+
+		node, err := routing.NewLocalNode(conf)
+		require.NoError(t, err)
+
+		store := &servicefakes.FakeObjectStore{}
+		store.LoadRoomReturns(
+			&livekit.Room{Sid: "RM_existing", Name: "myroom"},
+			&livekit.RoomInternal{TrackEgressConfig: &livekit.TrackEgressConfig{Outputs: []*livekit.Output{{}}}},
+			nil,
+		)
+		router := &routingfakes.FakeRouter{}
+		router.GetNodeForRoomReturns(node.Clone(), nil)
+		ra, err := service.NewRoomAllocator(conf, router, store)
+		require.NoError(t, err)
+
+		_, internal, _, _, err := ra.CreateRoom(context.Background(), &livekit.CreateRoomRequest{
+			Name:   "myroom",
+			Egress: &livekit.RoomEgress{Tracks: &livekit.AutoTrackEgress{Filepath: "tracks/"}},
+		}, true)
+		require.NoError(t, err)
+		require.NotNil(t, internal.TrackEgress)
+		require.Nil(t, internal.TrackEgressConfig)
+	})
 }
 
 func SelectRoomNode(t *testing.T) {
@@ -171,4 +199,38 @@ func newTestRoomAllocator(t *testing.T, conf *config.Config, node *livekit.Node)
 	ra, err := service.NewRoomAllocator(conf, router, store)
 	require.NoError(t, err)
 	return ra, conf
+}
+
+// A join was validated while its room existed, but deletion won before the
+// gateway selected a node. The rejected join must not pin a later CreateRoom.
+func TestSelectRoomNodeAfterDeletedRoomValidation(t *testing.T) {
+	conf, err := config.NewConfig("rtc:\n  node_ip: 127.0.0.1\n  use_external_ip: false\n", true, nil, nil)
+	require.NoError(t, err)
+	conf.Room.AutoCreate = false
+	store := service.NewLocalStore()
+	router := &routingfakes.FakeRouter{}
+	router.GetNodeForRoomReturns(nil, routing.ErrNotFound)
+	router.ListNodesReturns([]*livekit.Node{
+		{Id: "node-a", State: livekit.NodeState_SERVING, Stats: &livekit.NodeStats{UpdatedAt: time.Now().Unix()}},
+	}, nil)
+	ra, err := service.NewRoomAllocator(conf, router, store)
+	require.NoError(t, err)
+	ctx := service.WithGrants(context.Background(), &auth.ClaimGrants{
+		Identity: "viewer", Video: &auth.VideoGrant{RoomJoin: true, Room: "room-a"},
+	}, "")
+	const name = livekit.RoomName("room-a")
+	require.NoError(t, store.StoreRoom(ctx, &livekit.Room{Name: string(name), Sid: "RM_old"}, &livekit.RoomInternal{}))
+	require.NoError(t, ra.ValidateCreateRoom(ctx, name))
+	require.NoError(t, store.DeleteRoom(ctx, name))
+	require.ErrorIs(t, ra.SelectRoomNode(ctx, name, ""), service.ErrRoomNotFound)
+	require.Zero(t, router.SetNodeForRoomCallCount(), "rejected join published a route")
+
+	// Explicit creation remains free to choose the requested node.
+	admin := service.WithGrants(context.Background(), &auth.ClaimGrants{
+		Identity: "admin", Video: &auth.VideoGrant{RoomCreate: true},
+	}, "")
+	require.NoError(t, ra.SelectRoomNode(admin, name, "node-b"))
+	require.Equal(t, 1, router.SetNodeForRoomCallCount())
+	_, _, id := router.SetNodeForRoomArgsForCall(0)
+	require.Equal(t, livekit.NodeID("node-b"), id)
 }

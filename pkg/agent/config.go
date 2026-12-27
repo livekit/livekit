@@ -19,8 +19,8 @@ type EndpointsConfig struct {
 	// rejects registrations that declare endpoints.
 	Disabled bool `yaml:"disabled,omitempty"`
 
-	// MaxStreams is the soft per-session concurrent-stream cap used for capacity
-	// weighting; 0 takes the endpoint package default.
+	// MaxStreams caps concurrent endpoint streams per worker session (at most
+	// limits.MaxWorkerSessionStreams); 0 takes the endpoint package default.
 	MaxStreams uint32 `yaml:"max_streams,omitempty"`
 
 	// MaxTunnels caps one worker's concurrent WebSocket tunnels, reserving the

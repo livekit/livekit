@@ -1341,7 +1341,6 @@ func TestForwarderGetTranslationParamsAudio(t *testing.T) {
 
 	// should lock onto the first in-order packet
 	expectedTP = TranslationParams{
-		isStarting: true,
 		rtp: TranslationParamsRTP{
 			snOrdering:        SequenceNumberOrderingContiguous,
 			extSequenceNumber: 23333,
@@ -1609,7 +1608,6 @@ func TestForwarderGetTranslationParamsVideo(t *testing.T) {
 	}
 	marshalledVP8, _ := expectedVP8.Marshal()
 	expectedTP = TranslationParams{
-		isStarting:  true,
 		isSwitching: true,
 		isResuming:  true,
 		rtp: TranslationParamsRTP{
@@ -2601,9 +2599,9 @@ func TestForwarderInitialAcquisitionGrace(t *testing.T) {
 	// subscriber-first: only layer 1 has been seen so far and nothing is being forwarded yet
 	// (current invalid). this arms the initial-acquisition grace.
 	require.True(t, f.SetMaxPublishedLayer(1))
-	f.lock.RLock()
+	f.lock.Lock()
 	require.True(t, f.withinAcquireGraceLocked())
-	f.lock.RUnlock()
+	f.lock.Unlock()
 
 	// during the grace, the target aims straight at the requested layer (2) and requests a key
 	// frame for it, even though only layer 1 has been seen - so acquisition does not ramp up

@@ -45,12 +45,13 @@ func TestUnpublishDataTrackRejectsInvalidHandle(t *testing.T) {
 
 			p.HandlePublishDataTrackRequest(&livekit.PublishDataTrackRequest{PubHandle: 1, Name: "test-track"})
 			require.NotNil(t, p.UpDataTrackManager.GetPublishedDataTrack(1))
-			require.Equal(t, 1, sink.WriteMessageCallCount())
+			require.Len(t, signalResponsesExceptDemand(sink), 1)
 
 			p.HandleUnpublishDataTrackRequest(&livekit.UnpublishDataTrackRequest{PubHandle: test.handle})
 
-			require.Equal(t, 2, sink.WriteMessageCallCount())
-			response := sink.WriteMessageArgsForCall(1).(*livekit.SignalResponse).GetRequestResponse()
+			responses := signalResponsesExceptDemand(sink)
+			require.Len(t, responses, 2)
+			response := responses[1].GetRequestResponse()
 			if assert.NotNil(t, response, "expected INVALID_HANDLE request response for handle %d", test.handle) {
 				assert.Equal(t, livekit.RequestResponse_INVALID_HANDLE, response.Reason)
 			}
@@ -86,14 +87,16 @@ func TestDataTrackValidHandles(t *testing.T) {
 			p.HandlePublishDataTrackRequest(&livekit.PublishDataTrackRequest{PubHandle: handle, Name: "test-track"})
 
 			require.NotNil(t, p.UpDataTrackManager.GetPublishedDataTrack(uint16(handle)))
-			require.Equal(t, 1, sink.WriteMessageCallCount())
-			require.NotNil(t, sink.WriteMessageArgsForCall(0).(*livekit.SignalResponse).GetPublishDataTrackResponse())
+			responses := signalResponsesExceptDemand(sink)
+			require.Len(t, responses, 1)
+			require.NotNil(t, responses[0].GetPublishDataTrackResponse())
 
 			p.HandleUnpublishDataTrackRequest(&livekit.UnpublishDataTrackRequest{PubHandle: handle})
 
 			require.Empty(t, p.UpDataTrackManager.GetPublishedDataTracks())
-			require.Equal(t, 2, sink.WriteMessageCallCount())
-			require.NotNil(t, sink.WriteMessageArgsForCall(1).(*livekit.SignalResponse).GetUnpublishDataTrackResponse())
+			responses = signalResponsesExceptDemand(sink)
+			require.Len(t, responses, 2)
+			require.NotNil(t, responses[1].GetUnpublishDataTrackResponse())
 		})
 	}
 }
@@ -143,4 +146,55 @@ func TestDataTrackRemovedFromRoomWhenPublisherCloses(t *testing.T) {
 			require.Eventually(t, removed.Load, 2*time.Second, 10*time.Millisecond, "subscribers not notified of the removal")
 		})
 	}
+}
+
+// signalResponsesExceptDemand returns the signal responses written to sink, without the
+// data track demand updates, which are written asynchronously.
+func signalResponsesExceptDemand(sink *routingfakes.FakeMessageSink) []*livekit.SignalResponse {
+	var responses []*livekit.SignalResponse
+	for i := range sink.WriteMessageCallCount() {
+		res := sink.WriteMessageArgsForCall(i).(*livekit.SignalResponse)
+		if res.GetDataTrackDemandUpdate() == nil {
+			responses = append(responses, res)
+		}
+	}
+	return responses
+}
+
+func dataTrackDemandUpdates(sink *routingfakes.FakeMessageSink) []*livekit.DataTrackDemandUpdate {
+	var updates []*livekit.DataTrackDemandUpdate
+	for i := range sink.WriteMessageCallCount() {
+		if update := sink.WriteMessageArgsForCall(i).(*livekit.SignalResponse).GetDataTrackDemandUpdate(); update != nil {
+			updates = append(updates, update)
+		}
+	}
+	return updates
+}
+
+// A demand update written while a resumed signal connection waits for its handshake is
+// dropped, so the connection repeats the demand once it opens.
+func TestDataTrackDemandResentOnResume(t *testing.T) {
+	p := newParticipantForTest("test")
+	p.params.EnableDataTracks = true
+	sink := p.params.Sink.(*routingfakes.FakeMessageSink)
+
+	p.HandlePublishDataTrackRequest(&livekit.PublishDataTrackRequest{PubHandle: 1, Name: "test-track"})
+	require.Eventually(t, func() bool { return len(dataTrackDemandUpdates(sink)) == 1 }, time.Second, 10*time.Millisecond)
+	require.False(t, dataTrackDemandUpdates(sink)[0].HasSubscribers)
+
+	resumed := &routingfakes.FakeMessageSink{}
+	p.SwapResponseSink(resumed, types.SignallingCloseReasonResume)
+	require.True(t, p.signaller.HandshakePending())
+
+	dt := p.UpDataTrackManager.GetPublishedDataTrack(1).(*DataTrack)
+	dt.NotifySubscriptionNode("nodeB", true)
+	// dropped: the resumed connection has not opened
+	time.Sleep(50 * time.Millisecond)
+	require.Empty(t, dataTrackDemandUpdates(resumed))
+
+	p.signaller.OpenHandshake()
+	require.Eventually(t, func() bool {
+		updates := dataTrackDemandUpdates(resumed)
+		return len(updates) == 1 && updates[0].PubHandle == 1 && updates[0].HasSubscribers
+	}, time.Second, 10*time.Millisecond)
 }

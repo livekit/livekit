@@ -106,11 +106,18 @@ func (r *signalClient) StartParticipantSignal(
 		return
 	}
 
+	var resChan *MessageChannel
 	err = stream.Send(&rpc.RelaySignalRequest{StartSession: ss})
+	if err == nil {
+		err = ctx.Err()
+	}
 	if err != nil {
-		stream.Close(err)
-		prometheus.RecordSignalRequestFailure()
-		return
+		resChan = r.readStartFailureResponses(ctx, stream, connectionID, err)
+		if resChan == nil {
+			stream.Close(err)
+			prometheus.RecordSignalRequestFailure()
+			return
+		}
 	}
 
 	sink := NewSignalMessageSink(SignalSinkParams[*rpc.RelaySignalRequest, *rpc.RelaySignalResponse]{
@@ -122,7 +129,10 @@ func (r *signalClient) StartParticipantSignal(
 		BlockOnClose:   true,
 		ConnectionID:   connectionID,
 	})
-	resChan := NewDefaultMessageChannel(connectionID)
+	if resChan != nil {
+		return connectionID, sink, resChan, nil
+	}
+	resChan = NewDefaultMessageChannel(connectionID)
 
 	go func() {
 		r.active.Inc()
@@ -142,6 +152,64 @@ func (r *signalClient) StartParticipantSignal(
 	}()
 
 	return connectionID, sink, resChan, nil
+}
+
+// readStartFailureResponses preserves parting responses when the peer closes
+// before acknowledging StartSession. psrpc enqueues responses before processing
+// the peer's close, but a pending Send may still report "stream closed". Only
+// inspect frames already received: cancellation, timeouts, and an empty close
+// must remain startup failures.
+func (r *signalClient) readStartFailureResponses(
+	ctx context.Context,
+	stream psrpc.ClientStream[*rpc.RelaySignalRequest, *rpc.RelaySignalResponse],
+	connectionID livekit.ConnectionID,
+	startErr error,
+) *MessageChannel {
+	var streamErr psrpc.Error
+	if ctx.Err() != nil || stream.Context().Err() == nil ||
+		!errors.As(startErr, &streamErr) || streamErr.Code() != psrpc.ErrStreamClosed.Code() ||
+		streamErr.Error() != psrpc.ErrStreamClosed.Error() {
+		return nil
+	}
+
+	ch := NewDefaultMessageChannel(connectionID)
+	defer ch.Close()
+	reader := signalMessageReader[*rpc.RelaySignalRequest, *rpc.RelaySignalResponse]{
+		reader: signalResponseMessageReader{},
+		config: r.config,
+	}
+read:
+	for range len(stream.Channel()) {
+		select {
+		case msg, ok := <-stream.Channel():
+			if !ok {
+				break read
+			}
+			if msg == nil {
+				return nil
+			}
+			responses, err := reader.Read(msg)
+			if err != nil {
+				return nil
+			}
+			for _, response := range responses {
+				res := response.(*livekit.SignalResponse)
+				if res == nil || res.Message == nil || ch.WriteMessage(res) != nil {
+					return nil
+				}
+				prometheus.RecordSignalResponseSuccess()
+			}
+			if msg.GetClose() {
+				break read
+			}
+		default:
+			break read
+		}
+	}
+	if ctx.Err() != nil || len(ch.ReadChan()) == 0 {
+		return nil
+	}
+	return ch
 }
 
 // ------------------------------

@@ -96,3 +96,20 @@ func TestStreamTrackerDD(t *testing.T) {
 	ddTracker.Observe(0, 1000, 1000, false, 0, createDescriptorDependencyForTargets(1, 1))
 	checkStatues(t, statuses, StreamStatusActive, 1)
 }
+
+func TestDependencyDescriptorCountsEachLayerOnce(t *testing.T) {
+	s := NewStreamTrackerDependencyDescriptor(StreamTrackerParams{Logger: logger.GetLogger()})
+	descriptor := createDescriptorDependencyForTargets(0, 1)
+	descriptor.Descriptor.ActiveDecodeTargetsBitmask = nil
+	// a second decode target mapping to layer {0, 1}
+	descriptor.DecodeTargets = append(descriptor.DecodeTargets,
+		buffer.DependencyDescriptorDecodeTarget{Target: 2, Layer: buffer.VideoLayer{Spatial: 0, Temporal: 1}})
+	descriptor.Descriptor.FrameDependencies.DecodeTargetIndications = append(descriptor.Descriptor.FrameDependencies.DecodeTargetIndications, dd.DecodeTargetRequired)
+	s.Observe(0, 1000, 1000, false, 0, descriptor)
+	require.Equal(t, int64(1000), s.bytesForBitrate[0][0])
+	require.Equal(t, int64(1000), s.bytesForBitrate[0][1])
+	descriptor.Descriptor.FrameDependencies.DecodeTargetIndications[0] = dd.DecodeTargetNotPresent
+	s.Observe(0, 500, 500, false, 0, descriptor)
+	require.Equal(t, int64(1000), s.bytesForBitrate[0][0])
+	require.Equal(t, int64(1500), s.bytesForBitrate[0][1])
+}

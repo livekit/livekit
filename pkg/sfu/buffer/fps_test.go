@@ -437,3 +437,16 @@ func TestFpsH26x(t *testing.T) {
 		}
 	})
 }
+
+func TestH26xFrameRateWindowBoundedAndRecovers(t *testing.T) {
+	f := NewFrameRateCalculatorH26x(90000, logger.GetLogger())
+	for i := 0; i < 1000; i++ {
+		require.False(t, f.RecvPacket(&ExtPacket{Packet: &rtp.Packet{Header: rtp.Header{SequenceNumber: uint16(2 * i), Timestamp: uint32(3000 * i)}}}))
+		require.LessOrEqual(t, f.fnReceived.Len(), 256)
+	}
+	for i := 0; i < 100; i++ {
+		f.RecvPacket(&ExtPacket{Packet: &rtp.Packet{Header: rtp.Header{SequenceNumber: uint16(2000 + i), Timestamp: uint32(3000000 + 3000*i)}}})
+	}
+	require.True(t, f.Completed())
+	require.InDelta(t, 30, f.GetFrameRate()[0], 0.01)
+}

@@ -21,6 +21,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/atomic"
 
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/protocol/livekit"
 )
 
@@ -56,6 +57,9 @@ var (
 	promSubscribePaceShadow                *prometheus.HistogramVec
 
 	promPeerConnection *prometheus.CounterVec
+
+	// milliseconds
+	pubSubTimeBuckets = []float64{20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 30000}
 )
 
 func initRoomStats(nodeID string, nodeType livekit.NodeType) {
@@ -148,7 +152,7 @@ func initRoomStats(nodeID string, nodeType livekit.NodeType) {
 		Subsystem:   "pubsubtime",
 		Name:        "ms",
 		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
-		Buckets:     []float64{100, 200, 500, 700, 1000, 5000, 10000},
+		Buckets:     pubSubTimeBuckets,
 	}, append(promStreamLabels, "sdk", "kind", "count"))
 	promPubSubOutcome = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace:   livekitNamespace,
@@ -156,7 +160,7 @@ func initRoomStats(nodeID string, nodeType livekit.NodeType) {
 		Name:        "outcome_ms",
 		Help:        "Time to publish or subscribe a track, one sample per attempt. A failed attempt records the time it failed at.",
 		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
-		Buckets:     []float64{100, 200, 500, 1000, 2000, 5000, 10000, 15000},
+		Buckets:     pubSubTimeBuckets,
 	}, []string{"direction", "type", "outcome"})
 	promSubscribePaceShadow = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace:   livekitNamespace,
@@ -345,7 +349,7 @@ func recordPubSubStreamStartTime(
 		country,
 		sdk.String(),
 		kind.String(),
-		strconv.Itoa(count),
+		subscribeCountLabel(count),
 	).Observe(float64(d.Milliseconds()))
 }
 
@@ -391,18 +395,25 @@ func RecordTrackSubscribeCancels(numCancels int32) {
 	promTrackSubscribeCounter.WithLabelValues("cancel", "", "").Add(float64(numCancels))
 }
 
-func RecordSessionJoinLatency(protocolVersion int, d time.Duration) {
-	promSessionJoinLatency.WithLabelValues(strconv.Itoa(protocolVersion)).Observe(float64(d.Milliseconds()))
+func RecordSessionJoinLatency(protocolVersion string, d time.Duration) {
+	promSessionJoinLatency.WithLabelValues(protocolVersion).Observe(float64(d.Milliseconds()))
 }
 
-func RecordSessionStartTime(protocolVersion int, warp bool, sdk livekit.ClientInfo_SDK, d time.Duration) {
-	promSessionStartTime.WithLabelValues(strconv.Itoa(protocolVersion), strconv.FormatBool(warp), sdk.String()).Observe(float64(d.Milliseconds()))
+func RecordSessionStartTime(protocolVersion string, warp bool, sdk livekit.ClientInfo_SDK, d time.Duration) {
+	promSessionStartTime.WithLabelValues(protocolVersion, strconv.FormatBool(warp), sdk.String()).Observe(float64(d.Milliseconds()))
 }
 
-func RecordSessionDuration(protocolVersion int, d time.Duration) {
-	promSessionDuration.WithLabelValues(strconv.Itoa(protocolVersion)).Observe(float64(d.Milliseconds()))
+func RecordSessionDuration(protocolVersion string, d time.Duration) {
+	promSessionDuration.WithLabelValues(protocolVersion).Observe(float64(d.Milliseconds()))
 }
 
 func RecordPeerConnectionState(transport livekit.SignalTarget, state string) {
 	promPeerConnection.WithLabelValues(transport.String(), state).Inc()
+}
+
+func subscribeCountLabel(count int) string {
+	if count >= limits.MaxSubscribeCountLabel {
+		return strconv.Itoa(limits.MaxSubscribeCountLabel) + "+"
+	}
+	return strconv.Itoa(max(count, 0))
 }

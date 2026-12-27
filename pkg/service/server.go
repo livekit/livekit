@@ -48,6 +48,8 @@ import (
 	"github.com/livekit/livekit-server/version"
 )
 
+var shutdownPollInterval = 5 * time.Second
+
 type LivekitServer struct {
 	config             *config.Config
 	ioService          *IOInfoService
@@ -196,6 +198,7 @@ func NewLivekitServer(conf *config.Config,
 		wtMux.Handle("/agent", agentWTService)
 
 		s.webtransportServer = NewWebTransportServer(tlsConf)
+		s.webtransportServer.ConfigureReceiveWindows(conf.Agents.Endpoints.MaxStreams)
 		s.webtransportServer.H3.Handler = NewWebTransportHandler(keyProvider, tokenRevocationStore, s.webtransportServer, wtMux)
 	}
 
@@ -384,14 +387,17 @@ func (s *LivekitServer) Stop(force bool) {
 	// the tunnels' grace runs alongside the participant wait
 	go s.drainAgentTunnels(force)
 
-	// wait for all participants to exit
 	s.router.Drain()
-	partTicker := time.NewTicker(5 * time.Second)
-	waitingForParticipants := !force && s.roomManager.HasParticipants()
+	partTicker := time.NewTicker(shutdownPollInterval)
+	waitingForParticipants := !force && s.hasActiveSessions()
 	for waitingForParticipants {
 		<-partTicker.C
-		logger.Infow("waiting for participants to exit")
-		waitingForParticipants = s.roomManager.HasParticipants()
+		if s.config.SignalRelay.WaitOnShutdown {
+			logger.Infow("waiting for participants and signaling connections to exit")
+		} else {
+			logger.Infow("waiting for participants to exit")
+		}
+		waitingForParticipants = s.hasActiveSessions()
 	}
 	partTicker.Stop()
 
@@ -404,6 +410,16 @@ func (s *LivekitServer) Stop(force bool) {
 
 	// wait for fully closed
 	<-s.closedChan
+}
+
+// hasActiveSessions reports whether Stop should keep waiting: while this node hosts participants,
+// and with signal_relay.wait_on_shutdown, while it holds signaling connections, which may be
+// relayed to rooms on other nodes.
+func (s *LivekitServer) hasActiveSessions() bool {
+	if s.roomManager.HasParticipants() {
+		return true
+	}
+	return s.config.SignalRelay.WaitOnShutdown && s.rtcService.HasConnections()
 }
 
 // drainAgentTunnels returns once no agent endpoint WebSocket tunnel remains.
@@ -508,6 +524,8 @@ func NewHTTPHandler(conf *config.Config, keyProvider auth.KeyProvider, tokenRevo
 		agentMiddlewares = append(agentMiddlewares, authMiddleware)
 	}
 
+	// after the body limiter, which bounds what the guard reads
+	apiMiddlewares = append(apiMiddlewares, newAPIDecodeGuard(conf.Limit.MaxAPIRequestBodySize))
 	api := configureMiddlewares(apiHandler, apiMiddlewares...)
 	var dispatch http.Handler = api
 	if agentFront != nil {

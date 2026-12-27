@@ -609,6 +609,15 @@ type FakeLocalParticipant struct {
 	getResponseSinkReturnsOnCall map[int]struct {
 		result1 routing.MessageSink
 	}
+	GetStatsReporterGroupStub        func() *types.StatsReporterGroup
+	getStatsReporterGroupMutex       sync.RWMutex
+	getStatsReporterGroupArgsForCall []struct{}
+	getStatsReporterGroupReturns     struct {
+		result1 *types.StatsReporterGroup
+	}
+	getStatsReporterGroupReturnsOnCall map[int]struct {
+		result1 *types.StatsReporterGroup
+	}
 	GetSubscribedDataTracksStub        func() []types.DataDownTrack
 	getSubscribedDataTracksMutex       sync.RWMutex
 	getSubscribedDataTracksArgsForCall []struct {
@@ -1395,16 +1404,6 @@ type FakeLocalParticipant struct {
 	}
 	stateReturnsOnCall map[int]struct {
 		result1 livekit.ParticipantInfo_State
-	}
-	StopAndGetSubscribedTracksForwarderStateStub        func() map[livekit.TrackID]*livekit.RTPForwarderState
-	stopAndGetSubscribedTracksForwarderStateMutex       sync.RWMutex
-	stopAndGetSubscribedTracksForwarderStateArgsForCall []struct {
-	}
-	stopAndGetSubscribedTracksForwarderStateReturns struct {
-		result1 map[livekit.TrackID]*livekit.RTPForwarderState
-	}
-	stopAndGetSubscribedTracksForwarderStateReturnsOnCall map[int]struct {
-		result1 map[livekit.TrackID]*livekit.RTPForwarderState
 	}
 	SubscribeToDataTrackStub        func(livekit.TrackID)
 	subscribeToDataTrackMutex       sync.RWMutex
@@ -4773,6 +4772,58 @@ func (fake *FakeLocalParticipant) GetResponseSinkReturnsOnCall(i int, result1 ro
 	}
 	fake.getResponseSinkReturnsOnCall[i] = struct {
 		result1 routing.MessageSink
+	}{result1}
+}
+
+func (fake *FakeLocalParticipant) GetStatsReporterGroup() *types.StatsReporterGroup {
+	fake.getStatsReporterGroupMutex.Lock()
+	ret, specificReturn := fake.getStatsReporterGroupReturnsOnCall[len(fake.getStatsReporterGroupArgsForCall)]
+	fake.getStatsReporterGroupArgsForCall = append(fake.getStatsReporterGroupArgsForCall, struct{}{})
+	stub := fake.GetStatsReporterGroupStub
+	fakeReturns := fake.getStatsReporterGroupReturns
+	fake.recordInvocation("GetStatsReporterGroup", []interface{}{})
+	fake.getStatsReporterGroupMutex.Unlock()
+	if stub != nil {
+		return stub()
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *FakeLocalParticipant) GetStatsReporterGroupCallCount() int {
+	fake.getStatsReporterGroupMutex.RLock()
+	defer fake.getStatsReporterGroupMutex.RUnlock()
+	return len(fake.getStatsReporterGroupArgsForCall)
+}
+
+func (fake *FakeLocalParticipant) GetStatsReporterGroupCalls(stub func() *types.StatsReporterGroup) {
+	fake.getStatsReporterGroupMutex.Lock()
+	defer fake.getStatsReporterGroupMutex.Unlock()
+	fake.GetStatsReporterGroupStub = stub
+}
+
+func (fake *FakeLocalParticipant) GetStatsReporterGroupReturns(result1 *types.StatsReporterGroup) {
+	fake.getStatsReporterGroupMutex.Lock()
+	defer fake.getStatsReporterGroupMutex.Unlock()
+	fake.GetStatsReporterGroupStub = nil
+	fake.getStatsReporterGroupReturns = struct {
+		result1 *types.StatsReporterGroup
+	}{result1}
+}
+
+func (fake *FakeLocalParticipant) GetStatsReporterGroupReturnsOnCall(i int, result1 *types.StatsReporterGroup) {
+	fake.getStatsReporterGroupMutex.Lock()
+	defer fake.getStatsReporterGroupMutex.Unlock()
+	fake.GetStatsReporterGroupStub = nil
+	if fake.getStatsReporterGroupReturnsOnCall == nil {
+		fake.getStatsReporterGroupReturnsOnCall = make(map[int]struct {
+			result1 *types.StatsReporterGroup
+		})
+	}
+	fake.getStatsReporterGroupReturnsOnCall[i] = struct {
+		result1 *types.StatsReporterGroup
 	}{result1}
 }
 
@@ -9140,59 +9191,6 @@ func (fake *FakeLocalParticipant) StateReturnsOnCall(i int, result1 livekit.Part
 	}
 	fake.stateReturnsOnCall[i] = struct {
 		result1 livekit.ParticipantInfo_State
-	}{result1}
-}
-
-func (fake *FakeLocalParticipant) StopAndGetSubscribedTracksForwarderState() map[livekit.TrackID]*livekit.RTPForwarderState {
-	fake.stopAndGetSubscribedTracksForwarderStateMutex.Lock()
-	ret, specificReturn := fake.stopAndGetSubscribedTracksForwarderStateReturnsOnCall[len(fake.stopAndGetSubscribedTracksForwarderStateArgsForCall)]
-	fake.stopAndGetSubscribedTracksForwarderStateArgsForCall = append(fake.stopAndGetSubscribedTracksForwarderStateArgsForCall, struct {
-	}{})
-	stub := fake.StopAndGetSubscribedTracksForwarderStateStub
-	fakeReturns := fake.stopAndGetSubscribedTracksForwarderStateReturns
-	fake.recordInvocation("StopAndGetSubscribedTracksForwarderState", []interface{}{})
-	fake.stopAndGetSubscribedTracksForwarderStateMutex.Unlock()
-	if stub != nil {
-		return stub()
-	}
-	if specificReturn {
-		return ret.result1
-	}
-	return fakeReturns.result1
-}
-
-func (fake *FakeLocalParticipant) StopAndGetSubscribedTracksForwarderStateCallCount() int {
-	fake.stopAndGetSubscribedTracksForwarderStateMutex.RLock()
-	defer fake.stopAndGetSubscribedTracksForwarderStateMutex.RUnlock()
-	return len(fake.stopAndGetSubscribedTracksForwarderStateArgsForCall)
-}
-
-func (fake *FakeLocalParticipant) StopAndGetSubscribedTracksForwarderStateCalls(stub func() map[livekit.TrackID]*livekit.RTPForwarderState) {
-	fake.stopAndGetSubscribedTracksForwarderStateMutex.Lock()
-	defer fake.stopAndGetSubscribedTracksForwarderStateMutex.Unlock()
-	fake.StopAndGetSubscribedTracksForwarderStateStub = stub
-}
-
-func (fake *FakeLocalParticipant) StopAndGetSubscribedTracksForwarderStateReturns(result1 map[livekit.TrackID]*livekit.RTPForwarderState) {
-	fake.stopAndGetSubscribedTracksForwarderStateMutex.Lock()
-	defer fake.stopAndGetSubscribedTracksForwarderStateMutex.Unlock()
-	fake.StopAndGetSubscribedTracksForwarderStateStub = nil
-	fake.stopAndGetSubscribedTracksForwarderStateReturns = struct {
-		result1 map[livekit.TrackID]*livekit.RTPForwarderState
-	}{result1}
-}
-
-func (fake *FakeLocalParticipant) StopAndGetSubscribedTracksForwarderStateReturnsOnCall(i int, result1 map[livekit.TrackID]*livekit.RTPForwarderState) {
-	fake.stopAndGetSubscribedTracksForwarderStateMutex.Lock()
-	defer fake.stopAndGetSubscribedTracksForwarderStateMutex.Unlock()
-	fake.StopAndGetSubscribedTracksForwarderStateStub = nil
-	if fake.stopAndGetSubscribedTracksForwarderStateReturnsOnCall == nil {
-		fake.stopAndGetSubscribedTracksForwarderStateReturnsOnCall = make(map[int]struct {
-			result1 map[livekit.TrackID]*livekit.RTPForwarderState
-		})
-	}
-	fake.stopAndGetSubscribedTracksForwarderStateReturnsOnCall[i] = struct {
-		result1 map[livekit.TrackID]*livekit.RTPForwarderState
 	}{result1}
 }
 

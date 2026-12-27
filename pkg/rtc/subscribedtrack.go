@@ -66,6 +66,9 @@ type SubscribedTrack struct {
 	sender           atomic.Pointer[webrtc.RTPSender]
 	needsNegotiation atomic.Bool
 
+	// state of a reused transceiver, held until the down track binds and is seeded with it
+	pendingSeed atomic.Pointer[sfu.DownTrackState]
+
 	versionGenerator utils.TimedVersionGenerator
 	settingsLock     sync.Mutex
 	settings         *livekit.UpdateTrackSettings
@@ -521,7 +524,12 @@ func (t *SubscribedTrack) OnDownTrackClose(isExpectedToResume bool) {
 	// delete the subscribed track only after caching.
 	if isExpectedToResume {
 		if tr := t.downTrack.GetTransceiver(); tr != nil {
-			t.params.Subscriber.CacheDownTrack(t.ID(), tr, t.downTrack.GetState())
+			state := t.downTrack.GetState()
+			if pending := t.pendingSeed.Load(); pending != nil {
+				// closed before bind, pass on the state it took over
+				state = *pending
+			}
+			t.params.Subscriber.CacheDownTrack(t.ID(), tr, state)
 		}
 	}
 

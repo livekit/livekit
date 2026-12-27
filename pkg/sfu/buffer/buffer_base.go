@@ -122,6 +122,7 @@ type BufferProvider interface {
 	GetAudioLevel() (float64, bool)
 	GetTemporalLayerFpsForSpatial(layer int32) []float32
 	GetStats() *livekit.RTPStats
+	GetFirstPacketTime() time.Time
 	GetDeltaStats() *StreamStatsWithLayers
 	GetDeltaStatsLite() *rtpstats.RTPDeltaInfoLite
 	GetLastSenderReportTime() time.Time
@@ -202,7 +203,9 @@ type BufferBase struct {
 	fecPayloadType uint8
 	fecSSRC        uint32
 	fecDecoder     *flexfec.Decoder
-	fecPktBuf      []byte
+	// extensions the publisher writes after it generates FEC
+	fecMutableExtIDs []uint8
+	fecPktBuf        []byte
 
 	snRangeMap *utils.RangeMap[uint64, uint64]
 
@@ -221,6 +224,7 @@ type BufferBase struct {
 	lastPliAt   atomic.Int64
 
 	rtpStats             *rtpstats.RTPStatsReceiver
+	firstPacketTime      time.Time // kept across stream restarts
 	ppsSnapshotId        uint32
 	rrSnapshotId         uint32
 	deltaStatsSnapshotId uint32
@@ -321,7 +325,7 @@ func (b *BufferBase) Bind(rtpParameters webrtc.RTPParameters, codec webrtc.RTPCo
 
 func (b *BufferBase) BindLocked(rtpParameters webrtc.RTPParameters, codec webrtc.RTPCodecCapability, bitrate int) error {
 	b.logger.Debugw("binding track")
-	if codec.ClockRate == 0 {
+	if codec.ClockRate == 0 || len(rtpParameters.Codecs) == 0 {
 		b.logger.Warnw("invalid codec", nil, "rtpParameters", rtpParameters, "codec", codec, "bitrate", bitrate)
 		return errInvalidCodec
 	}
@@ -386,6 +390,9 @@ func (b *BufferBase) BindLocked(rtpParameters webrtc.RTPParameters, codec webrtc
 
 		case act.AbsCaptureTimeURI:
 			b.absCaptureTimeExtID = uint8(ext.ID)
+
+		case sdp.ABSSendTimeURI, sdp.TransportCCURI:
+			b.fecMutableExtIDs = append(b.fecMutableExtIDs, uint8(ext.ID))
 		}
 	}
 
@@ -528,6 +535,9 @@ func (b *BufferBase) stopRTPStats(reason string) (stats *livekit.RTPStats, stats
 	if b.rtpStats != nil {
 		b.rtpStats.Stop()
 		stats = b.rtpStats.ToProto()
+		if b.firstPacketTime.IsZero() {
+			b.firstPacketTime = b.rtpStats.StartTime()
+		}
 
 		b.logger.Debugw(
 			"rtp stats",
@@ -1061,6 +1071,7 @@ func (b *BufferBase) maybeCreateFECDecoderLocked() {
 	}
 
 	b.fecDecoder = flexfec.NewDecoder(b.fecSSRC, b.SSRC(), b.getFECMediaPacketLocked, b.logger)
+	b.fecDecoder.SetMutableExtensionIDs(b.fecMutableExtIDs...)
 	b.logger.Debugw("flexfec decoder created", "fecSSRC", b.fecSSRC, "mediaSSRC", b.SSRC())
 }
 
@@ -1222,9 +1233,7 @@ func (b *BufferBase) updateNACKState(sequenceNumber uint16, flowState rtpstats.R
 
 	b.nacker.Remove(sequenceNumber)
 
-	for lost := flowState.LossStartInclusive; lost != flowState.LossEndExclusive; lost++ {
-		b.nacker.Push(uint16(lost))
-	}
+	b.nacker.PushRange(uint16(flowState.LossEndExclusive), flowState.LossEndExclusive-flowState.LossStartInclusive)
 }
 
 func (b *BufferBase) updateOOBNACKState(sequenceNumber uint16, arrivalTime int64, size int) {
@@ -1239,9 +1248,7 @@ func (b *BufferBase) updateOOBNACKState(sequenceNumber uint16, arrivalTime int64
 
 	b.nacker.Remove(sequenceNumber)
 
-	for lost := fsLite.LossStartInclusive; lost != fsLite.LossEndExclusive; lost++ {
-		b.nacker.Push(uint16(lost))
-	}
+	b.nacker.PushRange(uint16(fsLite.LossEndExclusive), fsLite.LossEndExclusive-fsLite.LossStartInclusive)
 }
 
 func (b *BufferBase) processAudioSsrcLevelHeaderExtension(p *rtp.Packet, arrivalTime int64) {
@@ -1414,6 +1421,9 @@ func (b *BufferBase) processVideoPacket(ep *ExtPacket) error {
 				b.logger.Warnw("could not unmarshal VP9 packet", err)
 				return err
 			}
+			if len(vp9Packet.Payload) == 0 {
+				return errors.New("VP9 packet has no frame payload")
+			}
 			ep.VideoLayer = VideoLayer{
 				Spatial:  int32(vp9Packet.SID),
 				Temporal: int32(vp9Packet.TID),
@@ -1465,6 +1475,10 @@ func (b *BufferBase) processVideoPacket(ep *ExtPacket) error {
 				}
 			}
 		}
+	}
+
+	if ep.Temporal < 0 || ep.Temporal > DefaultMaxLayerTemporal || ep.Spatial > DefaultMaxLayerSpatial {
+		return errors.New("video layer out of range")
 	}
 
 	if ep.IsKeyFrame {
@@ -1675,6 +1689,17 @@ func (b *BufferBase) GetStats() *livekit.RTPStats {
 	return b.rtpStats.ToProto()
 }
 
+// GetFirstPacketTime returns the mono time of the first packet with payload, zero if there is none.
+func (b *BufferBase) GetFirstPacketTime() time.Time {
+	b.RLock()
+	defer b.RUnlock()
+
+	if !b.firstPacketTime.IsZero() || b.rtpStats == nil {
+		return b.firstPacketTime
+	}
+	return b.rtpStats.StartTime()
+}
+
 func (b *BufferBase) GetDeltaStats() *StreamStatsWithLayers {
 	b.RLock()
 	defer b.RUnlock()
@@ -1802,7 +1827,7 @@ func (b *BufferBase) GetTemporalLayerFpsForSpatial(layer int32) []float32 {
 	b.RLock()
 	defer b.RUnlock()
 
-	if int(layer) >= len(b.frameRateCalculator) {
+	if layer < 0 || int(layer) >= len(b.frameRateCalculator) {
 		return nil
 	}
 

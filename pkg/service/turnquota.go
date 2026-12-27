@@ -44,8 +44,11 @@ const defaultTURNReservationTTL = 30 * time.Second
 // Slots are reserved in Allow (which Pion calls before creating an allocation)
 // and released in OnDeleted, all under a single lock, so a burst of concurrent
 // Allocate requests cannot race past the limit. Reservations are keyed by the
-// client source address so that Allocate retransmissions from the same 5-tuple
-// are idempotent rather than double-counted.
+// client source address. Pion handles Allocate retransmissions for an existing
+// allocation before invoking the quota handler. A second reservation at an
+// occupied source is rejected: the quota callback does not expose the server's
+// destination address, so treating it as a retry would collapse distinct TLS
+// allocations to different local addresses into a single slot.
 //
 // A reservation starts out pending and is confirmed in OnCreated. Pion emits no
 // event when an Allocate passes the quota check but then fails to create a relay
@@ -94,8 +97,9 @@ func (q *turnAllocationQuota) Allow(userID, _ string, srcAddr net.Addr) bool {
 
 	slots := q.users[userID]
 	if _, ok := slots[key]; ok {
-		// already reserved for this 5-tuple (retransmit / create race) - idempotent
-		return true
+		// A retransmission of a completed allocation is handled by Pion before
+		// this callback. The same source may instead target another server IP.
+		return false
 	}
 	if len(slots) >= q.limit {
 		logger.Infow("TURN allocation quota reached",

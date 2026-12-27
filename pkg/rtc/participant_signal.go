@@ -254,6 +254,8 @@ func (p *ParticipantImpl) reconnectResponseSentAndFlush() error {
 	p.queuedUpdates = nil
 	p.updateLock.Unlock()
 
+	p.UpDataTrackManager.ResendDataTrackDemand()
+
 	if len(queuedUpdates) > 0 {
 		return p.SendParticipantUpdate(queuedUpdates)
 	}
@@ -265,6 +267,8 @@ func (p *ParticipantImpl) reconnectResponseSentAndFlush() error {
 // handshake. Called when the connection opens, including when it opens without a
 // ReconnectResponse having been written.
 func (p *ParticipantImpl) flushQueuedUpdates() {
+	p.UpDataTrackManager.ResendDataTrackDemand()
+
 	p.updateLock.Lock()
 	queuedUpdates := p.queuedUpdates
 	p.queuedUpdates = nil
@@ -477,6 +481,10 @@ func (p *ParticipantImpl) SendDataTrackSubscriberHandles(handles map[uint32]*liv
 	return p.signaller.WriteMessage(p.signalling.SignalDataTrackSubscriberHandles(&livekit.DataTrackSubscriberHandles{
 		SubHandles: handles,
 	}))
+}
+
+func (p *ParticipantImpl) sendDataTrackDemandUpdate(dataTrackDemandUpdate *livekit.DataTrackDemandUpdate) error {
+	return p.signaller.WriteMessage(p.signalling.SignalDataTrackDemandUpdate(dataTrackDemandUpdate))
 }
 
 func (p *ParticipantImpl) sendStoreDataBlobResponse(requestId uint32, key *livekit.DataBlobKey) error {

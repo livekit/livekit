@@ -20,7 +20,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/thoas/go-funk"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/livekit/protocol/livekit"
@@ -103,7 +102,7 @@ func (s *LocalStore) LoadRoom(_ context.Context, roomName livekit.RoomName, incl
 		internal = s.roomInternal[roomName]
 	}
 
-	return room, internal, nil
+	return proto.CloneOf(room), proto.CloneOf(internal), nil
 }
 
 func (s *LocalStore) RoomExists(ctx context.Context, roomName livekit.RoomName) (bool, error) {
@@ -117,11 +116,16 @@ func (s *LocalStore) RoomExists(ctx context.Context, roomName livekit.RoomName) 
 }
 
 func (s *LocalStore) ListRooms(_ context.Context, roomNames []livekit.RoomName) ([]*livekit.Room, error) {
+	names := make(map[livekit.RoomName]struct{}, len(roomNames))
+	for _, name := range roomNames {
+		names[name] = struct{}{}
+	}
 	s.lock.RLock()
 	defer s.lock.RUnlock()
 	rooms := make([]*livekit.Room, 0, len(s.rooms))
 	for _, r := range s.rooms {
-		if roomNames == nil || funk.Contains(roomNames, livekit.RoomName(r.Name)) {
+		_, found := names[livekit.RoomName(r.Name)]
+		if roomNames == nil || found {
 			rooms = append(rooms, r)
 		}
 	}

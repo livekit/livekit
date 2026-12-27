@@ -15,6 +15,7 @@
 package codecmunger
 
 import (
+	"math"
 	"reflect"
 	"testing"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/livekit/mediatransportutil/pkg/codec"
 	"github.com/livekit/protocol/logger"
 
+	"github.com/livekit/livekit-server/pkg/sfu/buffer"
 	"github.com/livekit/livekit-server/pkg/sfu/testutils"
 )
 
@@ -529,4 +531,15 @@ func TestVP8PictureIdWrapHandler(t *testing.T) {
 	v.lastWrap = int32(32768)
 	extPictureId = v.Unwrap(73, false)
 	require.Equal(t, int32(32969), extPictureId) // 15-bit wrap at 32768 + 7-bit wrap at 128 + 73 =  32969
+}
+
+func TestVP8MissingPicturesBoundedAtInt32Limit(t *testing.T) {
+	v := newVP8()
+	v.pictureIdWrapHandler = VP8PictureIdWrapHandler{maxPictureId: math.MaxInt32 - 100, maxMBit: true, totalWrap: math.MaxInt32 - 32767}
+	ep := &buffer.ExtPacket{VP8: &codec.VP8{I: true, M: true, PictureID: 32767, HeaderSize: 4}}
+	_, _, _, err := v.UpdateAndGet(ep, false, true, 3)
+	require.NoError(t, err)
+	require.Equal(t, missingPictureIdsThreshold, v.missingPictureIds.Len())
+	require.Equal(t, int32(math.MaxInt32), v.missingPictureIds.Back().Key)
+	require.Equal(t, int32(math.MaxInt32-missingPictureIdsThreshold+1), v.missingPictureIds.Front().Key)
 }

@@ -17,6 +17,7 @@ package service
 import (
 	"net"
 	"net/netip"
+	"syscall"
 
 	"github.com/pion/turn/v5"
 	"github.com/pkg/errors"
@@ -82,6 +83,46 @@ func (g *rejectTCPRelayAddressGenerator) AllocateConn(turn.AllocateConnConfig) (
 	return nil, ErrTURNTCPRelayDisabled
 }
 
+// noBroadcastRelayAddressGenerator clears SO_BROADCAST, which Go sets on every
+// UDP socket, on relay sockets. The kernel then refuses to relay to any
+// broadcast route, such as an interface's directed broadcast address. It must
+// wrap the generator that creates the socket, before other wrappers.
+type noBroadcastRelayAddressGenerator struct {
+	turn.RelayAddressGenerator
+}
+
+func newNoBroadcastRelayAddressGenerator(g turn.RelayAddressGenerator) *noBroadcastRelayAddressGenerator {
+	return &noBroadcastRelayAddressGenerator{RelayAddressGenerator: g}
+}
+
+func (g *noBroadcastRelayAddressGenerator) AllocatePacketConn(c turn.AllocateListenerConfig) (net.PacketConn, net.Addr, error) {
+	conn, addr, err := g.RelayAddressGenerator.AllocatePacketConn(c)
+	if err != nil {
+		return conn, addr, err
+	}
+	if err := disableBroadcast(conn); err != nil {
+		_ = conn.Close()
+		return nil, nil, errors.Wrap(err, "could not disable broadcast on TURN relay")
+	}
+	return conn, addr, nil
+}
+
+func disableBroadcast(conn net.PacketConn) error {
+	sc, ok := conn.(syscall.Conn)
+	if !ok {
+		return errors.New("relay connection does not expose its socket")
+	}
+	rc, err := sc.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var sockErr error
+	if err := rc.Control(func(fd uintptr) { sockErr = setNoBroadcast(fd) }); err != nil {
+		return err
+	}
+	return sockErr
+}
+
 // turnRelayPolicy enforces what TURN permissions cannot, since they are per IP
 // only: relays to this host's own addresses may reach only the RTC media
 // ports, because such packets are delivered locally and bypass any firewall
@@ -108,7 +149,10 @@ func (g *turnRelayPolicy) allows(addr net.Addr) bool {
 		return false
 	}
 	ap := udpAddr.AddrPort()
-	if _, ok := g.localIPs[ap.Addr().Unmap().WithZone("")]; !ok {
+	peer := ap.Addr().Unmap().WithZone("")
+	// every loopback address and the unspecified address are delivered to
+	// this host too, not only the interface addresses in localIPs
+	if _, ok := g.localIPs[peer]; !ok && !peer.IsLoopback() && !peer.IsUnspecified() {
 		return true
 	}
 	for _, r := range g.mediaPorts {

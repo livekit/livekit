@@ -322,7 +322,6 @@ func (u *UpTrackManager) parseSubscriptionPermissionsLocked(
 				u.params.Logger.Warnw(
 					"could not find subscriber for permissions update", nil,
 					"subscriberID", trackPerms.ParticipantSid,
-					"subscriptionPermission", logger.Proto(subscriptionPermission),
 				)
 				continue
 			}
@@ -336,14 +335,12 @@ func (u *UpTrackManager) parseSubscriptionPermissionsLocked(
 						"participant identity mismatch", nil,
 						"expected", subscriberIdentity,
 						"got", sub.Identity(),
-						"subscriptionPermission", logger.Proto(subscriptionPermission),
 					)
 				}
 				if sub == nil {
 					u.params.Logger.Warnw(
 						"could not find subscriber for permissions update", nil,
 						"subscriberID", trackPerms.ParticipantSid,
-						"subscriptionPermission", logger.Proto(subscriptionPermission),
 					)
 				}
 			}

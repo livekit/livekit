@@ -60,7 +60,13 @@ func (n *NodeStats) UpdateConfig(conf *config.NodeStatsConfig) {
 			maxInterval = rateInterval
 		}
 	}
-	n.statsHistory = make([]*livekit.NodeStats, (maxInterval+conf.StatsUpdateInterval-1)/conf.StatsUpdateInterval)
+	// keep at least one slot so an empty interval list or a zero update interval
+	// does not divide by zero here or take the write pointer modulo zero later
+	historyLen := 1
+	if conf.StatsUpdateInterval > 0 {
+		historyLen = max(historyLen, int((maxInterval+conf.StatsUpdateInterval-1)/conf.StatsUpdateInterval))
+	}
+	n.statsHistory = make([]*livekit.NodeStats, historyLen)
 	n.statsHistoryWritePtr = 0
 }
 

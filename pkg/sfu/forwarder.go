@@ -194,7 +194,6 @@ func (v *VideoTransition) MarshalLogObject(e zapcore.ObjectEncoder) error {
 
 type TranslationParams struct {
 	shouldDrop         bool
-	isStarting         bool
 	isResuming         bool
 	isSwitching        bool
 	rtp                TranslationParamsRTP
@@ -246,7 +245,7 @@ func (r refInfo) MarshalLogObject(e zapcore.ObjectEncoder) error {
 // -------------------------------------------------------------------
 
 type Forwarder struct {
-	lock                           sync.RWMutex
+	lock                           sync.Mutex
 	mime                           mime.MimeType
 	clockRate                      uint32
 	kind                           webrtc.RTPCodecType
@@ -262,7 +261,6 @@ type Forwarder struct {
 
 	started                  bool
 	preStartTime             time.Time
-	startPending             bool
 	acquireDeadline          int64 // mono nanos; initial-acquisition grace deadline, 0 = inactive
 	extFirstTS               uint64
 	lastSSRC                 uint32
@@ -370,8 +368,8 @@ func (f *Forwarder) MaybeExpireAcquireGrace() bool {
 // (MaybeExpireAcquireGrace may still fire), or layers are selected with the dependency descriptor,
 // which can lose the lock on the packet path (key frame mismatch, broken frame chain).
 func (f *Forwarder) NeedsPeriodicSyncCheck() bool {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	if f.acquireDeadline != 0 {
 		return true
@@ -529,8 +527,8 @@ func (f *Forwarder) setUnfilteredTemporal() {
 }
 
 func (f *Forwarder) GetState() *livekit.RTPForwarderState {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	if !f.started {
 		return nil
@@ -594,7 +592,6 @@ func (f *Forwarder) SeedState(state *livekit.RTPForwarderState) {
 	f.referenceLayerSpatial = state.ReferenceLayerSpatial
 	if state.PreStartTime != 0 {
 		f.preStartTime = time.Unix(0, state.PreStartTime)
-		f.startPending = true
 	}
 	f.extFirstTS = state.ExtFirstTimestamp
 	f.dummyStartTSOffset = state.DummyStartTimestampOffset
@@ -644,8 +641,8 @@ func (f *Forwarder) Mute(muted bool, isSubscribeMutable bool) bool {
 }
 
 func (f *Forwarder) IsMuted() bool {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	return f.muted
 }
@@ -669,15 +666,15 @@ func (f *Forwarder) PubMute(pubMuted bool) bool {
 }
 
 func (f *Forwarder) IsPubMuted() bool {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	return f.pubMuted
 }
 
 func (f *Forwarder) IsAnyMuted() bool {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	return f.muted || f.pubMuted
 }
@@ -754,29 +751,29 @@ func (f *Forwarder) SetMaxTemporalLayer(temporalLayer int32) (bool, buffer.Video
 }
 
 func (f *Forwarder) MaxLayer() buffer.VideoLayer {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	return f.vls.GetMax()
 }
 
 func (f *Forwarder) CurrentLayer() buffer.VideoLayer {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	return f.vls.GetCurrent()
 }
 
 func (f *Forwarder) TargetLayer() buffer.VideoLayer {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	return f.vls.GetTarget()
 }
 
 func (f *Forwarder) GetMaxSubscribedSpatial() int32 {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	layer := buffer.InvalidLayerSpatial // covers muted case
 	if !f.muted {
@@ -873,8 +870,8 @@ func (f *Forwarder) SetRefSenderReport(layer int32, srData *livekit.RTCPSenderRe
 }
 
 func (f *Forwarder) GetSenderReportParams() (int32, bool, uint64, *livekit.RTCPSenderReportState) {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	refLayer, currentLayerSpatial := f.getRefLayer()
 	if refLayer == buffer.InvalidLayerSpatial ||
@@ -891,29 +888,29 @@ func (f *Forwarder) isDeficientLocked() bool {
 }
 
 func (f *Forwarder) IsDeficient() bool {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	return f.isDeficientLocked()
 }
 
 func (f *Forwarder) PauseReason() VideoPauseReason {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	return f.lastAllocation.PauseReason
 }
 
 func (f *Forwarder) BandwidthRequested(brs Bitrates) int64 {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	return getBandwidthNeeded(brs, f.vls.GetTarget(), f.lastAllocation.BandwidthRequested)
 }
 
 func (f *Forwarder) DistanceToDesired(availableLayers []int32, brs Bitrates) float64 {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	return getDistanceToDesired(
 		f.muted,
@@ -927,8 +924,8 @@ func (f *Forwarder) DistanceToDesired(availableLayers []int32, brs Bitrates) flo
 }
 
 func (f *Forwarder) GetOptimalBandwidthNeeded(brs Bitrates) int64 {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	return getOptimalBandwidthNeeded(f.muted, f.pubMuted, f.vls.GetMaxSeen().Spatial, brs, f.vls.GetMax())
 }
@@ -1801,8 +1798,8 @@ func (f *Forwarder) resyncLocked() {
 }
 
 func (f *Forwarder) CheckSync() (bool, int32) {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	return f.vls.CheckSync()
 }
@@ -1836,8 +1833,8 @@ func (f *Forwarder) ForceLayerForTest(layer buffer.VideoLayer) {
 }
 
 func (f *Forwarder) FilterRTX(nacks []uint16) (filtered []uint16, disallowedLayers [buffer.DefaultMaxLayerSpatial + 1]bool) {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	if !FlagFilterRTX {
 		filtered = nacks
@@ -1918,11 +1915,10 @@ func (f *Forwarder) getRefLayerRTPTimestamp(ts uint32, refLayer, targetLayer int
 	return ts + offset, nil
 }
 
-func (f *Forwarder) processSourceSwitch(extPkt *buffer.ExtPacket, layer int32) (bool, error) {
-	starting := false
+func (f *Forwarder) processSourceSwitch(extPkt *buffer.ExtPacket, layer int32) error {
 	if !f.started {
 		if extPkt.IsOutOfOrder {
-			return starting, errSkipStartOnOutOfOrderPacket
+			return errSkipStartOnOutOfOrderPacket
 		}
 
 		f.started = true
@@ -1938,11 +1934,10 @@ func (f *Forwarder) processSourceSwitch(extPkt *buffer.ExtPacket, layer int32) (
 			"layer", layer,
 			"referenceLayerSpatial", f.referenceLayerSpatial,
 		)
-		starting = true
-		return starting, nil
+		return nil
 	} else if f.referenceLayerSpatial == buffer.InvalidLayerSpatial {
 		if extPkt.IsOutOfOrder {
-			return starting, errSkipStartOnOutOfOrderPacket
+			return errSkipStartOnOutOfOrderPacket
 		}
 
 		f.referenceLayerSpatial = layer
@@ -1956,11 +1951,6 @@ func (f *Forwarder) processSourceSwitch(extPkt *buffer.ExtPacket, layer int32) (
 			"layer", layer,
 			"referenceLayerSpatial", f.referenceLayerSpatial,
 		)
-
-		if f.startPending {
-			f.startPending = false
-			starting = true
-		}
 	}
 
 	logTransition := func(message string, extExpectedTS, extRefTS, extLastTS uint64, diffSeconds float64) {
@@ -2010,7 +2000,7 @@ func (f *Forwarder) processSourceSwitch(extPkt *buffer.ExtPacket, layer int32) (
 				"layer", layer,
 				"error", err,
 			)
-			return starting, err
+			return err
 		}
 
 		// adjust refTS to current packet's timestamp mapped to that of reference layer's.
@@ -2121,7 +2111,7 @@ func (f *Forwarder) processSourceSwitch(extPkt *buffer.ExtPacket, layer int32) (
 				// (like "have waited for too long for layer switch, nothing available, switch to whatever is available" kind of condition).
 				logTransition("layer switch, reference too far behind", extExpectedTS, extRefTS, extLastTS, diffSeconds)
 
-				return starting, errSwitchPointTooFarBehind
+				return errSwitchPointTooFarBehind
 			}
 
 			// use a nominal increase to ensure that timestamp is always moving forward
@@ -2162,17 +2152,13 @@ func (f *Forwarder) processSourceSwitch(extPkt *buffer.ExtPacket, layer int32) (
 
 	f.rtpMunger.UpdateSnTsOffsets(extPkt, 1, extNextTS-extLastTS)
 	f.codecMunger.UpdateOffsets(extPkt)
-	return starting, nil
+	return nil
 }
 
 // should be called with lock held
-func (f *Forwarder) getTranslationParamsCommon(extPkt *buffer.ExtPacket, layer int32, tp *TranslationParams) (bool, error) {
-	var (
-		starting bool
-		err      error
-	)
+func (f *Forwarder) getTranslationParamsCommon(extPkt *buffer.ExtPacket, layer int32, tp *TranslationParams) error {
 	if f.lastSSRC != extPkt.Packet.SSRC {
-		if starting, err = f.processSourceSwitch(extPkt, layer); err != nil {
+		if err := f.processSourceSwitch(extPkt, layer); err != nil {
 			f.logger.Debugw(
 				"could not switch feed",
 				"error", err,
@@ -2186,7 +2172,7 @@ func (f *Forwarder) getTranslationParamsCommon(extPkt *buffer.ExtPacket, layer i
 			)
 			tp.shouldDrop = true
 			f.vls.Rollback()
-			return starting, nil
+			return nil
 		}
 		f.logger.Debugw(
 			"switching feed",
@@ -2210,25 +2196,24 @@ func (f *Forwarder) getTranslationParamsCommon(extPkt *buffer.ExtPacket, layer i
 	if err != nil {
 		tp.shouldDrop = true
 		if err == errPaddingOnlyPacket || err == errDuplicatePacket || err == errOutOfOrderSequenceNumberCacheMiss {
-			return starting, nil
+			return nil
 		}
-		return starting, err
+		return err
 	}
 
 	tp.rtp = tpRTP
 
 	if len(extPkt.Packet.Payload) > 0 {
-		return starting, f.translateCodecHeader(extPkt, tp)
+		return f.translateCodecHeader(extPkt, tp)
 	}
 
-	return starting, nil
+	return nil
 }
 
 // should be called with lock held
 func (f *Forwarder) getTranslationParamsAudio(extPkt *buffer.ExtPacket, layer int32) (TranslationParams, error) {
 	tp := TranslationParams{}
-	starting, err := f.getTranslationParamsCommon(extPkt, layer, &tp)
-	tp.isStarting = starting
+	err := f.getTranslationParamsCommon(extPkt, layer, &tp)
 	if err != nil {
 		tp.shouldDrop = true
 	}
@@ -2335,8 +2320,7 @@ func (f *Forwarder) getTranslationParamsVideo(extPkt *buffer.ExtPacket, layer in
 	tp.isEndOfLayerFrame = f.isEndOfLayerFrame(extPkt)
 	f.packetTemporal = f.vls.GetCurrent().Temporal
 
-	starting, err := f.getTranslationParamsCommon(extPkt, layer, &tp)
-	tp.isStarting = starting
+	err := f.getTranslationParamsCommon(extPkt, layer, &tp)
 	if tp.shouldDrop {
 		return tp, err
 	}
@@ -2425,7 +2409,6 @@ func (f *Forwarder) maybeStart() {
 
 	f.started = true
 	f.preStartTime = time.Now()
-	f.startPending = true
 
 	sequenceNumber := uint16(rand.Intn(1<<14)) + uint16(1<<15) // a random number in third quartile of sequence number space
 	timestamp := uint32(rand.Intn(1<<30)) + uint32(1<<31)      // a random number in third quartile of timestamp space
@@ -2513,8 +2496,8 @@ func (f *Forwarder) GetPadding(frameEndNeeded bool) ([]byte, error) {
 }
 
 func (f *Forwarder) RTPMungerDebugInfo() map[string]any {
-	f.lock.RLock()
-	defer f.lock.RUnlock()
+	f.lock.Lock()
+	defer f.lock.Unlock()
 
 	return f.rtpMunger.DebugInfo()
 }

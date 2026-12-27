@@ -448,6 +448,9 @@ func TestMultiNodeDataBlob(t *testing.T) {
 			pub := createRTCClient("pub", defaultServerPort, testRTCServicePath, &client.Options{
 				AutoSubscribe:             true,
 				SignalResponseInterceptor: pubCapture.interceptor(),
+				TokenCustomizer: func(_ *auth.AccessToken, grants *auth.VideoGrant) {
+					grants.SetCanUpdateOwnMetadata(true)
+				},
 			})
 			sub := createRTCClient("sub", secondServerPort, testRTCServicePath, &client.Options{
 				AutoSubscribe:             true,

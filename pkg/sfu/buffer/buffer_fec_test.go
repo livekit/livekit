@@ -25,6 +25,7 @@ import (
 	pionflexfec "github.com/pion/interceptor/pkg/flexfec"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
+	"github.com/pion/sdp/v3"
 	"github.com/pion/transport/v5/packetio"
 	"github.com/pion/webrtc/v4"
 	promclient "github.com/prometheus/client_golang/prometheus"
@@ -290,6 +291,71 @@ func TestBufferFECRecoversEncryptedPayload(t *testing.T) {
 	decrypted, err := aead.Open(nil, nonce, recovered.Payload[1:], nil)
 	require.NoError(t, err, "FlexFEC recovery must preserve authenticated ciphertext byte-for-byte")
 	assert.Equal(t, plaintexts[droppedIdx], decrypted)
+}
+
+// libwebrtc generates FEC before it writes abs-send-time and the transport-wide
+// sequence number, so FEC covers them as zeros. The buffer must give their
+// negotiated IDs to the decoder. The first packet has two-byte extension
+// headers, as a key frame with a large dependency descriptor has, so recovery
+// without zeroing corrupts the other extension of the dropped packet.
+func TestBufferFECZeroesMutableExtensions(t *testing.T) {
+	const (
+		absSendTimeExtID = 2
+		transportCCExtID = 4
+		otherExtID       = 7
+		droppedIdx       = 2
+	)
+	factory := NewFactoryOfBufferFactory(500, 200).WithFlexFEC(true).CreateBufferFactory()
+	factory.SetFECPair(fecTestFECSSRC, fecTestMediaSSRC)
+	primary := factory.GetOrNew(packetio.RTPBufferPacket, fecTestMediaSSRC).(*Buffer)
+	fecBuff := factory.GetOrNew(packetio.RTPBufferPacket, fecTestFECSSRC).(*Buffer)
+	require.NoError(t, prometheus.Init("test", livekit.NodeType_SERVER))
+	require.NoError(t, primary.Bind(webrtc.RTPParameters{
+		HeaderExtensions: []webrtc.RTPHeaderExtensionParameter{
+			{URI: sdp.ABSSendTimeURI, ID: absSendTimeExtID},
+			{URI: sdp.TransportCCURI, ID: transportCCExtID},
+		},
+		Codecs: []webrtc.RTPCodecParameters{vp8Codec, flexFECCodec},
+	}, vp8Codec.RTPCodecCapability, 0))
+
+	protected := rtptest.GenerateVP8Packets(120, 5, uint8(vp8Codec.PayloadType), fecTestMediaSSRC)
+	received := rtptest.GenerateVP8Packets(120, 5, uint8(vp8Codec.PayloadType), fecTestMediaSSRC)
+	for i := range protected {
+		other := []byte{byte(i), 0x01, 0x02}
+		if i == 0 {
+			other = make([]byte, 20)
+		}
+		for _, p := range []*rtp.Packet{&protected[i], &received[i]} {
+			if i == 0 {
+				p.Extension = true
+				p.ExtensionProfile = rtp.ExtensionProfileTwoByte
+			}
+			require.NoError(t, p.SetExtension(absSendTimeExtID, []byte{0, 0, 0}))
+			require.NoError(t, p.SetExtension(transportCCExtID, []byte{0, 0}))
+			require.NoError(t, p.SetExtension(otherExtID, other))
+		}
+		require.NoError(t, received[i].SetExtension(absSendTimeExtID, []byte{0xA0 + byte(i), 0xB0, 0xC0}))
+		require.NoError(t, received[i].SetExtension(transportCCExtID, []byte{0x10, 0x80 + byte(i)}))
+	}
+	fecPackets := pionflexfec.NewFlexEncoder03(fecTestFECPT, fecTestFECSSRC).EncodeFec(protected, 1)
+	require.Len(t, fecPackets, 1)
+
+	for i := range received {
+		if i != droppedIdx {
+			writePacket(t, primary, &received[i])
+		}
+	}
+	writePacket(t, fecBuff, &fecPackets[0])
+	require.EqualValues(t, 1, primary.FECDecoderStats().PacketsRecovered)
+
+	extSNBySN := readExtSequenceNumbers(t, primary, len(received)-1)
+	droppedExtSN := extSNBySN[received[0].SequenceNumber] + droppedIdx
+	var raw [1500]byte
+	n, err := primary.GetPacket(raw[:], droppedExtSN)
+	require.NoError(t, err)
+	expectedRaw, err := protected[droppedIdx].Marshal()
+	require.NoError(t, err)
+	assert.Equal(t, expectedRaw, raw[:n])
 }
 
 func TestBufferBaseFECRecovery(t *testing.T) {

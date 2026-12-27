@@ -25,6 +25,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 	"github.com/livekit/mediatransportutil/pkg/rtcconfig"
 	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/codecs/mime"
+	"github.com/livekit/protocol/egress"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/observability"
@@ -81,6 +83,7 @@ type RoomManager struct {
 	router            routing.Router
 	roomAllocator     RoomAllocator
 	roomManagerServer rpc.TypedRoomManagerServer
+	whipService       *whipService
 	whipServer        rpc.WHIPServer[livekit.NodeID]
 	roomStore         ObjectStore
 	telemetry         telemetry.TelemetryService
@@ -93,6 +96,8 @@ type RoomManager struct {
 	bus               psrpc.MessageBus
 
 	rooms map[livekit.RoomName]*rtc.Room
+	// nameLocks serialize, per room name, registering a room with tearing down a closed one
+	nameLocks *roomNameLocks
 
 	roomServers                  utils.MultitonService[rpc.RoomTopic]
 	agentDispatchServers         utils.MultitonService[rpc.RoomTopic]
@@ -163,6 +168,14 @@ func NewLocalRoomManager(
 		},
 	}
 
+	r.nameLocks = newRoomNameLocks(maxRoomNameLocks)
+
+	initialized := false
+	defer func() {
+		if !initialized {
+			r.cleanupOwnedResources()
+		}
+	}()
 	r.roomManagerServer, err = rpc.NewTypedRoomManagerServer(r, bus, rpc.WithServerLogger(logger.GetLogger()), middleware.WithServerMetrics(rpc.PSRPCMetricsObserver{}), psrpc.WithServerChannelSize(conf.PSRPC.BufferSize))
 	if err != nil {
 		return nil, err
@@ -175,6 +188,7 @@ func NewLocalRoomManager(
 	if err != nil {
 		return nil, err
 	}
+	r.whipService = whipService
 	r.whipServer, err = rpc.NewWHIPServer[livekit.NodeID](whipService, bus, rpc.WithDefaultServerOptions(conf.PSRPC, logger.GetLogger()))
 	if err != nil {
 		return nil, err
@@ -183,7 +197,32 @@ func NewLocalRoomManager(
 		return nil, err
 	}
 
+	initialized = true
 	return r, nil
+}
+
+// cleanupOwnedResources releases the resources NewLocalRoomManager creates. It
+// runs from Stop and when the constructor fails part way, so each field may be
+// nil. Passed-in dependencies, such as the message bus, belong to the caller.
+func (r *RoomManager) cleanupOwnedResources() {
+	if r.whipServer != nil {
+		r.whipServer.Kill()
+	}
+	if r.whipService != nil {
+		r.whipService.ingressRpcCli.Close()
+	}
+	if r.roomManagerServer != nil {
+		r.roomManagerServer.Kill()
+	}
+	if r.rtcConfig != nil {
+		if r.rtcConfig.UDPMux != nil {
+			_ = r.rtcConfig.UDPMux.Close()
+		}
+		if r.rtcConfig.TCPMuxListener != nil {
+			_ = r.rtcConfig.TCPMuxListener.Close()
+		}
+	}
+	r.iceConfigCache.Stop()
 }
 
 func (r *RoomManager) GetRoom(_ context.Context, roomName livekit.RoomName) *rtc.Room {
@@ -193,32 +232,82 @@ func (r *RoomManager) GetRoom(_ context.Context, roomName livekit.RoomName) *rtc
 }
 
 // deleteRoom completely deletes all room information, including active sessions, room store, and routing info
-func (r *RoomManager) deleteRoom(ctx context.Context, roomName livekit.RoomName) error {
+func (r *RoomManager) deleteRoom(ctx context.Context, room *rtc.Room, roomName livekit.RoomName) (err error) {
 	logger.Infow("deleting room state", "room", roomName)
-	r.lock.Lock()
-	delete(r.rooms, roomName)
-	r.lock.Unlock()
 
-	var err, err2 error
-	wg := sync.WaitGroup{}
-	wg.Add(2)
-	// clear routing information
-	go func() {
-		defer wg.Done()
-		err = r.router.ClearRoomState(ctx, roomName)
-	}()
-	// also delete room from db
-	go func() {
-		defer wg.Done()
-		err2 = r.roomStore.DeleteRoom(ctx, roomName)
+	// a create of the same name either registers its room before this teardown starts, and then finds
+	// this room closed and waits for it, or after it ends, and then allocates again
+	unlock, _ := r.nameLocks.lock(context.Background(), roomName, false)
+	defer unlock()
+
+	// the closed room stays in r.rooms until its shared state is gone, so that a create for the same
+	// name waits for this teardown instead of racing it
+	defer func() {
+		r.lock.Lock()
+		if r.rooms[roomName] == room {
+			delete(r.rooms, roomName)
+		}
+		r.lock.Unlock()
+		room.MarkCleaned(err)
 	}()
 
-	wg.Wait()
-	if err2 != nil {
-		err = err2
+	return r.deleteRoomState(ctx, roomName)
+}
+
+// deleteRoomState removes the stored room and route together with respect to
+// join-only route publication when automatic room creation is disabled.
+func (r *RoomManager) deleteRoomState(ctx context.Context, roomName livekit.RoomName) (err error) {
+	// The shared store entry goes first, and the room-to-node entry after it. While the node entry is
+	// there, a create of this name is routed to this node and waits for this teardown. If the node
+	// entry went first, or at the same time, a create could be routed to another node, find the
+	// stored room that is about to be deleted, reuse it, and lose it to this delete.
+	// A join-only gateway may be selecting a node while teardown removes
+	// the stored room. Serialize that route publication against both deletes.
+	if !r.config.Room.AutoCreate {
+		storeUnlock, lockErr := lockRoomStore(ctx, r.roomStore, roomName)
+		if lockErr != nil {
+			return lockErr
+		}
+		defer storeUnlock()
+	}
+	err = r.roomStore.DeleteRoom(ctx, roomName)
+	if routeErr := r.router.ClearRoomState(ctx, roomName); err == nil {
+		err = routeErr
 	}
 
 	return err
+}
+
+// claimRoomNode records this node as the host of the room when no node is recorded. It fails with
+// routing.ErrRoomOnOtherNode when another node holds the room, so that the caller retries and is routed
+// there, instead of this node hosting a second copy of the room.
+func (r *RoomManager) claimRoomNode(ctx context.Context, roomName livekit.RoomName) error {
+	hostID, err := r.router.GetOrClaimNodeForRoom(ctx, roomName, r.currentNode.NodeID())
+	if err != nil {
+		return err
+	}
+	// a router that keeps no room-to-node map answers with no node
+	if hostID != "" && hostID != r.currentNode.NodeID() {
+		return routing.ErrRoomOnOtherNode
+	}
+	return nil
+}
+
+// A join that was routed before deletion must not recreate a routing entry
+// before the allocator's existence check. The gateway and teardown use the
+// same room-store lock for this transition.
+func (r *RoomManager) claimRoomNodeForCreate(ctx context.Context, roomName livekit.RoomName, canCreate bool) error {
+	if !canCreate && !r.config.Room.AutoCreate {
+		unlock, err := lockRoomStore(ctx, r.roomStore, roomName)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		if _, _, err = r.roomStore.LoadRoom(ctx, roomName, false); err != nil {
+			return err
+		}
+	}
+	return r.claimRoomNode(ctx, roomName)
 }
 
 func (r *RoomManager) CloseIdleRooms() {
@@ -253,24 +342,13 @@ func (r *RoomManager) Stop() {
 		room.Close(types.RoomCloseReasonServerShutdown)
 	}
 
-	r.roomManagerServer.Kill()
-	r.whipServer.Kill()
 	r.roomServers.Kill()
 	r.agentDispatchServers.Kill()
 	r.participantServers.Kill()
 	r.httpSignalParticipantServers.Kill()
 	r.whipParticipantServers.Kill()
 
-	if r.rtcConfig != nil {
-		if r.rtcConfig.UDPMux != nil {
-			_ = r.rtcConfig.UDPMux.Close()
-		}
-		if r.rtcConfig.TCPMuxListener != nil {
-			_ = r.rtcConfig.TCPMuxListener.Close()
-		}
-	}
-
-	r.iceConfigCache.Stop()
+	r.cleanupOwnedResources()
 
 	if r.forwardStats != nil {
 		r.forwardStats.Stop()
@@ -278,7 +356,7 @@ func (r *RoomManager) Stop() {
 }
 
 func (r *RoomManager) CreateRoom(ctx context.Context, req *livekit.CreateRoomRequest) (*livekit.Room, error) {
-	room, err := r.getOrCreateRoom(ctx, req, false, true)
+	room, err := r.getOrCreateRoom(ctx, req, true)
 	if err != nil {
 		return nil, err
 	}
@@ -304,11 +382,9 @@ func (r *RoomManager) StartSession(
 	}
 
 	createRoom := pi.CreateRoom
-	// The gateway grants explicit creation independently of room.auto_create.
-	// Carry that distinction to the allocator, where room existence is checked
-	// while its store lock is held.
+	// A creation grant is independent of the default auto-create setting.
 	canCreate := pi.Identity == "" || (pi.Grants != nil && pi.Grants.Video != nil && pi.Grants.Video.RoomCreate)
-	room, err := r.getOrCreateRoom(ctx, createRoom, pi.Identity != "", canCreate)
+	room, err := r.getOrCreateRoom(ctx, createRoom, canCreate)
 	if err != nil {
 		if pi.Identity != "" {
 			prometheus.IncrementParticipantRtcCanceled(1, false, pi.Client.GetSdk())
@@ -568,7 +644,7 @@ func (r *RoomManager) StartSession(
 	if pi.AutoSubscribeDataTrack != nil {
 		opts.AutoSubscribeDataTrack = *pi.AutoSubscribeDataTrack
 	}
-	iceServers := r.iceServersForParticipant(apiKey, participant, iceConfig.PreferenceSubscriber == livekit.ICECandidateType_ICT_TLS)
+	iceServers := r.iceServersForParticipant(apiKey, room.Name(), participant, iceConfig.PreferenceSubscriber == livekit.ICECandidateType_ICT_TLS)
 	if err = room.Join(participant, requestSource, &opts, iceServers); err != nil {
 		pLogger.Errorw("could not join room", err)
 		_ = participant.Close(true, types.ParticipantCloseReasonJoinFailed, false)
@@ -651,30 +727,78 @@ func (r *RoomManager) StartSession(
 	return nil
 }
 
+// how long a create waits for the teardown of a closed room of the same name
+var closingRoomWait = 5 * time.Second
+
+func (r *RoomManager) currentRoom(roomName livekit.RoomName) *rtc.Room {
+	r.lock.RLock()
+	defer r.lock.RUnlock()
+	return r.rooms[roomName]
+}
+
 // create the actual room object, to be used on RTC node
-// forJoin is true when the room is fetched to start a participant session, as
-// opposed to an explicit CreateRoom request
-func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.CreateRoomRequest, forJoin, canCreate bool) (*rtc.Room, error) {
+func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.CreateRoomRequest, canCreate bool) (*rtc.Room, error) {
 	roomName := livekit.RoomName(createRoom.Name)
 
-	r.lock.RLock()
-	lastSeenRoom := r.rooms[roomName]
-	r.lock.RUnlock()
+	waitCtx, cancel := context.WithTimeout(ctx, closingRoomWait)
+	defer cancel()
 
-	if lastSeenRoom != nil {
-		if lastSeenRoom.Hold() {
-			return lastSeenRoom, nil
+	// a closed room that is still being torn down must not be replaced yet: its teardown removes the
+	// store entry by name, and would remove the entry of the room that replaces it. Wait for each such
+	// room, for closingRoomWait in all, and fail with ErrRoomClosing after that rather than race it.
+	var unlock func()
+	for {
+		if room := r.currentRoom(roomName); room != nil {
+			if room.Hold() {
+				return room, nil
+			}
+			if !canCreate && !r.config.Room.AutoCreate {
+				return nil, ErrRoomNotFound
+			}
+			select {
+			case <-room.Cleaned():
+			case <-waitCtx.Done():
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				return nil, ErrRoomClosing
+			}
+			continue
 		}
-		if forJoin && !r.config.Room.AutoCreate {
-			// the room under this name is already closed, but its teardown is
-			// still in flight: the store and routing records are only cleared
-			// when the room's OnClose cleanup runs. A join loading the dying
-			// instance's record here would resurrect the room even though it
-			// was deleted. With auto_create disabled a deleted room's join
-			// tokens must stay dead, so refuse the join the same way as a room
-			// that was never created
-			return nil, ErrRoomNotFound
+
+		var err error
+		unlock, err = r.nameLocks.lock(waitCtx, roomName, true)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			// the lock may have been granted to a request that is already canceled
+			if unlock != nil {
+				unlock()
+			}
+			return nil, ctxErr
 		}
+		if err != nil {
+			if err == ErrTooManyRoomLocks {
+				return nil, err
+			}
+			// a teardown of this room is still removing its state
+			return nil, ErrRoomLockFailed
+		}
+		if r.currentRoom(roomName) != nil {
+			// a room was registered while this create waited for the lock
+			unlock()
+			continue
+		}
+		break
+	}
+	defer unlock()
+
+	lastSeenRoom := r.currentRoom(roomName)
+
+	// A create that waited for a teardown was routed to this node before the teardown cleared the
+	// node entry, so the entry is gone now. Without it, a later join of this room would pick a node
+	// again, and could pick another one. This comes before the room is stored, so that a failure
+	// leaves nothing behind that a retry would take for an existing room.
+	if err := r.claimRoomNodeForCreate(ctx, roomName, canCreate); err != nil {
+		return nil, err
 	}
 
 	// create new room, get details first
@@ -700,7 +824,7 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 	}
 
 	// construct ice servers
-	newRoom := rtc.NewRoom(ri, internal, *r.rtcConfig, r.config.Room, &r.config.Audio, r.serverInfo, r.telemetry, r.agentClient, r.agentStore, r.egressLauncher)
+	newRoom := rtc.NewRoom(ri, internal, *r.rtcConfig, r.config.Room, r.config.Limit, &r.config.Audio, r.serverInfo, r.telemetry, r.agentClient, r.agentStore, r.egressLauncher)
 
 	roomTopic := rpc.FormatRoomTopic(roomName)
 	roomServer := must.Get(rpc.NewTypedRoomServer(r, r.bus))
@@ -727,7 +851,7 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 		r.telemetry.RoomEnded(ctx, roomInfo, reason.ToProto())
 		prometheus.RoomEnded(time.Unix(roomInfo.CreationTime, 0))
 		prometheus.RoomIncludedEnded(roomName)
-		if err := r.deleteRoom(ctx, roomName); err != nil {
+		if err := r.deleteRoom(ctx, newRoom, roomName); err != nil {
 			newRoom.Logger().Errorw("could not delete room", err)
 		}
 
@@ -751,6 +875,7 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 	r.rooms[roomName] = newRoom
 
 	r.lock.Unlock()
+	unlock()
 
 	newRoom.Hold()
 
@@ -758,23 +883,18 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 	prometheus.RoomStarted()
 	prometheus.RoomIncludedStarted(roomName)
 
-	if created && createRoom.GetEgress().GetRoom() != nil {
-		if r.egressLauncher == nil {
-			newRoom.Release()
-			return nil, ErrEgressNotConnected
-		}
+	if created {
+		if req := egress.AutoRoomRequest(createRoom.GetEgress(), createRoom.Name); req != nil {
+			if r.egressLauncher == nil {
+				newRoom.Release()
+				return nil, ErrEgressNotConnected
+			}
 
-		// ensure room name matches
-		createRoom.Egress.Room.RoomName = createRoom.Name
-		_, err = r.egressLauncher.StartEgress(ctx, &rpc.StartEgressRequest{
-			Request: &rpc.StartEgressRequest_RoomComposite{
-				RoomComposite: createRoom.Egress.Room,
-			},
-			RoomId: ri.Sid,
-		})
-		if err != nil {
-			newRoom.Release()
-			return nil, err
+			req.RoomId = ri.Sid
+			if _, err = r.egressLauncher.StartEgress(ctx, req); err != nil {
+				newRoom.Release()
+				return nil, err
+			}
 		}
 	}
 
@@ -990,6 +1110,16 @@ func (r *RoomManager) DeleteRoom(ctx context.Context, req *livekit.DeleteRoomReq
 	} else {
 		room.Logger().Infow("deleting room")
 		room.Close(types.RoomCloseReasonAPIDelete)
+		// Close returns at once when another caller is already closing the room, so wait for the
+		// teardown and report its result: the room is not deleted until its state is gone
+		select {
+		case <-room.Cleaned():
+			if err := room.CleanupError(); err != nil {
+				return nil, err
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	return &livekit.DeleteRoomResponse{}, nil
 }
@@ -1092,7 +1222,7 @@ func (r *RoomManager) DeleteDispatch(ctx context.Context, req *livekit.DeleteAge
 	return disp, nil
 }
 
-func (r *RoomManager) iceServersForParticipant(apiKey string, participant types.LocalParticipant, tlsOnly bool) []*livekit.ICEServer {
+func (r *RoomManager) iceServersForParticipant(apiKey string, roomName livekit.RoomName, participant types.LocalParticipant, tlsOnly bool) []*livekit.ICEServer {
 	var iceServers []*livekit.ICEServer
 	rtcConf := r.config.RTC
 
@@ -1115,8 +1245,9 @@ func (r *RoomManager) iceServersForParticipant(apiKey string, participant types.
 			urls = append(urls, fmt.Sprintf("turns:%s:443?transport=tcp", r.config.TURN.Domain))
 		}
 		if len(urls) > 0 {
-			username, expiry := r.turnAuthHandler.CreateUsername(apiKey, participant.ID(), r.config.TURN.TTLSeconds)
-			password, err := r.turnAuthHandler.CreatePassword(apiKey, participant.ID(), expiry)
+			principal := turnQuotaPrincipal(apiKey, roomName, participant.Identity())
+			username, expiry := r.turnAuthHandler.CreateUsername(apiKey, principal, r.config.TURN.TTLSeconds)
+			password, err := r.turnAuthHandler.CreatePassword(apiKey, principal, expiry)
 			if err != nil {
 				participant.GetLogger().Warnw("could not create turn password", err)
 				hasSTUN = false
@@ -1170,9 +1301,10 @@ func (r *RoomManager) iceServersForParticipant(apiKey string, participant types.
 				credential = s.Credential
 			}
 
+			host := strings.Trim(s.Host, "[]")
 			is := &livekit.ICEServer{
 				Urls: []string{
-					fmt.Sprintf("%s:%s:%d?transport=%s", scheme, s.Host, s.Port, transport),
+					fmt.Sprintf("%s:%s?transport=%s", scheme, net.JoinHostPort(host, strconv.Itoa(s.Port)), transport),
 				},
 				Username:   username,
 				Credential: credential,
@@ -1238,7 +1370,7 @@ func (r *RoomManager) setIceConfig(roomName livekit.RoomName, participant types.
 // resumeICE applies the ICE config for a resume and returns it with the ICE servers that match it.
 func (r *RoomManager) resumeICE(roomName livekit.RoomName, participant types.LocalParticipant, apiKey string, requested livekit.CandidateProtocol) (*livekit.ICEConfig, []*livekit.ICEServer) {
 	iceConfig := r.setIceConfig(roomName, participant, resumeCandidateProtocol(r.supportedCandidateProtocol(requested), participant.GetCandidateProtocol()))
-	return iceConfig, r.iceServersForParticipant(apiKey, participant, iceConfig.PreferenceSubscriber == livekit.ICECandidateType_ICT_TLS)
+	return iceConfig, r.iceServersForParticipant(apiKey, roomName, participant, iceConfig.PreferenceSubscriber == livekit.ICECandidateType_ICT_TLS)
 }
 
 // getIceConfig returns the stronger of the learned fallback and the client preference (NONE < TCP < TLS).
@@ -1309,10 +1441,6 @@ func (h *roomManagerParticipantHelper) GetParticipantInfo(pID livekit.Participan
 
 func (h *roomManagerParticipantHelper) GetRegionSettings(ip string) *livekit.RegionSettings {
 	return nil
-}
-
-func (h *roomManagerParticipantHelper) GetSubscriberForwarderState(lp types.LocalParticipant) (map[livekit.TrackID]*livekit.RTPForwarderState, error) {
-	return nil, nil
 }
 
 func (h *roomManagerParticipantHelper) ResolveMediaTrack(lp types.LocalParticipant, trackID livekit.TrackID) types.MediaResolverResult {

@@ -201,3 +201,18 @@ func TestDependencyDescriptorMarshalTemplateOfFrameLayer(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, buf, 3)
 }
+
+func TestWriterRejectsMissingActiveChainDiffs(t *testing.T) {
+	template := &FrameDependencyTemplate{DecodeTargetIndications: []DecodeTargetIndication{DecodeTargetRequired}, ChainDiffs: []int{0}}
+	structure := &FrameDependencyStructure{NumChains: 1, NumDecodeTargets: 1, Templates: []*FrameDependencyTemplate{template}}
+	descriptor := &DependencyDescriptor{FrameDependencies: &FrameDependencyTemplate{DecodeTargetIndications: []DecodeTargetIndication{DecodeTargetRequired}}}
+	ext := DependencyDescriptorExtension{Structure: structure, Descriptor: descriptor}
+	_, err := ext.Marshal()
+	require.ErrorContains(t, err, "no chain diff for chain")
+	// An inactive chain is serialized as zero and requires no diff from the frame.
+	_, err = ext.MarshalWithActiveChains(0)
+	require.NoError(t, err)
+	descriptor.FrameDependencies.ChainDiffs = []int{1}
+	_, err = ext.Marshal()
+	require.NoError(t, err)
+}

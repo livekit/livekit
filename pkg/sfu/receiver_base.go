@@ -117,7 +117,8 @@ type ReceiverBaseParams struct {
 }
 
 type ReceiverBase struct {
-	params ReceiverBaseParams
+	params    ReceiverBaseParams
+	createdAt time.Time
 
 	pliThrottleConfig               PLIThrottleConfig
 	audioConfig                     AudioConfig
@@ -163,6 +164,7 @@ type ReceiverBase struct {
 func NewReceiverBase(params ReceiverBaseParams, trackInfo *livekit.TrackInfo, codecState ReceiverCodecState) *ReceiverBase {
 	r := &ReceiverBase{
 		params:         params,
+		createdAt:      mono.Now(),
 		codecState:     codecState,
 		isRED:          mime.IsMimeTypeStringRED(params.Codec.MimeType),
 		trackInfo:      proto.CloneOf(trackInfo),
@@ -341,23 +343,22 @@ func (r *ReceiverBase) restartInternal(reason string, isDetected bool) {
 	r.bufferMu.Unlock()
 
 	// 3. mark for restart all the buffers
-	// if a stream restart was detected, skip external restart
+	// even if a stream restart was detected (which usually comes from one buffer), mark all buffers
+	// so that forwarders of other layers, which could be idle and blocked on read, exit this generation
 	//
 	// NOTE: The case of external restart and detected restart (which usually comes from one buffer)
 	//       racing will miss restart on all buffers if detected restart from one buffer adds the guard
 	//       against concurrent restart. But, that condition should be very rare if at all.
 	//       External restart happens when the underlying track changes or when seeking
-	if !isDetected {
-		for layer, buff := range r.GetAllBuffers() {
-			if buff == nil {
-				continue
-			}
-
-			r.params.Logger.Debugw("restart receiver, marking buffer for restart", "layer", layer)
-			buff.MarkForRestartStream(reason)
+	for layer, buff := range r.GetAllBuffers() {
+		if buff == nil {
+			continue
 		}
-		r.params.Logger.Debugw("restart receiver, marked buffers for restart")
+
+		r.params.Logger.Debugw("restart receiver, marking buffer for restart", "layer", layer)
+		buff.MarkForRestartStream(reason)
 	}
+	r.params.Logger.Debugw("restart receiver, marked buffers for restart")
 
 	// 4. wait for the forwarders to finish
 	r.waitForForwardersStop()
@@ -720,6 +721,10 @@ func (r *ReceiverBase) setupBuffer(buff buffer.BufferProvider, layer int32, rtt 
 	buff.SetStreamRestartDetection(r.enableRTPStreamRestartDetection)
 	buff.OnRtcpSenderReport(func() {
 		srData := buff.GetSenderReportData()
+		// A stream restart may reset the stats after the report was recorded.
+		if srData == nil {
+			return
+		}
 		r.downTrackSpreader.Broadcast(func(dt TrackSender) {
 			_ = dt.HandleRTCPSenderReportData(r.params.Codec.PayloadType, layer, srData)
 		})
@@ -844,6 +849,21 @@ func (r *ReceiverBase) GetTrackStats() *livekit.RTPStats {
 	}
 
 	return rtpstats.AggregateRTPStats(allStats)
+}
+
+func (r *ReceiverBase) GetStartTimes() (time.Time, time.Time) {
+	var firstPacketAt time.Time
+	for _, buff := range r.GetAllBuffers() {
+		if buff == nil {
+			continue
+		}
+
+		at := buff.GetFirstPacketTime()
+		if firstPacketAt.IsZero() || (!at.IsZero() && at.Before(firstPacketAt)) {
+			firstPacketAt = at
+		}
+	}
+	return r.createdAt, firstPacketAt
 }
 
 func (r *ReceiverBase) GetAudioLevel() (float64, bool) {

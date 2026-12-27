@@ -183,6 +183,7 @@ var (
 // -------------------------------------------------------------------
 
 type DownTrackState struct {
+	SubscriberID                  livekit.ParticipantID
 	RTPStats                      *rtpstats.RTPStatsSender
 	DeltaStatsSenderSnapshotId    uint32
 	RTPStatsRTX                   *rtpstats.RTPStatsSender
@@ -193,6 +194,7 @@ type DownTrackState struct {
 }
 
 func (d DownTrackState) MarshalLogObject(e zapcore.ObjectEncoder) error {
+	e.AddString("SubscriberID", string(d.SubscriberID))
 	e.AddObject("RTPStats", d.RTPStats)
 	e.AddUint32("DeltaStatsSenderSnapshotId", d.DeltaStatsSenderSnapshotId)
 	e.AddObject("RTPStatsRTX", d.RTPStatsRTX)
@@ -201,6 +203,11 @@ func (d DownTrackState) MarshalLogObject(e zapcore.ObjectEncoder) error {
 	e.AddObject("PlayoutDelayControllerState", d.PlayoutDelayControllerState)
 	e.AddObject("FECState", d.FECState)
 	return nil
+}
+
+// statsAheadOfForwarder is true when a seed would make the forwarder restart below the sent sequence numbers.
+func (d DownTrackState) statsAheadOfForwarder() bool {
+	return d.RTPStats != nil && d.RTPStats.ExtHighestSequenceNumber() > d.ForwarderState.GetRtpMunger().GetExtLastSequenceNumber()
 }
 
 // -------------------------------------------------------------------
@@ -331,7 +338,6 @@ type DownTrack struct {
 	bindAndConnectedOnce atomic.Bool
 	writable             atomic.Bool
 	writableAt           atomic.Time
-	writeStopped         atomic.Bool
 	isReceiverReady      bool
 
 	rtpStats                   *rtpstats.RTPStatsSender
@@ -421,6 +427,7 @@ func NewDownTrack(params DownTrackParams) (*DownTrack, error) {
 		mdCacheSize, mdCacheSizeRTX = 8192, 1024
 	}
 	d.rtpStats = rtpstats.NewRTPStatsSender(rtpstats.RTPStatsParams{}, mdCacheSize)
+	d.rtpStats.OnStart(d.handleStreamStart)
 	// clock rate will be set on bind or codec change with matching codec's clock rate
 	d.rtpStats.SetLogger(d.params.Logger.WithValues("stream", "primary"))
 	d.deltaStatsSenderSnapshotId = d.rtpStats.NewSenderSnapshotId()
@@ -588,14 +595,14 @@ func (d *DownTrack) Bind(t webrtc.TrackLocalContext) (webrtc.RTPCodecParameters,
 
 		d.bindFEC(t)
 		d.writeStream = t.WriteStream()
-		if rr := d.params.BufferFactory.GetOrNew(packetio.RTCPBufferPacket, d.ssrc).(*buffer.RTCPReader); rr != nil {
+		if rr, ok := d.params.BufferFactory.GetOrNew(packetio.RTCPBufferPacket, d.ssrc).(*buffer.RTCPReader); ok && rr != nil {
 			rr.OnPacket(func(pkt []byte) {
 				d.handleRTCP(pkt)
 			})
 			d.rtcpReader = rr
 		}
 		if d.ssrcRTX != 0 {
-			if rr := d.params.BufferFactory.GetOrNew(packetio.RTCPBufferPacket, d.ssrcRTX).(*buffer.RTCPReader); rr != nil {
+			if rr, ok := d.params.BufferFactory.GetOrNew(packetio.RTCPBufferPacket, d.ssrcRTX).(*buffer.RTCPReader); ok && rr != nil {
 				rr.OnPacket(func(pkt []byte) {
 					d.handleRTCPRTX(pkt)
 				})
@@ -1242,11 +1249,8 @@ func (d *DownTrack) WriteRTP(extPkt *buffer.ExtPacket, layer int32) int32 {
 		)
 	}
 
-	if tp.isSwitching || tp.isStarting || tp.isResuming {
-		d.setFECMeasurementLayer()
-	}
-
 	if tp.isSwitching {
+		d.setFECMeasurementLayer()
 		d.postMaxLayerNotifierEvent("switching")
 		// the current layer moved on the packet path, so the layer lock may have changed
 		d.postKeyFrameRequestEvent()
@@ -1258,30 +1262,6 @@ func (d *DownTrack) WriteRTP(extPkt *buffer.ExtPacket, layer int32) int32 {
 		}
 	}
 
-	if tp.isStarting {
-		writableAt := d.writableAt.Load()
-		lastUnmutedAt := d.lastUnmutedAt.Load()
-		anchorTo := lastUnmutedAt
-		if !writableAt.IsZero() && !lastUnmutedAt.IsZero() {
-			if writableAt.After(lastUnmutedAt) {
-				anchorTo = writableAt
-			}
-			d.params.Listener.OnStreamStarted(time.Since(anchorTo))
-			if time.Since(anchorTo) > time.Second {
-				d.params.Logger.Debugw(
-					"stream start high latency",
-					"latency", time.Since(anchorTo),
-					"createdAt", time.Unix(0, d.createdAt),
-					"sinceCreate", time.Since(time.Unix(0, d.createdAt)),
-					"writableAt", writableAt,
-					"sinceWritable", time.Since(writableAt),
-					"lastUnmutedAt", lastUnmutedAt,
-					"sinceLastUnmute", time.Since(lastUnmutedAt),
-					"rtpStats", d.rtpStats,
-				)
-			}
-		}
-	}
 	return 1
 }
 
@@ -1646,6 +1626,7 @@ func (d *DownTrack) MaxLayer() buffer.VideoLayer {
 
 func (d *DownTrack) GetState() DownTrackState {
 	dts := DownTrackState{
+		SubscriberID:                  d.SubscriberID(),
 		RTPStats:                      d.rtpStats,
 		DeltaStatsSenderSnapshotId:    d.deltaStatsSenderSnapshotId,
 		RTPStatsRTX:                   d.rtpStatsRTX,
@@ -1657,16 +1638,34 @@ func (d *DownTrack) GetState() DownTrackState {
 	if d.playoutDelay != nil {
 		dts.PlayoutDelayControllerState = d.playoutDelay.GetState()
 	}
+	if dts.statsAheadOfForwarder() {
+		d.params.Logger.Warnw("sender stats ahead of forwarder state", nil, "state", dts)
+	}
 	return dts
 }
 
 func (d *DownTrack) SeedState(state DownTrackState) {
 	if d.writable.Load() {
+		if state.RTPStats != nil || state.ForwarderState != nil {
+			d.params.Logger.Warnw("not seeding writable downtrack", nil, "from", state.SubscriberID)
+		}
 		return
 	}
 
-	if state.RTPStats != nil || state.ForwarderState != nil {
-		d.params.Logger.Debugw("seeding downtrack state", "state", state)
+	if state.statsAheadOfForwarder() {
+		d.params.Logger.Warnw("seeding sender stats ahead of forwarder state", nil, "state", state)
+	} else if state.RTPStats != nil || state.ForwarderState != nil {
+		var extHighestSN uint64
+		if state.RTPStats != nil {
+			extHighestSN = state.RTPStats.ExtHighestSequenceNumber()
+		}
+		d.params.Logger.Infow(
+			"seeding downtrack state",
+			"from", state.SubscriberID,
+			"extHighestSN", extHighestSN,
+			"forwarderStarted", state.ForwarderState.GetStarted(),
+			"forwarderExtLastSN", state.ForwarderState.GetRtpMunger().GetExtLastSequenceNumber(),
+		)
 	}
 	if state.RTPStats != nil {
 		d.rtpStats.Seed(state.RTPStats)
@@ -1681,19 +1680,12 @@ func (d *DownTrack) SeedState(state DownTrackState) {
 
 		d.rtxSequenceNumber.Store(d.rtpStatsRTX.ExtHighestSequenceNumber())
 	}
+	// a migrating stream seeds only the forwarder, so the stats start again on this node
+	if state.ForwarderState.GetStarted() {
+		d.rtpStats.OnStart(nil)
+	}
 	d.forwarder.SeedState(state.ForwarderState)
 	d.seedFECState(state.FECState)
-}
-
-func (d *DownTrack) StopWriteAndGetState() DownTrackState {
-	d.params.Logger.Debugw("stopping write")
-	d.bindLock.Lock()
-	d.writable.Store(false)
-	d.writeStopped.Store(true)
-	d.closeFEC()
-	d.bindLock.Unlock()
-
-	return d.GetState()
 }
 
 func (d *DownTrack) UpTrackLayersChange() {
@@ -2792,10 +2784,50 @@ func (d *DownTrack) GetNackStats() (totalPackets uint32, totalRepeatedNACKs uint
 	return
 }
 
-func (d *DownTrack) onBindAndConnectedChange() {
-	if d.writeStopped.Load() {
+// handleStreamStart reports the wait for the first packet with payload, it runs in its own goroutine without the stats lock.
+func (d *DownTrack) handleStreamStart() {
+	writableAt := d.writableAt.Load()
+	lastUnmutedAt := d.lastUnmutedAt.Load()
+	if writableAt.IsZero() || lastUnmutedAt.IsZero() {
 		return
 	}
+
+	anchorTo := lastUnmutedAt
+	if writableAt.After(lastUnmutedAt) {
+		anchorTo = writableAt
+	}
+	latency := max(0, time.Since(anchorTo)-d.publisherIdle(anchorTo))
+	d.params.Listener.OnStreamStarted(latency)
+	if latency > time.Second {
+		d.params.Logger.Debugw(
+			"stream start high latency",
+			"latency", latency,
+			"createdAt", time.Unix(0, d.createdAt),
+			"sinceCreate", time.Since(time.Unix(0, d.createdAt)),
+			"writableAt", writableAt,
+			"sinceWritable", time.Since(writableAt),
+			"lastUnmutedAt", lastUnmutedAt,
+			"sinceLastUnmute", time.Since(lastUnmutedAt),
+			"rtpStats", d.rtpStats,
+		)
+	}
+}
+
+// publisherIdle returns how long after since the receiver was ready, but the publisher had sent nothing.
+// The first video packet can wait for a layer to resume, so video has no idle time.
+func (d *DownTrack) publisherIdle(since time.Time) time.Duration {
+	if d.kind != webrtc.RTPCodecTypeAudio {
+		return 0
+	}
+
+	idleFrom, firstPacketAt := d.Receiver().GetStartTimes()
+	if from := mono.FromTime(since); from.After(idleFrom) {
+		idleFrom = from
+	}
+	return max(0, firstPacketAt.Sub(idleFrom))
+}
+
+func (d *DownTrack) onBindAndConnectedChange() {
 	writable := d.connected.Load() && d.bindState.Load() == bindStateBound
 	if writable && !d.writable.Load() {
 		d.writableAt.Store(time.Now())

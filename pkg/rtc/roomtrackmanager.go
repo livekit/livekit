@@ -59,6 +59,9 @@ func NewRoomTrackManager(logger logger.Logger) *RoomTrackManager {
 }
 
 func (r *RoomTrackManager) AddTrack(track types.MediaTrack, publisherIdentity livekit.ParticipantIdentity, publisherID livekit.ParticipantID) {
+	if !track.IsOpen() {
+		return
+	}
 	trackID := track.ID()
 	r.lock.Lock()
 	infos, ok := r.tracks[trackID]
@@ -78,6 +81,11 @@ func (r *RoomTrackManager) AddTrack(track types.MediaTrack, publisherIdentity li
 	})
 	r.lock.Unlock()
 
+	// A close callback may have run before the insertion became visible.
+	if !track.IsOpen() {
+		r.RemoveTrack(track)
+		return
+	}
 	r.NotifyTrackChanged(trackID)
 }
 

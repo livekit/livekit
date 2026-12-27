@@ -17,6 +17,7 @@ package buffer
 import (
 	"container/list"
 
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/protocol/logger"
 )
 
@@ -669,6 +670,10 @@ insertFrame:
 		}
 	}
 
+	for f.fnReceived.Len() > limits.MaxFrameRateHistory {
+		f.fnReceived.Remove(f.fnReceived.Front())
+		f.baseFrame = f.fnReceived.Front().Value.(*frameInfo)
+	}
 	return f.calc()
 }
 

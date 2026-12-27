@@ -30,3 +30,15 @@ func ClientInfoWithoutAddress(c *livekit.ClientInfo) *livekit.ClientInfo {
 	clone.Address = ""
 	return clone
 }
+
+// EnumBound returns an exclusive bound for client-sent values of a protobuf
+// enum: 32 above the highest value that this server knows. Values below it can
+// come from newer clients and pass through; clients are not expected to be
+// further ahead.
+func EnumBound[T ~int32](names map[int32]string) T {
+	var highest int32
+	for v := range names {
+		highest = max(highest, v)
+	}
+	return T(highest + 32)
+}

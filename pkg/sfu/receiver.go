@@ -181,7 +181,7 @@ func (w *WebRTCReceiver) AddUpTrack(track TrackRemote, buff *buffer.Buffer) erro
 	if w.Kind() == webrtc.RTPCodecTypeVideo && w.videoLayerMode != livekit.VideoLayer_MULTIPLE_SPATIAL_LAYERS_PER_STREAM {
 		layer = buffer.GetSpatialLayerForRid(w.Mime(), track.RID(), w.ReceiverBase.TrackInfo())
 	}
-	if layer < 0 {
+	if layer < 0 || int(layer) >= len(w.upTracks) {
 		w.ReceiverBase.Logger().Warnw(
 			"invalid layer", nil,
 			"rid", track.RID(),

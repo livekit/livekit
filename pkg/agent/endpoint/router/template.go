@@ -19,6 +19,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/livekit/livekit-server/pkg/limits"
 )
 
 // kind is what one element of a template consumes. The convertor set is part
@@ -111,6 +113,9 @@ func (t *Template) Ambiguous() bool {
 // ParseTemplate parses a starlette path template. Custom convertors are
 // rejected: only the five built-ins may travel over the wire.
 func ParseTemplate(path string) (*Template, error) {
+	if len(path) > limits.MaxPathTemplateLength {
+		return nil, fmt.Errorf("path template exceeds %d bytes", limits.MaxPathTemplateLength)
+	}
 	if !strings.HasPrefix(path, "/") {
 		return nil, fmt.Errorf("path template must start with '/': %q", path)
 	}
@@ -135,6 +140,9 @@ func ParseTemplate(path string) (*Template, error) {
 		}
 		if _, dup := seen[name]; dup {
 			return nil, fmt.Errorf("duplicated param name %q in template %q", name, path)
+		}
+		if len(seen) >= limits.MaxPathTemplateParams {
+			return nil, fmt.Errorf("path template exceeds %d parameters", limits.MaxPathTemplateParams)
 		}
 		seen[name] = struct{}{}
 

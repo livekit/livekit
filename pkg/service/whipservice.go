@@ -15,6 +15,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -212,6 +213,55 @@ func (s *WHIPService) validateCreate(w http.ResponseWriter, r *http.Request) (*c
 	}, http.StatusOK, nil
 }
 
+// createSession selects the node of the room and starts the session on it. A node that finds that
+// another node holds the room answers routing.ErrRoomClaimed: retrying that node cannot help, so
+// the node of the room is selected again, as RedisRouter.CreateRoom does for a create.
+func (s *WHIPService) createSession(ctx context.Context, req *createRequest) (*rpc.WHIPCreateResponse, livekit.ConnectionID, int, error) {
+	for attempt := 1; ; attempt++ {
+		if err := s.roomAllocator.SelectRoomNode(ctx, req.RoomName, ""); err != nil {
+			if errors.Is(err, ErrRoomNotFound) {
+				return nil, "", http.StatusNotFound, err
+			}
+			return nil, "", http.StatusInternalServerError, err
+		}
+
+		rtcNode, err := s.router.GetNodeForRoom(ctx, req.RoomName)
+		if err != nil {
+			return nil, "", http.StatusInternalServerError, err
+		}
+
+		connID := livekit.ConnectionID(guid.New("CO_"))
+		starSession, err := req.ParticipantInit.ToStartSession(req.RoomName, connID)
+		if err != nil {
+			return nil, "", http.StatusInternalServerError, err
+		}
+
+		subscribedParticipantTracks := map[string]*rpc.WHIPCreateRequest_TrackList{}
+		for identity, trackNames := range req.SubscribedParticipantTrackNames {
+			subscribedParticipantTracks[identity] = &rpc.WHIPCreateRequest_TrackList{
+				TrackNames: trackNames,
+			}
+		}
+
+		res, err := s.client.Create(ctx, livekit.NodeID(rtcNode.Id), &rpc.WHIPCreateRequest{
+			OfferSdp:                    req.OfferSDP,
+			StartSession:                starSession,
+			SubscribedParticipantTracks: subscribedParticipantTracks,
+			FromIngress:                 req.FromIngress,
+		})
+		if err == nil {
+			return res, connID, http.StatusOK, nil
+		}
+		var pe psrpc.Error
+		if errors.As(err, &pe) && pe.Code() == psrpc.NotFound {
+			return nil, "", http.StatusNotFound, err
+		}
+		if !errors.Is(err, routing.ErrRoomClaimed) || attempt >= routing.CreateRoomNodeAttempts {
+			return nil, "", http.StatusServiceUnavailable, err
+		}
+	}
+}
+
 func (s *WHIPService) handleCreate(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("Content-type") != "application/sdp" {
 		s.handleError("Create", w, r, http.StatusBadRequest, fmt.Errorf("unsupported content-type: %s", r.Header.Get("Content-type")))
@@ -226,43 +276,8 @@ func (s *WHIPService) handleCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.roomAllocator.SelectRoomNode(r.Context(), req.RoomName, ""); err != nil {
-		s.handleError("Create", w, r, http.StatusInternalServerError, err)
-		return
-	}
-
-	rtcNode, err := s.router.GetNodeForRoom(r.Context(), req.RoomName)
+	res, connID, status, err := s.createSession(r.Context(), req)
 	if err != nil {
-		s.handleError("Create", w, r, http.StatusInternalServerError, err)
-		return
-	}
-
-	connID := livekit.ConnectionID(guid.New("CO_"))
-	starSession, err := req.ParticipantInit.ToStartSession(req.RoomName, connID)
-	if err != nil {
-		s.handleError("Create", w, r, http.StatusInternalServerError, err)
-		return
-	}
-
-	subscribedParticipantTracks := map[string]*rpc.WHIPCreateRequest_TrackList{}
-	for identity, trackNames := range req.SubscribedParticipantTrackNames {
-		subscribedParticipantTracks[identity] = &rpc.WHIPCreateRequest_TrackList{
-			TrackNames: trackNames,
-		}
-	}
-
-	res, err := s.client.Create(r.Context(), livekit.NodeID(rtcNode.Id), &rpc.WHIPCreateRequest{
-		OfferSdp:                    req.OfferSDP,
-		StartSession:                starSession,
-		SubscribedParticipantTracks: subscribedParticipantTracks,
-		FromIngress:                 req.FromIngress,
-	})
-	if err != nil {
-		status := http.StatusServiceUnavailable
-		var pe psrpc.Error
-		if errors.As(err, &pe) && pe.Code() == psrpc.NotFound {
-			status = http.StatusNotFound
-		}
 		s.handleError("Create", w, r, status, err)
 		return
 	}

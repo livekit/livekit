@@ -27,6 +27,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/frostbyte73/core"
 	"github.com/pion/dtls/v4/pkg/crypto/elliptic"
 	"github.com/pion/ice/v4"
 	"github.com/pion/interceptor"
@@ -43,6 +44,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/livekit/livekit-server/pkg/config"
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/livekit-server/pkg/rtc/transport"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
@@ -94,6 +96,8 @@ const (
 
 	dataChannelBufferSize             = 65535
 	lossyDataChannelMinBufferedAmount = 8 * 1024
+
+	answerGatheringWait = 200 * time.Millisecond
 )
 
 var (
@@ -101,6 +105,7 @@ var (
 	ErrIceRestartWithoutLocalSDP         = errors.New("ICE restart without local SDP settled")
 	ErrIceRestartOnClosedPeerConnection  = errors.New("ICE restart on closed peer connection")
 	ErrIceRestartAfterShutdown           = errors.New("ICE restart after ICE shutdown")
+	ErrPeerConnectionUseAfterShutdown    = errors.New("peer connection use after shutdown")
 	ErrNoTransceiver                     = errors.New("no transceiver")
 	ErrNoSender                          = errors.New("no sender")
 	ErrMidNotFound                       = errors.New("mid not found")
@@ -108,6 +113,7 @@ var (
 	ErrNoRemoteDescription               = errors.New("no remote description")
 	ErrNoLocalDescription                = errors.New("no local description")
 	ErrInvalidSDPFragment                = errors.New("invalid sdp fragment")
+	ErrRemoteDescriptionQueueFull        = errors.New("too many pending remote descriptions")
 	ErrNoBundleMid                       = errors.New("could not get bundle mid")
 	ErrMidMismatch                       = errors.New("media mid does not match bundle mid")
 	ErrICECredentialMismatch             = errors.New("ice credential mismatch")
@@ -125,6 +131,7 @@ const (
 	signalRemoteDescriptionReceived
 	signalICERestart
 	signalShutdownICE
+	signalNegotiationTimeout
 )
 
 func (s signal) String() string {
@@ -143,6 +150,8 @@ func (s signal) String() string {
 		return "ICE_RESTART"
 	case signalShutdownICE:
 		return "SHUTDOWN_ICE"
+	case signalNegotiationTimeout:
+		return "NEGOTIATION_TIMEOUT"
 	default:
 		return fmt.Sprintf("%d", int(s))
 	}
@@ -273,7 +282,7 @@ type PCTransport struct {
 	canReuseTransceiver      bool
 
 	preferTCP atomic.Bool
-	isClosed  atomic.Bool
+	closed    core.Fuse
 
 	// used to check for offer/answer pairing,
 	// i. e. every offer should have an answer before another offer can be sent
@@ -283,10 +292,16 @@ type PCTransport struct {
 	remoteOfferId atomic.Uint32
 	localAnswerId atomic.Uint32
 
-	eventsQueue *utils.TypedOpsQueue[event]
+	eventsQueue               *utils.TypedOpsQueue[event]
+	oneShotMu                 sync.Mutex
+	pendingRemoteDescriptions atomic.Int32
+	remoteICECandidateCount   atomic.Int64
+	numDataChannels           int // protected by lock
+	limitFailed               atomic.Bool
 
 	connectionDetails      *types.ICEConnectionDetails
 	selectedPair           atomic.Pointer[webrtc.ICECandidatePair]
+	nominationFollower     *nominationFollower
 	mayFailedICEStats      []iceCandidatePairStats
 	mayFailedICEStatsTimer *time.Timer
 
@@ -302,7 +317,8 @@ type PCTransport struct {
 	restartAfterGathering     bool
 	restartAtNextOffer        bool
 	negotiationState          transport.NegotiationState
-	negotiateCounter          atomic.Int32
+	negotiateCounter          uint64
+	signalStateCheckTimerMu   sync.Mutex
 	signalStateCheckTimer     *time.Timer
 	currentOfferIceCredential string // ice user:pwd, for publish side ice restart checking
 	// parsed form kept so that a remote description is parsed once per negotiation
@@ -340,10 +356,17 @@ type TransportParams struct {
 	EnableDataTracks bool
 	EnableWarp       bool
 	EnableDTLSPQC    bool
+
+	// kill switch for following a nomination away from an idle selected pair
+	DisableNominationFollower bool
+
+	// Shared by the publisher and subscriber transports of one participant.
+	bufferFactoryOverflowOnce *sync.Once
 }
 
 func newPeerConnection(
 	params TransportParams,
+	nominationFollower *nominationFollower,
 	onBandwidthEstimator func(estimator cc.BandwidthEstimator),
 ) (*webrtc.PeerConnection, *webrtc.MediaEngine, *sfuinterceptor.RTXInfoExtractorFactory, error) {
 	directionConfig := params.DirectionConfig
@@ -522,6 +545,9 @@ func newPeerConnection(
 		// resulting peer reflexive pair behind the still writable pair to the previous node, keeps that
 		// pair and sends the DTLS handshake to the previous node.
 		se.SetLite(params.Migration)
+		if !params.Migration && !params.DisableNominationFollower {
+			se.SetICEBindingRequestHandler(nominationFollower.handleBindingRequest)
+		}
 	}
 	if len(params.SimTracks) > 0 {
 		f, err := sfuinterceptor.NewUnhandleSimulcastInterceptorFactory(sfuinterceptor.UnhandleSimulcastTracks(params.Logger, params.SimTracks))
@@ -590,6 +616,9 @@ func newPeerConnection(
 func NewPCTransport(params TransportParams) (*PCTransport, error) {
 	if params.Logger == nil {
 		params.Logger = logger.GetLogger()
+	}
+	if params.bufferFactoryOverflowOnce == nil {
+		params.bufferFactoryOverflowOnce = &sync.Once{}
 	}
 	t := &PCTransport{
 		params:             params,
@@ -662,6 +691,12 @@ func NewPCTransport(params TransportParams) (*PCTransport, error) {
 		}
 	}
 
+	if params.Config.BufferFactory != nil {
+		// Factory callbacks run asynchronously once per owner, outside the
+		// factory lock and Pion callbacks, so cleanup can re-enter either.
+		params.Config.BufferFactory.OnOverflow(t.onBufferFactoryOverflow)
+	}
+
 	t.eventsQueue.Start()
 
 	return t, nil
@@ -669,7 +704,8 @@ func NewPCTransport(params TransportParams) (*PCTransport, error) {
 
 func (t *PCTransport) createPeerConnection() (cc.BandwidthEstimator, error) {
 	var bwe cc.BandwidthEstimator
-	pc, me, rtxInfoExtractorFactory, err := newPeerConnection(t.params, func(estimator cc.BandwidthEstimator) {
+	t.nominationFollower = newNominationFollower(t.params.Logger)
+	pc, me, rtxInfoExtractorFactory, err := newPeerConnection(t.params, t.nominationFollower, func(estimator cc.BandwidthEstimator) {
 		bwe = estimator
 	})
 	if err != nil {
@@ -695,6 +731,7 @@ func (t *PCTransport) createPeerConnection() (cc.BandwidthEstimator, error) {
 	t.iceTransport.OnSelectedCandidatePairChange(func(pair *webrtc.ICECandidatePair) {
 		t.params.Logger.Debugw("selected ICE candidate pair changed", "pair", wrappedICECandidatePairLogger{pair})
 		t.connectionDetails.SetSelectedPair(pair)
+		t.nominationFollower.setSelectedPair(pair)
 		existingPair := t.selectedPair.Load()
 		if existingPair != nil {
 			t.params.Logger.Infow(
@@ -937,6 +974,24 @@ func (t *PCTransport) onPeerConnectionStateChange(state webrtc.PeerConnectionSta
 }
 
 func (t *PCTransport) onDataChannel(dc *webrtc.DataChannel) {
+	t.lock.Lock()
+	if t.numDataChannels >= limits.MaxRemoteDataChannels {
+		t.lock.Unlock()
+		_ = dc.Close()
+		t.failOnLimit("data channel count limit exceeded")
+		return
+	}
+	t.numDataChannels++
+	t.lock.Unlock()
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			t.lock.Lock()
+			t.numDataChannels--
+			t.lock.Unlock()
+		})
+	}
+	dc.OnClose(release)
 	dc.OnOpen(func() {
 		t.params.Logger.Infow("data channel open", zap.Inline(dataChannelLogObject{dc}))
 		var kind livekit.DataPacket_Kind
@@ -1000,10 +1055,21 @@ func (t *PCTransport) onDataChannel(dc *webrtc.DataChannel) {
 
 		if !isHandled {
 			rawDC.Close()
+			release()
 			return
 		}
 
 		go func() {
+			defer release()
+			defer func() {
+				if isUnlabeled {
+					t.lock.Lock()
+					t.unlabeledDataChannels = slices.DeleteFunc(t.unlabeledDataChannels, func(writer *datachannel.DataChannelWriter[*webrtc.DataChannel]) bool {
+						return writer.BufferedAmountGetter() == dc
+					})
+					t.lock.Unlock()
+				}
+			}()
 			defer rawDC.Close()
 			buffer := make([]byte, dataChannelBufferSize)
 			for {
@@ -1059,6 +1125,9 @@ func (t *PCTransport) SetPreferTCP(preferTCP bool) {
 }
 
 func (t *PCTransport) AddICECandidate(candidate webrtc.ICECandidateInit) {
+	if t.admitRemoteICECandidates(1) == 0 {
+		return
+	}
 	t.postEvent(event{
 		signal: signalRemoteICECandidate,
 		data:   &candidate,
@@ -1284,7 +1353,7 @@ func (t *PCTransport) GetRTPReceiver(mid string) *webrtc.RTPReceiver {
 }
 
 func (t *PCTransport) getNumUnmatchedTransceivers() (uint32, uint32) {
-	if t.isClosed.Load() || t.pc.ConnectionState() == webrtc.PeerConnectionStateClosed {
+	if t.closed.IsBroken() || t.pc.ConnectionState() == webrtc.PeerConnectionStateClosed {
 		return 0, 0
 	}
 
@@ -1611,12 +1680,17 @@ func (t *PCTransport) sendDataMessage(dc *datachannel.DataChannelWriter[*webrtc.
 	if t.params.DatachannelSlowThreshold == 0 && t.params.DataChannelMaxBufferedAmount > 0 && dc.BufferedAmountGetter().BufferedAmount() > t.params.DataChannelMaxBufferedAmount {
 		return ErrDataChannelBufferFull
 	}
-	_, err := dc.Write(data)
+	_, err := dc.WriteWithBufferLimit(data, limits.MaxDataChannelBufferedAmount)
+	if errors.Is(err, datachannel.ErrDataChannelBufferFull) {
+		// fail the connection instead of silently dropping reliable data
+		t.failOnLimit("data channel send buffer limit exceeded")
+		return ErrDataChannelBufferFull
+	}
 	return err
 }
 
 func (t *PCTransport) Close() {
-	if t.isClosed.Swap(true) {
+	if !t.closed.Break() {
 		return
 	}
 
@@ -1683,8 +1757,18 @@ func (t *PCTransport) clearConnTimer() {
 }
 
 func (t *PCTransport) HandleRemoteDescription(sd webrtc.SessionDescription, remoteId uint32) error {
+	if len(sd.SDP) > limits.MaxRemoteSDPSize {
+		return ErrRemoteDescriptionLimit
+	}
 	parsed, parseErr := sd.Unmarshal()
+	if parseErr == nil {
+		if err := validateRemoteSDP(parsed); err != nil {
+			return err
+		}
+	}
 	if t.params.UseOneShotSignallingMode {
+		t.oneShotMu.Lock()
+		defer t.oneShotMu.Unlock()
 		if sd.Type == webrtc.SDPTypeOffer {
 			remoteOfferId := t.remoteOfferId.Load()
 			if remoteOfferId != 0 && remoteOfferId != t.localAnswerId.Load() {
@@ -1751,6 +1835,10 @@ func (t *PCTransport) HandleRemoteDescription(sd webrtc.SessionDescription, remo
 		return nil
 	}
 
+	if t.pendingRemoteDescriptions.Inc() > limits.MaxPendingRemoteDescriptions {
+		t.pendingRemoteDescriptions.Dec()
+		return ErrRemoteDescriptionQueueFull
+	}
 	t.postEvent(event{
 		signal: signalRemoteDescriptionReceived,
 		data: remoteDescriptionData{
@@ -1764,6 +1852,8 @@ func (t *PCTransport) HandleRemoteDescription(sd webrtc.SessionDescription, remo
 }
 
 func (t *PCTransport) GetAnswer() (webrtc.SessionDescription, uint32, error) {
+	t.oneShotMu.Lock()
+	defer t.oneShotMu.Unlock()
 	if !t.params.UseOneShotSignallingMode {
 		return webrtc.SessionDescription{}, 0, ErrNotSynchronousLocalCandidatesMode
 	}
@@ -1783,7 +1873,14 @@ func (t *PCTransport) GetAnswer() (webrtc.SessionDescription, uint32, error) {
 	}
 
 	// wait for gathering to complete to include all candidates in the answer
-	<-webrtc.GatheringCompletePromise(t.pc)
+	select {
+	case <-t.closed.Watch():
+		return webrtc.SessionDescription{}, 0, ErrPeerConnectionUseAfterShutdown
+	case <-webrtc.GatheringCompletePromise(t.pc):
+	}
+	if t.closed.IsBroken() {
+		return webrtc.SessionDescription{}, 0, ErrPeerConnectionUseAfterShutdown
+	}
 
 	cld := t.pc.CurrentLocalDescription()
 
@@ -1810,6 +1907,8 @@ func (t *PCTransport) GetAnswer() (webrtc.SessionDescription, uint32, error) {
 }
 
 func (t *PCTransport) GetICESessionUfrag() (string, error) {
+	t.oneShotMu.Lock()
+	defer t.oneShotMu.Unlock()
 	cld := t.pc.CurrentLocalDescription()
 	if cld == nil {
 		return "", ErrNoLocalDescription
@@ -1834,13 +1933,25 @@ func (t *PCTransport) HandleICETrickleSDPFragment(sdpFragment string) error {
 		return ErrNotSynchronousLocalCandidatesMode
 	}
 
+	if len(sdpFragment) > limits.MaxRemoteSDPSize {
+		return ErrInvalidSDPFragment
+	}
+
+	t.oneShotMu.Lock()
+	defer t.oneShotMu.Unlock()
+
 	parsedFragment := &lksdp.SDPFragment{}
 	if err := parsedFragment.Unmarshal(sdpFragment); err != nil {
 		t.params.Logger.Warnw("could not parse SDP fragment", err, "sdpFragment", sdpFragment)
 		return ErrInvalidSDPFragment
 	}
 
-	crd := t.pc.CurrentRemoteDescription()
+	if err := validateICEFragment(parsedFragment); err != nil {
+		return err
+	}
+
+	// Unmarshal must not replace Pion's cached parse while it is in use.
+	crd := t.CurrentRemoteDescription()
 	if crd == nil {
 		t.params.Logger.Warnw("no remote description", nil)
 		return ErrNoRemoteDescription
@@ -1898,7 +2009,8 @@ func (t *PCTransport) HandleICETrickleSDPFragment(sdpFragment string) error {
 	}
 
 	// add candidates from media description
-	for _, ic := range parsedFragment.Candidates() {
+	candidates := parsedFragment.Candidates()
+	for _, ic := range candidates[:t.admitRemoteICECandidates(len(candidates))] {
 		c, err := ice.UnmarshalCandidate(ic)
 		if err == nil {
 			t.connectionDetails.AddRemoteICECandidate(c, false, false, false)
@@ -1922,13 +2034,25 @@ func (t *PCTransport) HandleICERestartSDPFragment(sdpFragment string) (string, e
 		return "", ErrNotSynchronousLocalCandidatesMode
 	}
 
+	if len(sdpFragment) > limits.MaxRemoteSDPSize {
+		return "", ErrInvalidSDPFragment
+	}
+
+	t.oneShotMu.Lock()
+	defer t.oneShotMu.Unlock()
+
 	parsedFragment := &lksdp.SDPFragment{}
 	if err := parsedFragment.Unmarshal(sdpFragment); err != nil {
 		t.params.Logger.Warnw("could not parse SDP fragment", err, "sdpFragment", sdpFragment)
 		return "", ErrInvalidSDPFragment
 	}
 
-	crd := t.pc.CurrentRemoteDescription()
+	if err := validateICEFragment(parsedFragment); err != nil {
+		return "", err
+	}
+
+	// Unmarshal must not replace Pion's cached parse while it is in use.
+	crd := t.CurrentRemoteDescription()
 	if crd == nil {
 		t.params.Logger.Warnw("no remote description", nil)
 		return "", ErrNoRemoteDescription
@@ -1940,9 +2064,20 @@ func (t *PCTransport) HandleICERestartSDPFragment(sdpFragment string) (string, e
 		return "", err
 	}
 
+	// The protocol helper patches candidates into one media section and replaces
+	// credentials in place, so the patched description grows by about one fragment.
+	if len(crd.SDP)+len(sdpFragment) > limits.MaxRemoteSDPSize {
+		return "", ErrRemoteDescriptionLimit
+	}
 	if err := parsedFragment.PatchICECredentialAndCandidatesIntoSDP(parsedRemote); err != nil {
 		t.params.Logger.Warnw("could not patch SDP fragment into remote description", err, "offer", crd, "sdpFragment", sdpFragment)
 		return "", err
+	}
+
+	// Duplicate credential attributes can expand more than the estimate above.
+	// Check the exact size before Marshal allocates the serialized description.
+	if parsedRemote.MarshalSize() > limits.MaxRemoteSDPSize {
+		return "", ErrRemoteDescriptionLimit
 	}
 
 	bytes, err := parsedRemote.Marshal()
@@ -1962,6 +2097,7 @@ func (t *PCTransport) HandleICERestartSDPFragment(sdpFragment string) (string, e
 
 	// clear out connection details on ICE restart and re-populate
 	t.connectionDetails.Clear()
+	t.remoteICECandidateCount.Store(0)
 	for _, candidate := range parsedFragment.Candidates() {
 		c, err := ice.UnmarshalCandidate(candidate)
 		if err != nil {
@@ -1982,7 +2118,14 @@ func (t *PCTransport) HandleICERestartSDPFragment(sdpFragment string) (string, e
 	}
 
 	// wait for gathering to complete to include all candidates in the answer
-	<-webrtc.GatheringCompletePromise(t.pc)
+	select {
+	case <-t.closed.Watch():
+		return "", ErrPeerConnectionUseAfterShutdown
+	case <-webrtc.GatheringCompletePromise(t.pc):
+	}
+	if t.closed.IsBroken() {
+		return "", ErrPeerConnectionUseAfterShutdown
+	}
 
 	cld := t.pc.CurrentLocalDescription()
 
@@ -2038,7 +2181,7 @@ func (t *PCTransport) getOnNegotiationStateChanged() func(state transport.Negoti
 }
 
 func (t *PCTransport) Negotiate(force bool) {
-	if t.isClosed.Load() {
+	if t.closed.IsBroken() {
 		return
 	}
 
@@ -2417,14 +2560,17 @@ func (t *PCTransport) postEvent(e event) {
 		case signalSendOffer:
 			err = e.handleSendOffer(e)
 		case signalRemoteDescriptionReceived:
+			defer t.pendingRemoteDescriptions.Dec()
 			err = e.handleRemoteDescriptionReceived(e)
 		case signalICERestart:
 			err = e.handleICERestart(e)
 		case signalShutdownICE:
 			e.handleShutdownICE()
+		case signalNegotiationTimeout:
+			e.handleNegotiationTimeout(e.data.(uint64))
 		}
 		if err != nil {
-			if !e.isClosed.Load() {
+			if !e.closed.IsBroken() {
 				e.onNegotiationFailed(true, fmt.Sprintf("error handling event. err: %s, event: %s", err, e))
 			}
 		}
@@ -2471,6 +2617,7 @@ func (t *PCTransport) clearLocalDescriptionSent() {
 	t.cacheLocalCandidates = true
 	t.cachedLocalCandidates = nil
 	t.connectionDetails.Clear()
+	t.remoteICECandidateCount.Store(0)
 }
 
 func (t *PCTransport) handleLocalICECandidate(e event) error {
@@ -2622,25 +2769,51 @@ func (t *PCTransport) filterCandidatesParsed(
 }
 
 func (t *PCTransport) clearSignalStateCheckTimer() {
+	t.signalStateCheckTimerMu.Lock()
+	defer t.signalStateCheckTimerMu.Unlock()
+	t.clearSignalStateCheckTimerLocked()
+}
+
+func (t *PCTransport) clearSignalStateCheckTimerLocked() {
 	if t.signalStateCheckTimer != nil {
 		t.signalStateCheckTimer.Stop()
 		t.signalStateCheckTimer = nil
+		t.negotiateCounter++
 	}
 }
 
 func (t *PCTransport) setupSignalStateCheckTimer() {
-	t.clearSignalStateCheckTimer()
+	t.signalStateCheckTimerMu.Lock()
+	defer t.signalStateCheckTimerMu.Unlock()
+	t.clearSignalStateCheckTimerLocked()
 
-	negotiateVersion := t.negotiateCounter.Inc()
+	t.negotiateCounter++
+	version := t.negotiateCounter
 	t.signalStateCheckTimer = time.AfterFunc(negotiationFailedTimeout, func() {
-		t.clearSignalStateCheckTimer()
-
-		failed := t.negotiationState != transport.NegotiationStateNone
-
-		if t.negotiateCounter.Load() == negotiateVersion && failed && t.pc.ConnectionState() == webrtc.PeerConnectionStateConnected {
-			t.onNegotiationFailed(false, "negotiation timed out")
+		if t.closed.IsBroken() {
+			return
 		}
+		t.postEvent(event{signal: signalNegotiationTimeout, data: version})
 	})
+}
+
+func (t *PCTransport) handleNegotiationTimeout(version uint64) {
+	// An answer, close, or newer offer may have invalidated this timeout while queued.
+	t.signalStateCheckTimerMu.Lock()
+	if version != t.negotiateCounter {
+		t.signalStateCheckTimerMu.Unlock()
+		return
+	}
+	t.signalStateCheckTimer = nil
+	t.signalStateCheckTimerMu.Unlock()
+
+	if t.closed.IsBroken() {
+		return
+	}
+
+	if t.negotiationState != transport.NegotiationStateNone && t.pc.ConnectionState() == webrtc.PeerConnectionStateConnected {
+		t.onNegotiationFailed(false, "negotiation timed out")
+	}
 }
 
 func (t *PCTransport) adjustNumOutstandingMedia(transceiver *webrtc.RTPTransceiver) {
@@ -2897,14 +3070,29 @@ func (t *PCTransport) createAndSendAnswer() error {
 		return errors.Wrap(err, "create answer failed")
 	}
 
-	preferTCP := t.preferTCP.Load()
-	if t.isCandidateFilterActive(preferTCP) {
-		t.params.Logger.Debugw("local answer (unfiltered)", "sdp", answer.SDP)
-	}
-
 	if err = t.pc.SetLocalDescription(answer); err != nil {
 		prometheus.RecordServiceOperationError("answer", "local_description")
 		return errors.Wrap(err, "setting local description failed")
+	}
+
+	// await briefly for candidates; the rest trickle
+	timer := time.NewTimer(answerGatheringWait)
+	defer timer.Stop()
+	select {
+	case <-t.closed.Watch():
+		return nil
+	case <-webrtc.GatheringCompletePromise(t.pc):
+	case <-timer.C:
+	}
+	if t.closed.IsBroken() {
+		return nil
+	}
+
+	cld := t.pc.CurrentLocalDescription()
+
+	preferTCP := t.preferTCP.Load()
+	if t.isCandidateFilterActive(preferTCP) {
+		t.params.Logger.Debugw("local answer (unfiltered)", "sdp", cld.SDP)
 	}
 
 	//
@@ -2913,7 +3101,7 @@ func (t *PCTransport) createAndSendAnswer() error {
 	// Filtered answer is sent to remote so that remote does not
 	// see filtered candidates.
 	//
-	answer = t.filterCandidates(answer, preferTCP, true)
+	answer = t.filterCandidates(*cld, preferTCP, true)
 	if t.isCandidateFilterActive(preferTCP) {
 		t.params.Logger.Debugw("local answer (filtered)", "sdp", answer.SDP)
 	}
@@ -3149,6 +3337,31 @@ func (t *PCTransport) handleShutdownICE() {
 
 func (t *PCTransport) handleICERestart(_ event) error {
 	return t.doICERestart()
+}
+
+// admitRemoteICECandidates returns how many of n trickled remote candidates fit
+// under limits.MaxICECandidates. The caller ignores the rest.
+func (t *PCTransport) admitRemoteICECandidates(n int) int {
+	total := t.remoteICECandidateCount.Add(int64(n))
+	prev := total - int64(n)
+	if prev <= limits.MaxICECandidates && total > limits.MaxICECandidates {
+		t.params.Logger.Infow("ignoring remote ICE candidates over limit", "limit", limits.MaxICECandidates)
+	}
+	return int(min(max(limits.MaxICECandidates-prev, 0), int64(n)))
+}
+
+// failOnLimit fails the transport once when the remote peer goes over a limit.
+func (t *PCTransport) failOnLimit(reason string) {
+	if !t.limitFailed.Swap(true) {
+		go t.onNegotiationFailed(true, reason)
+	}
+}
+
+func (t *PCTransport) onBufferFactoryOverflow() {
+	t.params.bufferFactoryOverflowOnce.Do(func() {
+		t.params.Logger.Warnw("RTP/RTCP stream limit exceeded", nil)
+		t.params.Handler.OnNegotiationFailed()
+	})
 }
 
 func (t *PCTransport) onNegotiationFailed(warning bool, reason string) {

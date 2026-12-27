@@ -25,6 +25,7 @@ import (
 	"github.com/twitchtv/twirp"
 
 	"github.com/livekit/livekit-server/pkg/config"
+	"github.com/livekit/livekit-server/pkg/limits"
 	"github.com/livekit/livekit-server/pkg/routing"
 	"github.com/livekit/livekit-server/pkg/rtc"
 	"github.com/livekit/protocol/agent"
@@ -96,7 +97,13 @@ func (s *RoomService) CreateRoom(ctx context.Context, req *livekit.CreateRoomReq
 		return nil, twirp.InvalidArgumentError(ErrMetadataExceedsLimits.Error(), strconv.Itoa(int(s.limitConf.MaxMetadataSize)))
 	}
 
+	if !s.limitConf.CheckAgentDispatchCount(len(req.Agents)) {
+		return nil, twirp.InvalidArgumentError("agents", "too many agent dispatches")
+	}
 	for _, ad := range req.Agents {
+		if len(ad.AgentName) > limits.MaxIdentifierLength {
+			return nil, twirp.InvalidArgumentError("agent_name", "agent name exceeds limit")
+		}
 		if !s.limitConf.CheckMetadataSize(ad.Metadata) {
 			return nil, twirp.InvalidArgumentError(ErrMetadataExceedsLimits.Error(), strconv.Itoa(int(s.limitConf.MaxMetadataSize)))
 		}
@@ -108,6 +115,9 @@ func (s *RoomService) CreateRoom(ctx context.Context, req *livekit.CreateRoomReq
 		}
 		if err := agent.ValidateThreadID(ad.GetThreadId()); err != nil {
 			return nil, twirp.InvalidArgumentError("thread_id", err.Error())
+		}
+		if err := agent.ValidateThreadSessionChannel(ad.GetThreadSessionChannel()); err != nil {
+			return nil, twirp.InvalidArgumentError("thread_session_channel", err.Error())
 		}
 	}
 
@@ -173,9 +183,6 @@ func (s *RoomService) DeleteRoom(ctx context.Context, req *livekit.DeleteRoomReq
 		return nil, err
 	}
 
-	if os, ok := s.roomStore.(OSSServiceStore); ok {
-		err = os.DeleteRoom(ctx, livekit.RoomName(req.Room))
-	}
 	res := &livekit.DeleteRoomResponse{}
 	RecordResponse(ctx, room)
 	return res, err

@@ -281,3 +281,59 @@ func TestIngressAPIWithoutStore(t *testing.T) {
 		require.ErrorIs(t, err, service.ErrIngressNotConnected)
 	})
 }
+
+func TestIngressMalformedURLDoesNotExposeCredentials(t *testing.T) {
+	svc := service.NewIngressServiceWithIngressLauncher(&config.IngressConfig{}, config.LimitConfig{}, "node", nil, nil, &servicefakes.FakeIngressStore{}, nil, nil, nil)
+	ctx := service.WithGrants(context.Background(), &auth.ClaimGrants{Video: &auth.VideoGrant{IngressAdmin: true}}, "")
+	_, err := svc.CreateIngressWithUrl(ctx, "", &livekit.CreateIngressRequest{InputType: livekit.IngressInput_URL_INPUT, Url: "https://fake-user:fake-pass@example.invalid/%zz"})
+	require.ErrorContains(t, err, "invalid source URL")
+	require.NotContains(t, err.Error(), "fake-user")
+	require.NotContains(t, err.Error(), "fake-pass")
+}
+
+func TestCreateIngressRepeatedRequestID(t *testing.T) {
+	newService := func() (*service.IngressService, *servicefakes.FakeIngressLauncher) {
+		launcher := &servicefakes.FakeIngressLauncher{}
+		launcher.LaunchPullIngressCalls(func(_ context.Context, info *livekit.IngressInfo) (*livekit.IngressInfo, error) {
+			return info, nil
+		})
+		svc := service.NewIngressServiceWithIngressLauncher(
+			&config.IngressConfig{}, config.LimitConfig{}, "nodeID", nil, nil,
+			&servicefakes.FakeIngressStore{}, &servicefakes.FakeIOClient{}, &telemetryfakes.FakeTelemetryService{}, launcher,
+		)
+		return svc, launcher
+	}
+
+	ctx := service.WithRequestID(
+		service.WithGrants(context.Background(), &auth.ClaimGrants{Video: &auth.VideoGrant{IngressAdmin: true}}, ""),
+		"req_repeated",
+	)
+
+	createTwice := func(t *testing.T, urlStr string, req *livekit.CreateIngressRequest) (string, string) {
+		svc, _ := newService()
+		first, err := svc.CreateIngressWithUrl(ctx, urlStr, req)
+		require.NoError(t, err)
+		second, err := svc.CreateIngressWithUrl(ctx, urlStr, req)
+		require.NoError(t, err)
+		return first.IngressId, second.IngressId
+	}
+
+	t.Run("url pull gets a new ingress per create", func(t *testing.T) {
+		a, b := createTwice(t, "", &livekit.CreateIngressRequest{
+			InputType:           livekit.IngressInput_URL_INPUT,
+			Url:                 "https://example.invalid/stream.m3u8",
+			RoomName:            "room",
+			ParticipantIdentity: "ingress",
+		})
+		require.NotEqual(t, a, b, "URL pull creates with one request ID must not share an ingress ID")
+	})
+
+	t.Run("rtmp retry keeps the same ingress", func(t *testing.T) {
+		a, b := createTwice(t, "rtmp://example.invalid/live", &livekit.CreateIngressRequest{
+			InputType:           livekit.IngressInput_RTMP_INPUT,
+			RoomName:            "room",
+			ParticipantIdentity: "ingress",
+		})
+		require.Equal(t, a, b, "RTMP creates with one request ID must resolve to one ingress ID")
+	})
+}

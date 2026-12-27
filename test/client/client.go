@@ -69,6 +69,9 @@ type RTCClient struct {
 	enableFlexFEC           bool
 	subscriberRTPFilter     func(pkt *rtp.Packet) bool
 	transportReady          chan struct{}
+
+	datachannelMaxReceiverBufferSize int
+
 	// sid => track
 	localTracks        map[string]webrtc.TrackLocal
 	trackSenders       map[string]*webrtc.RTPSender
@@ -115,17 +118,14 @@ type RTCClient struct {
 	pendingPublishedDataTracks map[uint16]*livekit.DataTrackInfo
 	pendingDataTrackWriters    []TrackWriter
 	subscribedDataTracks       map[livekit.ParticipantID]map[uint16]*DataTrackRemote
+	dataTrackDemands           map[uint16]bool
 }
 
 var (
 	// minimal settings only with stun server
-	rtcConf = webrtc.Configuration{
-		ICEServers: []webrtc.ICEServer{
-			{
-				URLs: []string{"stun:stun.l.google.com:19302"},
-			},
-		},
-	}
+	// Integration peers run locally; they must not contact public STUN servers.
+	rtcConf = webrtc.Configuration{}
+
 	extMimeMapping = map[string]string{
 		".ivf":  mime.MimeTypeVP8.String(),
 		".h264": mime.MimeTypeH264.String(),
@@ -152,6 +152,8 @@ type Options struct {
 	// Used to simulate loss. The packet aliases the receive buffer, so clone
 	// anything that is kept.
 	SubscriberRTPFilter func(pkt *rtp.Packet) bool
+	// Zero keeps the normal SCTP receive window; slow-reader tests can reduce it.
+	DatachannelMaxReceiverBufferSize int
 }
 
 func NewWebSocketConn(host, token string, opts *Options) (*websocket.Conn, error) {
@@ -251,6 +253,7 @@ func NewRTCClient(conn *websocket.Conn, useSinglePeerConnection bool, opts *Opti
 		bytesReceived:              make(map[livekit.ParticipantID]uint64),
 		pendingPublishedDataTracks: make(map[uint16]*livekit.DataTrackInfo),
 		subscribedDataTracks:       make(map[livekit.ParticipantID]map[uint16]*DataTrackRemote),
+		dataTrackDemands:           make(map[uint16]bool),
 		transportReady:             make(chan struct{}),
 	}
 	c.nextDataTrackHandle.Store(uint32(rand.IntN(8192)))
@@ -289,6 +292,7 @@ func NewRTCClient(conn *websocket.Conn, useSinglePeerConnection bool, opts *Opti
 		c.forceRelay = opts.ForceRelay
 		c.enableFlexFEC = opts.EnableFlexFEC
 		c.subscriberRTPFilter = opts.SubscriberRTPFilter
+		c.datachannelMaxReceiverBufferSize = opts.DatachannelMaxReceiverBufferSize
 	}
 
 	return c, nil
@@ -340,7 +344,7 @@ func (c *RTCClient) createTransport(rtcconf webrtc.Configuration) error {
 		IsOfferer:                        true,
 		IsSendSide:                       true,
 		Handler:                          publisherHandler,
-		DatachannelMaxReceiverBufferSize: 1500,
+		DatachannelMaxReceiverBufferSize: c.datachannelMaxReceiverBufferSize,
 		DatachannelSlowThreshold:         1024 * 1024 * 1024,
 		FireOnTrackBySdp:                 true,
 		EnableDataTracks:                 true,
@@ -428,7 +432,7 @@ func (c *RTCClient) createTransport(rtcconf webrtc.Configuration) error {
 			EnabledPublishCodecs:             c.enabledCodecs,
 			EnabledSubscribeCodecs:           c.enabledCodecs,
 			Handler:                          subscriberHandler,
-			DatachannelMaxReceiverBufferSize: 1500,
+			DatachannelMaxReceiverBufferSize: c.datachannelMaxReceiverBufferSize,
 			DatachannelSlowThreshold:         1024 * 1024 * 1024,
 			FireOnTrackBySdp:                 true,
 			EnableDataTracks:                 true,
@@ -737,6 +741,17 @@ func (c *RTCClient) handleSignalResponse(res *livekit.SignalResponse) error {
 			}
 		}
 		c.lock.Unlock()
+
+	case *livekit.SignalResponse_DataTrackDemandUpdate:
+		logger.Infow(
+			"received data track demand update",
+			"participant", c.localParticipant.Identity,
+			"trackHandle", msg.DataTrackDemandUpdate.PubHandle,
+			"hasSubscribers", msg.DataTrackDemandUpdate.HasSubscribers,
+		)
+		c.lock.Lock()
+		c.dataTrackDemands[uint16(msg.DataTrackDemandUpdate.PubHandle)] = msg.DataTrackDemandUpdate.HasSubscribers
+		c.lock.Unlock()
 	}
 	return nil
 }
@@ -815,6 +830,12 @@ func (c *RTCClient) SubscribedDataTracks() map[livekit.ParticipantID]map[uint16]
 		maps.Copy(tracks[publisherID], sts)
 	}
 	return tracks
+}
+
+func (c *RTCClient) DataTrackDemands() map[uint16]bool {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	return maps.Clone(c.dataTrackDemands)
 }
 
 func (c *RTCClient) RemoteParticipants() []*livekit.ParticipantInfo {

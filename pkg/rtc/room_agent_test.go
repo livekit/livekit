@@ -72,6 +72,7 @@ func newRoomWithAgentClient(t *testing.T, internal *livekit.RoomInternal, client
 		internal,
 		WebRTCConfig{},
 		config.RoomConfig{EmptyTimeout: 5 * 60, DepartureTimeout: 1},
+		config.LimitConfig{},
 		&sfu.AudioConfig{},
 		&livekit.ServerInfo{NodeId: "testnode"},
 		telemetry.NewTelemetryService(nil, &telemetryfakes.FakeAnalyticsService{}),
@@ -86,16 +87,18 @@ func TestAgentDispatchThreadID(t *testing.T) {
 		threadID := guid.New(guid.AgentThreadPrefix)
 		client := &recordingAgentClient{}
 		rm := newRoomWithAgentClient(t, &livekit.RoomInternal{
-			AgentDispatches: []*livekit.RoomAgentDispatch{{AgentName: "front-desk", ThreadId: threadID}},
+			AgentDispatches: []*livekit.RoomAgentDispatch{{AgentName: "front-desk", ThreadId: threadID, ThreadSessionChannel: livekit.ThreadSessionChannel_TSC_PHONE}},
 		}, client)
 
 		dispatches, err := rm.GetAgentDispatches("")
 		require.NoError(t, err)
 		require.Len(t, dispatches, 1)
 		require.Equal(t, threadID, dispatches[0].ThreadId)
+		require.Equal(t, livekit.ThreadSessionChannel_TSC_PHONE, dispatches[0].ThreadSessionChannel)
 
 		require.Eventually(t, func() bool { return client.requestFor("front-desk") != nil }, time.Second, 10*time.Millisecond)
 		require.Equal(t, threadID, client.requestFor("front-desk").ThreadId)
+		require.Equal(t, livekit.ThreadSessionChannel_TSC_PHONE, client.requestFor("front-desk").ThreadSessionChannel)
 	})
 
 	t.Run("an added dispatch launches its job on the dispatch's thread", func(t *testing.T) {
@@ -103,10 +106,11 @@ func TestAgentDispatchThreadID(t *testing.T) {
 		client := &recordingAgentClient{}
 		rm := newRoomWithAgentClient(t, nil, client)
 
-		_, err := rm.AddAgentDispatch(&livekit.AgentDispatch{Id: "AD_added", AgentName: "back-office", ThreadId: threadID})
+		_, err := rm.AddAgentDispatch(&livekit.AgentDispatch{Id: "AD_added", AgentName: "back-office", ThreadId: threadID, ThreadSessionChannel: livekit.ThreadSessionChannel_TSC_EMAIL})
 		require.NoError(t, err)
 
 		require.Eventually(t, func() bool { return client.requestFor("back-office") != nil }, time.Second, 10*time.Millisecond)
 		require.Equal(t, threadID, client.requestFor("back-office").ThreadId)
+		require.Equal(t, livekit.ThreadSessionChannel_TSC_EMAIL, client.requestFor("back-office").ThreadSessionChannel)
 	})
 }

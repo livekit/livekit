@@ -19,11 +19,13 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/livekit/protocol/livekit"
 
 	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/routing/routingfakes"
+	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/rtc/types/typesfakes"
 )
 
@@ -35,6 +37,7 @@ func newParticipantWithDataBlob(t *testing.T, enabled bool, maxKeyLength int, ma
 		MaxDataBlobKeyLength: maxKeyLength,
 		MaxDataBlobSize:      maxSize,
 	}
+	p.SetPermission(&livekit.ParticipantPermission{CanUpdateMetadata: true})
 	return p
 }
 
@@ -401,4 +404,38 @@ func TestProcessGetDataBlobRequest(t *testing.T) {
 		require.Equal(t, uint32(42), response.GetDataBlobResponse.RequestId)
 		require.Equal(t, blob, response.GetDataBlobResponse.Blob)
 	})
+}
+
+func TestDataBlobRequiresUpdateOwnMetadata(t *testing.T) {
+	p := newParticipantWithDataBlob(t, true, 256, 32)
+	defer p.Close(false, types.ParticipantCloseReasonNone, false)
+	p.SetPermission(&livekit.ParticipantPermission{CanUpdateMetadata: false})
+	sink := p.params.Sink.(*routingfakes.FakeMessageSink)
+	before := sink.WriteMessageCallCount()
+	p.HandleStoreDataBlobRequest(&livekit.StoreDataBlobRequest{Blob: &livekit.DataBlob{Key: genericKey("key"), Contents: []byte("data")}})
+	require.Equal(t, livekit.RequestResponse_NOT_ALLOWED, lastRequestResponse(t, sink, before).Reason)
+	require.Nil(t, p.GetDataBlob(genericKey("key")))
+}
+
+func TestDataBlobUnknownFields(t *testing.T) {
+	p := newParticipantWithDataBlob(t, true, 256, 32)
+	defer p.Close(false, types.ParticipantCloseReasonNone, false)
+	unknown := protowire.AppendBytes(protowire.AppendTag(nil, 100, protowire.BytesType), make([]byte, 64*1024))
+	blob := &livekit.DataBlob{Key: genericKey("key"), Contents: []byte("payload")}
+	blob.ProtoReflect().SetUnknown(unknown)
+	blob.Key.ProtoReflect().SetUnknown(unknown)
+	p.HandleStoreDataBlobRequest(&livekit.StoreDataBlobRequest{Blob: blob})
+	stored := p.GetDataBlob(genericKey("key"))
+	require.NotNil(t, stored)
+	require.Empty(t, stored.ProtoReflect().GetUnknown())
+	require.Empty(t, stored.Key.ProtoReflect().GetUnknown())
+	listener := p.params.ParticipantListener.(*typesfakes.FakeLocalParticipantListener)
+	keyWithUnknown := genericKey("key")
+	// unknown fields on the lookup key are dropped before the request is dispatched
+	groups := append([]byte(strings.Repeat(string([]byte{0x0b}), 10000)), []byte(strings.Repeat(string([]byte{0x0c}), 10000))...)
+	keyWithUnknown.ProtoReflect().SetUnknown(groups)
+	p.HandleGetDataBlobRequest(&livekit.GetDataBlobRequest{Key: keyWithUnknown})
+	require.Equal(t, 1, listener.OnGetDataBlobCallCount())
+	_, getRequest := listener.OnGetDataBlobArgsForCall(0)
+	require.Empty(t, getRequest.Key.ProtoReflect().GetUnknown())
 }

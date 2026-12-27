@@ -172,6 +172,7 @@ func (s *StreamTrackerManager) Start() {
 
 func (s *StreamTrackerManager) Close() {
 	s.closed.Break()
+	s.RemoveAllTrackers()
 }
 
 func (s *StreamTrackerManager) SetListener(listener StreamTrackerManagerListener) {
@@ -220,6 +221,10 @@ func (s *StreamTrackerManager) AddDependencyDescriptorTrackers() {
 		return
 	}
 	s.lock.Lock()
+	if s.closed.IsBroken() {
+		s.lock.Unlock()
+		return
+	}
 	var addAllTrackers bool
 	if s.ddTracker == nil {
 		s.ddTracker = streamtracker.NewStreamTrackerDependencyDescriptor(streamtracker.StreamTrackerParams{
@@ -294,6 +299,11 @@ func (s *StreamTrackerManager) AddTracker(layer int32) streamtracker.StreamTrack
 	})
 
 	s.lock.Lock()
+	// checked under lock so that Close (which breaks the fuse before removing trackers) cannot miss this tracker
+	if s.closed.IsBroken() {
+		s.lock.Unlock()
+		return nil
+	}
 	paused := s.trackInfo.GetMuted()
 	s.trackers[layer] = tracker
 

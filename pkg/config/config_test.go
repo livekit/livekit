@@ -334,6 +334,14 @@ func TestNormalizeTURNTTLs(t *testing.T) {
 	require.Equal(t, 600, conf.RTC.TURNServers[3].TTL)
 }
 
+func TestNewConfigNonPositiveStatsUpdateInterval(t *testing.T) {
+	for _, interval := range []string{"0s", "-1s"} {
+		conf, err := NewConfig("node_stats:\n  stats_update_interval: "+interval, true, nil, nil)
+		require.NoError(t, err)
+		require.Equal(t, DefaultNodeStatsConfig.StatsUpdateInterval, conf.NodeStats.StatsUpdateInterval)
+	}
+}
+
 func TestNewConfigNormalizesTURNTTL(t *testing.T) {
 	const content = `turn:
   ttl_seconds: -10`

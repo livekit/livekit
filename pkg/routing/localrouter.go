@@ -18,6 +18,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/frostbyte73/core"
 	"go.uber.org/atomic"
 
 	"github.com/livekit/livekit-server/pkg/config"
@@ -38,6 +39,7 @@ type LocalRouter struct {
 	requestChannels  map[string]*MessageChannel
 	responseChannels map[string]*MessageChannel
 	isStarted        atomic.Bool
+	stopped          core.Fuse
 }
 
 func NewLocalRouter(
@@ -62,6 +64,10 @@ func (r *LocalRouter) GetNodeForRoom(_ context.Context, _ livekit.RoomName) (*li
 
 func (r *LocalRouter) SetNodeForRoom(_ context.Context, _ livekit.RoomName, _ livekit.NodeID) error {
 	return nil
+}
+
+func (r *LocalRouter) GetOrClaimNodeForRoom(_ context.Context, _ livekit.RoomName, nodeID livekit.NodeID) (livekit.NodeID, error) {
+	return nodeID, nil
 }
 
 func (r *LocalRouter) ClearRoomState(_ context.Context, _ livekit.RoomName) error {
@@ -138,7 +144,9 @@ func (r *LocalRouter) Drain() {
 	r.currentNode.SetState(livekit.NodeState_SHUTTING_DOWN)
 }
 
-func (r *LocalRouter) Stop() {}
+func (r *LocalRouter) Stop() {
+	r.stopped.Break()
+}
 
 func (r *LocalRouter) GetRegion() string {
 	return r.currentNode.Region()
@@ -146,11 +154,12 @@ func (r *LocalRouter) GetRegion() string {
 
 func (r *LocalRouter) statsWorker() {
 	for {
-		if !r.isStarted.Load() {
+		select {
+		case <-r.stopped.Watch():
 			return
+		case <-time.After(r.nodeStatsConfig.StatsUpdateInterval):
+			r.currentNode.UpdateNodeStats()
 		}
-		<-time.After(r.nodeStatsConfig.StatsUpdateInterval)
-		r.currentNode.UpdateNodeStats()
 	}
 }
 

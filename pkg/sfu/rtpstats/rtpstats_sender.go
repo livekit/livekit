@@ -397,6 +397,8 @@ type RTPStatsSender struct {
 	publisherClockRate         float64
 	isPublisherClockRateKnown  bool
 	publisherClockRateOffCount int
+
+	onStart func()
 }
 
 func NewRTPStatsSender(params RTPStatsParams, cacheSize int) *RTPStatsSender {
@@ -407,6 +409,14 @@ func NewRTPStatsSender(params RTPStatsParams, cacheSize int) *RTPStatsSender {
 	}
 	r.rtpStatsBase.init(params)
 	return r
+}
+
+// OnStart sets the callback for the first packet with payload, nil clears it.
+func (r *RTPStatsSender) OnStart(f func()) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+
+	r.onStart = f
 }
 
 func (r *RTPStatsSender) Seed(from *RTPStatsSender) {
@@ -540,6 +550,10 @@ func (r *RTPStatsSender) Update(
 			"rtp sender stream start",
 			"rtpStats", lockedRTPStatsSenderLogEncoder{r},
 		)
+		if r.onStart != nil {
+			// not under the stats lock, the callback can read the stats
+			go r.onStart()
+		}
 	}
 	if !isOutOfOrder && r.firstTime == 0 {
 		// do not set first packet time if packet is out-of-order,
@@ -1306,7 +1320,7 @@ func (r *RTPStatsSender) getSnInfoOutOfOrderSlot(esn uint64, ehsn uint64) int {
 		return -1
 	}
 
-	return int(esn) % len(r.snInfos)
+	return int(esn % uint64(len(r.snInfos)))
 }
 
 func (r *RTPStatsSender) setSnInfo(esn uint64, ehsn uint64, pktSize uint16, hdrSize uint8, payloadSize uint16, marker bool, isOutOfOrder bool) {
@@ -1317,7 +1331,7 @@ func (r *RTPStatsSender) setSnInfo(esn uint64, ehsn uint64, pktSize uint16, hdrS
 			return
 		}
 	} else {
-		slot = int(esn) % len(r.snInfos)
+		slot = int(esn % uint64(len(r.snInfos)))
 	}
 
 	snInfo := &r.snInfos[slot]
@@ -1346,7 +1360,7 @@ func (r *RTPStatsSender) clearSnInfos(extStartInclusive uint64, extEndExclusive 
 	}
 
 	for esn := extStartInclusive; esn != extEndExclusive; esn++ {
-		r.snInfos[int(esn)%len(r.snInfos)] = snInfo{}
+		r.snInfos[int(esn%uint64(len(r.snInfos)))] = snInfo{}
 	}
 }
 
@@ -1375,7 +1389,7 @@ func (r *RTPStatsSender) getIntervalStats(
 	intervalStats.packetsNotFoundMetadata = (extEndExclusive - extStartInclusive) - (extEndExclusiveClamped - extStartInclusiveClamped)
 
 	for esn := extStartInclusiveClamped; esn != extEndExclusiveClamped; esn++ {
-		snInfo := &r.snInfos[int(esn)%len(r.snInfos)]
+		snInfo := &r.snInfos[int(esn%uint64(len(r.snInfos)))]
 		switch {
 		case snInfo.pktSize == 0:
 			intervalStats.packetsLostFeed++

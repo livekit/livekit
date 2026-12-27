@@ -39,6 +39,11 @@ type dynacastQualityVideoParams struct {
 type dynacastQualityVideo struct {
 	params dynacastQualityVideoParams
 
+	// serializes computing the max subscribed quality with delivering it, so concurrent
+	// subscriber updates reach the listener in the order they were computed. Never taken
+	// while holding the manager lock, which the listener takes.
+	notifyLock sync.Mutex
+
 	// quality level enable/disable
 	lock                     sync.RWMutex
 	initialized              bool
@@ -190,6 +195,12 @@ func (d *dynacastQualityVideo) reset() {
 }
 
 func (d *dynacastQualityVideo) updateQualityChange(force bool) {
+	// held across computing the value and delivering it, so the listener receives values in
+	// the order they were computed and ends on the latest one, which the unchanged-quality
+	// check below relies on
+	d.notifyLock.Lock()
+	defer d.notifyLock.Unlock()
+
 	d.lock.Lock()
 	maxSubscribedQuality := livekit.VideoQuality_OFF
 	for _, subQuality := range d.maxSubscriberQuality {

@@ -205,6 +205,7 @@ func (s *StreamTrackerDependencyDescriptor) Observe(temporalLayer int32, pktSize
 
 	dtis := ddVal.Descriptor.FrameDependencies.DecodeTargetIndications
 
+	var counted [buffer.DefaultMaxLayerSpatial + 1][buffer.DefaultMaxLayerTemporal + 1]bool
 	for _, dt := range ddVal.DecodeTargets {
 		if len(dtis) <= dt.Target {
 			s.params.Logger.Errorw("len(dtis) less than target", nil, "target", dt.Target, "dtis", dtis)
@@ -215,8 +216,10 @@ func (s *StreamTrackerDependencyDescriptor) Observe(temporalLayer int32, pktSize
 			continue
 		}
 
-		if int(dt.Layer.Spatial) < len(s.bytesForBitrate) && int(dt.Layer.Temporal) < len(s.bytesForBitrate[dt.Layer.Spatial]) {
+		if int(dt.Layer.Spatial) < len(s.bytesForBitrate) && int(dt.Layer.Temporal) < len(s.bytesForBitrate[dt.Layer.Spatial]) &&
+			!counted[dt.Layer.Spatial][dt.Layer.Temporal] {
 			s.bytesForBitrate[dt.Layer.Spatial][dt.Layer.Temporal] += int64(pktSize)
+			counted[dt.Layer.Spatial][dt.Layer.Temporal] = true
 		}
 	}
 
