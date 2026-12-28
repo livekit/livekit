@@ -145,7 +145,8 @@ type FrontParams struct {
 	// NoBrowserContent keeps workers from serving web pages on this front's domain:
 	// request cookies are dropped, and so are response headers that act on the
 	// whole domain; a content type a browser would execute is delivered as
-	// opaque bytes.
+	// opaque bytes. A Fallback's response is not covered: the front that serves
+	// it must set this too.
 	NoBrowserContent bool
 
 	// MaxTunnelsPerWorker caps one worker's concurrent WebSocket tunnels. 0

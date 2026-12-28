@@ -41,8 +41,7 @@ var browserHeaders = []string{
 	"Report-To",
 	"Set-Cookie",
 	"Strict-Transport-Security",
-	// a link to the domain that lands elsewhere
-	"Location",
+	// a link to the domain that lands elsewhere, as Location is on a redirect
 	"Refresh",
 	// a password prompt on the domain
 	"Www-Authenticate",
@@ -60,19 +59,23 @@ var dataContentTypes = []string{
 	"image/webp",
 	"text/csv",
 	"text/event-stream",
+	"text/markdown",
 	"text/plain",
 }
 
 // stripBrowserContent applies the policy to a worker's response head,
 // informational and protocol switch heads included.
 func stripBrowserContent(h http.Header, status int) {
-	// the headers it names are removed later, and could be the ones set here
-	h.Del("Connection")
+	// first, or a Connection header could name the ones set here for removal
+	removeHopByHopHeaders(h)
 	maps.DeleteFunc(h, func(name string, _ []string) bool {
 		return slices.Contains(browserHeaders, name)
 	})
 	if status < 200 {
 		return
+	}
+	if status >= 300 && status < 400 {
+		h.Del("Location")
 	}
 	// always set: net/http sniffs a missing type from the body, which finds HTML
 	if status != http.StatusNoContent && status != http.StatusNotModified {

@@ -121,6 +121,7 @@ func TestNoBrowserContentContentTypes(t *testing.T) {
 		"application/a2a+json":        "application/a2a+json",
 		"text/event-stream":           "text/event-stream",
 		"text/plain; charset=utf-8":   "text/plain; charset=utf-8",
+		"text/markdown":               "text/markdown",
 		"audio/wav":                   "audio/wav",
 		"image/png":                   "image/png",
 		"":                            opaque,
@@ -145,7 +146,8 @@ func TestNoBrowserContentContentTypes(t *testing.T) {
 // the policy set.
 func TestNoBrowserContentSurvivesConnectionHeader(t *testing.T) {
 	url := startNoBrowserContentFront(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Connection", "Content-Type, Content-Security-Policy, X-Content-Type-Options, Referrer-Policy")
+		w.Header().Set("Connection", "Content-Type, Content-Security-Policy, X-Content-Type-Options, Referrer-Policy, X-Hop")
+		w.Header().Set("X-Hop", "1")
 		w.Header().Set("Content-Type", "text/html")
 		_, _ = io.WriteString(w, htmlPage)
 	}))
@@ -157,6 +159,31 @@ func TestNoBrowserContentSurvivesConnectionHeader(t *testing.T) {
 	require.NotEmpty(t, res.Header.Get("Content-Security-Policy"))
 	require.Equal(t, "nosniff", res.Header.Get("X-Content-Type-Options"))
 	require.Equal(t, "no-referrer", res.Header.Get("Referrer-Policy"))
+	require.Empty(t, res.Header.Values("X-Hop"))
+}
+
+// Only a 3xx makes a browser follow Location; elsewhere it names a resource.
+func TestNoBrowserContentKeepsLocationOfCreatedResource(t *testing.T) {
+	url := startNoBrowserContentFront(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "/tasks/1")
+		w.WriteHeader(http.StatusCreated)
+	}))
+
+	res, _ := getResponse(t, newGet(t, url))
+
+	require.Equal(t, http.StatusCreated, res.StatusCode)
+	require.Equal(t, "/tasks/1", res.Header.Get("Location"))
+}
+
+func TestNoBrowserContentAddsNoTypeWithoutABody(t *testing.T) {
+	url := startNoBrowserContentFront(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+
+	res, _ := getResponse(t, newGet(t, url))
+
+	require.Equal(t, http.StatusNoContent, res.StatusCode)
+	require.Empty(t, res.Header.Values("Content-Type"))
 }
 
 func TestNoBrowserContentDropsRequestCookies(t *testing.T) {

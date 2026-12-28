@@ -232,13 +232,13 @@ func (a *attempt) readResponse(
 		if resp.StatusCode < 100 || resp.StatusCode > 599 {
 			return nil, errBadStatus
 		}
-		if a.noBrowserContent {
-			stripBrowserContent(resp.Header, resp.StatusCode)
-		}
 		if resp.StatusCode == http.StatusSwitchingProtocols {
 			if !a.webSocket || !strings.EqualFold(resp.Header.Get("Upgrade"), "websocket") {
 				return nil, errProtocolSwitch
 			}
+		}
+		if a.noBrowserContent {
+			stripBrowserContent(resp.Header, resp.StatusCode)
 		}
 		if resp.StatusCode >= 200 || resp.StatusCode == http.StatusSwitchingProtocols {
 			lim.release()
