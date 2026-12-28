@@ -66,6 +66,8 @@ var dataContentTypes = []string{
 // stripBrowserContent applies the policy to a worker's response head,
 // informational and protocol switch heads included.
 func stripBrowserContent(h http.Header, status int) {
+	// the headers it names are removed later, and could be the ones set here
+	h.Del("Connection")
 	maps.DeleteFunc(h, func(name string, _ []string) bool {
 		return slices.Contains(browserHeaders, name)
 	})

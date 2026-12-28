@@ -141,6 +141,24 @@ func TestNoBrowserContentContentTypes(t *testing.T) {
 	}
 }
 
+// Connection names headers for a proxy to remove, which must not reach the ones
+// the policy set.
+func TestNoBrowserContentSurvivesConnectionHeader(t *testing.T) {
+	url := startNoBrowserContentFront(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Connection", "Content-Type, Content-Security-Policy, X-Content-Type-Options, Referrer-Policy")
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, htmlPage)
+	}))
+
+	res, body := getResponse(t, newGet(t, url))
+
+	require.Equal(t, htmlPage, body)
+	require.Equal(t, "application/octet-stream", res.Header.Get("Content-Type"))
+	require.NotEmpty(t, res.Header.Get("Content-Security-Policy"))
+	require.Equal(t, "nosniff", res.Header.Get("X-Content-Type-Options"))
+	require.Equal(t, "no-referrer", res.Header.Get("Referrer-Policy"))
+}
+
 func TestNoBrowserContentDropsRequestCookies(t *testing.T) {
 	url := startNoBrowserContentFront(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "cookie="+r.Header.Get("Cookie")+" authorization="+r.Header.Get("Authorization"))
