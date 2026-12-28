@@ -226,11 +226,12 @@ func TestRoomRepairYieldsToWritesAndDeletes(t *testing.T) {
 	t.Run("redis", func(t *testing.T) { test(t, service.NewRedisStore(redisClientDocker(t))) })
 }
 
-// Pause the delete pipeline after the cleanup has reserved all slots.
+// Pause or fail the delete pipeline after cleanup has reserved all slots.
 // The route must remain visible until those deletes finish.
 type beforeRoomDelete struct {
 	once  atomic.Bool
 	pause func()
+	fail  error
 }
 
 func (g *beforeRoomDelete) DialHook(next redis.DialHook) redis.DialHook          { return next }
@@ -238,6 +239,9 @@ func (g *beforeRoomDelete) ProcessHook(next redis.ProcessHook) redis.ProcessHook
 func (g *beforeRoomDelete) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
 	return func(ctx context.Context, cmds []redis.Cmder) error {
 		if len(cmds) == 5 && cmds[0].Name() == "eval" && cmds[0].Args()[3] == service.RoomsKey && g.once.CompareAndSwap(false, true) {
+			if g.fail != nil {
+				return g.fail
+			}
 			g.pause()
 		}
 		return next(ctx, cmds)
@@ -283,7 +287,7 @@ func TestRoomReclaimDuringCleanup(t *testing.T) {
 			require.Equal(t, string(id), rc.HGet(ctx, routing.NodeRoomKey, string(name)).Val())
 			require.True(t, rc.HExists(ctx, service.RoomsKey, string(name)).Val())
 			_, err = b.CompareAndSetNodeForRoom(ctx, name, id, nextID)
-			require.ErrorIs(t, err, routing.ErrRoomOnOtherNode)
+			require.ErrorIs(t, err, routing.ErrRoomCleanupInProgress)
 			require.Equal(t, string(id), rc.HGet(ctx, routing.NodeRoomKey, string(name)).Val())
 			require.Equal(t, token, rc.Get(ctx, lock).Val())
 
@@ -386,7 +390,7 @@ func TestRoomCleanupRetry(t *testing.T) {
 					require.NoError(t, store.StoreAgentJob(ctx, &livekit.Job{Room: &livekit.Room{Name: string(name)}, DispatchId: "D", Id: "J"}))
 				case "new placement":
 					// Expire the gate too, then place on the very same node.
-					require.ErrorIs(t, router.SetNodeForRoom(ctx, name, id), routing.ErrRoomOnOtherNode)
+					require.ErrorIs(t, router.SetNodeForRoom(ctx, name, id), routing.ErrRoomCleanupInProgress)
 					require.True(t, rc.PExpire(ctx, routing.RoomCleanupKey(name), 0).Val())
 					require.NoError(t, router.SetNodeForRoom(ctx, name, id))
 				}

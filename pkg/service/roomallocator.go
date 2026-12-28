@@ -146,6 +146,22 @@ func (r *StandardRoomAllocator) CreateRoom(ctx context.Context, req *livekit.Cre
 	return rm, internal, req, created, nil
 }
 
+// A cleanup reservation can outlast the deleting node or a failed
+// delete. Give it time to finish or expire, without consuming the
+// attempts reserved for competing placements.
+func waitForRoomCleanup(ctx context.Context, deadline time.Time) error {
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return ErrRoomClosing
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(min(remaining, 50*time.Millisecond)):
+		return ctx.Err()
+	}
+}
+
 // maxPlacementAttempts bounds how often SelectRoomNode places a room again after another
 // placement changed the room's record since its lookup.
 const maxPlacementAttempts = 3
@@ -154,7 +170,8 @@ func (r *StandardRoomAllocator) SelectRoomNode(ctx context.Context, roomName liv
 	// what the room's record names, as far as this call knows: the node of an unavailable
 	// assignment, or the node a lost compare-and-set found
 	var expected livekit.NodeID
-	for attempt := 0; attempt < maxPlacementAttempts; attempt++ {
+	deadline := time.Now().Add(closingRoomWait)
+	for attempt := 0; attempt < maxPlacementAttempts; {
 		// check if room already assigned
 		existing, err := r.router.GetNodeForRoom(ctx, roomName)
 		if !errors.Is(err, routing.ErrNotFound) && err != nil {
@@ -198,6 +215,14 @@ func (r *StandardRoomAllocator) SelectRoomNode(ctx context.Context, roomName liv
 		} else {
 			current, err = r.router.CompareAndSetNodeForRoom(ctx, roomName, expected, selected)
 		}
+		if errors.Is(err, routing.ErrRoomCleanupInProgress) {
+			if err := waitForRoomCleanup(ctx, deadline); err != nil {
+				return err
+			}
+			// The route or the selected node may have changed while waiting.
+			expected = ""
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -207,6 +232,7 @@ func (r *StandardRoomAllocator) SelectRoomNode(ctx context.Context, roomName liv
 		}
 		// another placement won; the next lookup checks its node
 		expected = current
+		attempt++
 	}
 	return ErrRoomPlacementFailed
 }

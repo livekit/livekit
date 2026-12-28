@@ -333,14 +333,10 @@ var stopCleanupWait = 5 * time.Second
 // is revoked by deletion. An ordinary write has no such reservation, so leave
 // cleanup to the waiting goroutine if that write still hasn't returned.
 func (r *RoomManager) finishIdleCleanups() {
-	deadline := time.Now().Add(stopCleanupWait)
-	for r.idleCleanups.Load() > 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if r.idleCleanups.Load() == 0 {
-		return
-	}
-
+	// Include concurrent API closes, even while they are waiting for writes
+	// and have not yet claimed cleanup. All rooms share one deadline.
+	wait, cancel := context.WithTimeout(context.Background(), stopCleanupWait)
+	defer cancel()
 	r.lock.RLock()
 	var pending []*rtc.Room
 	for _, room := range r.rooms {
@@ -351,29 +347,45 @@ func (r *RoomManager) finishIdleCleanups() {
 	r.lock.RUnlock()
 	for _, room := range pending {
 		select {
+		case <-room.Cleaned():
+			continue
+		case <-wait.Done():
+		}
+		select {
 		case <-room.StoreWritesDone():
 		default:
 			room.Logger().Warnw("room cleanup deferred until outstanding writes finish", nil)
 			continue
 		}
-		room.Logger().Warnw("room's cleanup is still waiting for its reassertion, cleaning it up now", nil)
+		// Bypass a stalled repair, but never abandon a store delete that
+		// has already started. If another goroutine claimed cleanup it
+		// alone can signal completion.
 		r.cleanUpClosedRoomLocked(r.cleanupCtx, room, types.RoomCloseReasonIdleTimeout)
+		<-room.Cleaned()
 	}
 }
 
 // claimRoomNode records this node as the host of the room when no node is recorded. It fails with
 // routing.ErrRoomOnOtherNode when another node holds the room, so that the caller retries and is routed
 // there, instead of this node hosting a second copy of the room.
-func (r *RoomManager) claimRoomNode(ctx context.Context, roomName livekit.RoomName) error {
-	hostID, err := r.router.GetOrClaimNodeForRoom(ctx, roomName, r.currentNode.NodeID())
-	if err != nil {
-		return err
+func (r *RoomManager) claimRoomNode(ctx context.Context, roomName livekit.RoomName, deadline time.Time) error {
+	for {
+		hostID, err := r.router.GetOrClaimNodeForRoom(ctx, roomName, r.currentNode.NodeID())
+		if errors.Is(err, routing.ErrRoomCleanupInProgress) {
+			if err := waitForRoomCleanup(ctx, deadline); err != nil {
+				return err
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		// a router that keeps no room-to-node map answers with no node
+		if hostID != "" && hostID != r.currentNode.NodeID() {
+			return routing.ErrRoomOnOtherNode
+		}
+		return nil
 	}
-	// a router that keeps no room-to-node map answers with no node
-	if hostID != "" && hostID != r.currentNode.NodeID() {
-		return routing.ErrRoomOnOtherNode
-	}
-	return nil
 }
 
 func (r *RoomManager) CloseIdleRooms() {
@@ -866,7 +878,8 @@ func (r *RoomManager) currentRoom(roomName livekit.RoomName) *rtc.Room {
 func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.CreateRoomRequest) (*rtc.Room, error) {
 	roomName := livekit.RoomName(createRoom.Name)
 
-	waitCtx, cancel := context.WithTimeout(ctx, closingRoomWait)
+	deadline := time.Now().Add(closingRoomWait)
+	waitCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 
 	// a closed room that is still being torn down must not be replaced yet: its teardown removes the
@@ -920,7 +933,7 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 	// node entry, so the entry is gone now. Without it, a later join of this room would pick a node
 	// again, and could pick another one. This comes before the room is stored, so that a failure
 	// leaves nothing behind that a retry would take for an existing room.
-	if err := r.claimRoomNode(ctx, roomName); err != nil {
+	if err := r.claimRoomNode(ctx, roomName, deadline); err != nil {
 		return nil, err
 	}
 

@@ -336,7 +336,10 @@ return redis.call("pexpire", KEYS[1], ARGV[2])
 // including writes of identical values. Keep it through partial success so
 // a retry can check all five slots before issuing any more deletes.
 const reserveRoomDelete = `
-if ARGV[1] ~= "" and redis.call("get", KEYS[1]) ~= ARGV[1] then
+local marker = redis.call("get", KEYS[1])
+-- A replay after a lost reply must not extend the delete permission.
+if marker == ARGV[2] then return 1 end
+if ARGV[1] ~= "" and marker ~= ARGV[1] then
 	return 0
 end
 redis.call("psetex", KEYS[1], ARGV[3], ARGV[2])
@@ -345,16 +348,20 @@ return 1
 `
 
 const deleteRoomEntry = `
-if redis.call("get", KEYS[2]) ~= ARGV[1] or redis.call("get", KEYS[3]) ~= ARGV[1] then
-	return 0
-end
-redis.call("del", KEYS[3])
+if redis.call("get", KEYS[2]) ~= ARGV[1] then return 0 end
+local permission = redis.call("get", KEYS[3])
+-- Remember completion through a lost pipeline reply, including at shutdown
+-- when we cannot start a new attempt.
+if permission == ARGV[1] .. ":done" then return 1 end
+if permission ~= ARGV[1] then return 0 end
 if ARGV[2] then
 	redis.call("del", KEYS[4])
 	redis.call("hdel", KEYS[1], ARGV[2])
 else
 	redis.call("del", KEYS[1])
 end
+-- APPEND preserves the original expiry.
+redis.call("append", KEYS[3], ":done")
 return 1
 `
 
@@ -369,8 +376,12 @@ func roomDataKeys(key string) []string {
 var reserveRoomRoute = redis.NewScript(`
 local owner = redis.call("hget", KEYS[1], ARGV[1])
 if owner and owner ~= ARGV[2] then return -1 end
-if ARGV[3] ~= "" and redis.call("get", KEYS[3]) ~= ARGV[3] then return -1 end
-if redis.call("exists", KEYS[2]) == 1 then return 0 end
+-- Check our own gate before checking the previous attempt's marker.
+local gate = redis.call("get", KEYS[2])
+if gate == ARGV[4] then return 1 end
+local marker = redis.call("get", KEYS[3])
+if ARGV[3] ~= "" and marker ~= ARGV[3] and marker ~= ARGV[4] then return -1 end
+if gate then return 0 end
 redis.call("psetex", KEYS[2], ARGV[5], ARGV[4])
 redis.call("psetex", KEYS[3], ARGV[6], ARGV[4])
 return 1
@@ -485,6 +496,16 @@ func (s *RedisStore) LockRoom(_ context.Context, roomName livekit.RoomName, dura
 			return "", err
 		}
 		if locked {
+			return token, nil
+		}
+
+		// SET NX may have succeeded before a lost reply. Renew only our
+		// own token so the caller still gets the full lock duration.
+		renewed, err := renewRoomLock.Run(s.ctx, s.rc, []string{key}, token, duration.Milliseconds()).Int()
+		if err != nil {
+			return "", err
+		}
+		if renewed == 1 {
 			return token, nil
 		}
 

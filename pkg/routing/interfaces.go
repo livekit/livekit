@@ -139,7 +139,8 @@ type Router interface {
 	// node that holds the room otherwise.
 	GetOrClaimNodeForRoom(ctx context.Context, roomName livekit.RoomName, nodeId livekit.NodeID) (livekit.NodeID, error)
 	// CompareAndSetNodeForRoom records nodeId for a room whose record is absent or names expected,
-	// and returns the node the record names after.
+	// and returns the node the record names after. Both claim methods return
+	// ErrRoomCleanupInProgress while a cleanup holds the route.
 	CompareAndSetNodeForRoom(ctx context.Context, roomName livekit.RoomName, expected livekit.NodeID, nodeId livekit.NodeID) (livekit.NodeID, error)
 	// ClearRoomState removes the room's node record when it names this node. When the record
 	// names another node, it is left as it is and ErrRoomNotOnThisNode is returned.

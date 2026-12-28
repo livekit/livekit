@@ -85,12 +85,14 @@ return 1
 // clearRoomNodeScript deletes a room's node record only when it names the given node, so a node
 // closing its copy of a room never erases the record of another node running the room.
 // Returns 1 when the record named the node and was deleted, 0 when it was absent, and -1 when it
-// names another node. An expired cleanup returns -2 without changing the route.
+// names another node. An expired cleanup returns -2 if a route still exists, without changing it.
 var clearRoomNodeScript = redis.NewScript(`
+local current = redis.call("hget", KEYS[1], ARGV[1])
 if ARGV[3] ~= "" and redis.call("get", KEYS[3]) ~= ARGV[3] then
+	-- The first clear may have completed before its reply was lost.
+	if not current then return 0 end
 	return -2
 end
-local current = redis.call("hget", KEYS[1], ARGV[1])
 if ARGV[3] ~= "" then redis.call("del", KEYS[3]) end
 if current == false then
 	return 0
@@ -195,7 +197,7 @@ redis.call("hset", KEYS[1], ARGV[1], ARGV[2])
 return 1
 `, keys, string(roomName), string(nodeID)).Bool()
 	if err == nil && !ok {
-		return ErrRoomOnOtherNode
+		return ErrRoomCleanupInProgress
 	}
 	return err
 }
@@ -207,7 +209,7 @@ func (r *RedisRouter) GetOrClaimNodeForRoom(ctx context.Context, roomName liveki
 func (r *RedisRouter) CompareAndSetNodeForRoom(ctx context.Context, roomName livekit.RoomName, expected, nodeID livekit.NodeID) (livekit.NodeID, error) {
 	holder, _, err := r.claimRoomNode(ctx, roomName, expected, nodeID)
 	if err == nil && holder == "" {
-		return "", ErrRoomOnOtherNode
+		return "", ErrRoomCleanupInProgress
 	}
 	return holder, err
 }

@@ -1320,3 +1320,45 @@ func TestWriteRunningPastItsDeadlineLandsBeforeTheCleanup(t *testing.T) {
 		require.False(t, exists, "the write landed after the room's cleanup (held %v, scan took %v)", hold, took)
 	}
 }
+
+func TestStopWaitsForStartedCleanup(t *testing.T) {
+	saved := stopCleanupWait
+	stopCleanupWait = 50 * time.Millisecond
+	defer func() { stopCleanupWait = saved }()
+	for _, reason := range []types.RoomCloseReason{types.RoomCloseReasonIdleTimeout, types.RoomCloseReasonAPIDelete} {
+		t.Run(fmt.Sprint(reason), func(t *testing.T) {
+			ctx := t.Context()
+			rm, router, store := reassertTestRoomManager(t, testConfig(t))
+			_, err := rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: "slow"})
+			require.NoError(t, err)
+			room := rm.GetRoom(ctx, "slow")
+			entered, resume, stopped := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(resume) })
+			defer unblock()
+			router.ReleaseRoomNodeCalls(func(context.Context, livekit.RoomName) error { close(entered); <-resume; return nil })
+			go room.Close(reason)
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("cleanup did not start")
+			}
+			go func() { defer close(stopped); rm.Stop() }()
+			select {
+			case <-stopped:
+				t.Fatal("Stop abandoned a running cleanup")
+			case <-time.After(3 * stopCleanupWait):
+			}
+			unblock()
+			select {
+			case <-stopped:
+			case <-time.After(3 * time.Second):
+				t.Fatal("shutdown did not finish")
+			}
+			require.Nil(t, rm.GetRoom(ctx, "slow"))
+			exists, err := store.RoomExists(ctx, "slow")
+			require.NoError(t, err)
+			require.False(t, exists)
+			require.Equal(t, 1, router.ClearRoomStateCallCount())
+		})
+	}
+}
