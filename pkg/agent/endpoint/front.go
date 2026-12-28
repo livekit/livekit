@@ -142,6 +142,12 @@ type FrontParams struct {
 	Logger        logger.Logger
 	Identity      Identity
 
+	// APIOnly keeps workers from serving web pages on this front's domain:
+	// request cookies are dropped, and so are response headers that act on the
+	// whole domain; a content type a browser would execute is delivered as
+	// opaque bytes.
+	APIOnly bool
+
 	// MaxTunnelsPerWorker caps one worker's concurrent WebSocket tunnels. 0
 	// means half its session's MaxStreams.
 	MaxTunnelsPerWorker int
@@ -263,6 +269,7 @@ func (f *Front) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		requestID: reqID,
 		granted:   granted,
 		webSocket: isWebSocketUpgrade(r),
+		apiOnly:   f.params.APIOnly,
 		pools:     f.pools,
 	}
 	a.body = &countingReader{r: r.Body, n: &bodyConsumed}
