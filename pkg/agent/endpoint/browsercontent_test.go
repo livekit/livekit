@@ -31,9 +31,9 @@ import (
 
 const htmlPage = "<html><script>alert(1)</script></html>"
 
-func startAPIOnlyFront(t *testing.T, app http.Handler) string {
+func startNoBrowserContentFront(t *testing.T, app http.Handler) string {
 	routes := []*livekit.AgentHttp_AgentEndpoint{{Path: "/r", Methods: []string{"GET"}, Public: true}}
-	_, base := startWSFront(t, app, routes, func(p *endpoint.FrontParams) { p.APIOnly = true })
+	_, base := startWSFront(t, app, routes, func(p *endpoint.FrontParams) { p.NoBrowserContent = true })
 	return base + "/r"
 }
 
@@ -56,7 +56,7 @@ func newGet(t *testing.T, url string) *http.Request {
 	return req
 }
 
-func TestAPIOnlyResponseHeaders(t *testing.T) {
+func TestNoBrowserContentResponseHeaders(t *testing.T) {
 	kept := map[string]string{
 		"A2a-Extensions":              "https://livekit.io/a2a",
 		"Access-Control-Allow-Origin": "https://app.example.com",
@@ -77,7 +77,7 @@ func TestAPIOnlyResponseHeaders(t *testing.T) {
 		"Strict-Transport-Security": "max-age=0",
 		"Www-Authenticate":          `Bearer, Basic realm="x"`,
 	}
-	url := startAPIOnlyFront(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	url := startNoBrowserContentFront(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		for k, v := range kept {
 			w.Header().Set(k, v)
 		}
@@ -105,8 +105,8 @@ func TestAPIOnlyResponseHeaders(t *testing.T) {
 	require.Equal(t, "no-referrer", res.Header.Get("Referrer-Policy"))
 }
 
-func TestAPIOnlyContentTypes(t *testing.T) {
-	base := startAPIOnlyFront(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func TestNoBrowserContentContentTypes(t *testing.T) {
+	base := startNoBrowserContentFront(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// a nil value stops the worker's own server from sniffing one
 		w.Header()["Content-Type"] = nil
 		if ct := r.URL.Query().Get("type"); ct != "" {
@@ -141,8 +141,8 @@ func TestAPIOnlyContentTypes(t *testing.T) {
 	}
 }
 
-func TestAPIOnlyDropsRequestCookies(t *testing.T) {
-	url := startAPIOnlyFront(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func TestNoBrowserContentDropsRequestCookies(t *testing.T) {
+	url := startNoBrowserContentFront(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "cookie="+r.Header.Get("Cookie")+" authorization="+r.Header.Get("Authorization"))
 	}))
 	req := newGet(t, url)
@@ -154,8 +154,8 @@ func TestAPIOnlyDropsRequestCookies(t *testing.T) {
 	require.Equal(t, "cookie= authorization=Bearer token", body)
 }
 
-func TestAPIOnlyInformationalHeads(t *testing.T) {
-	url := startAPIOnlyFront(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+func TestNoBrowserContentInformationalHeads(t *testing.T) {
+	url := startNoBrowserContentFront(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Set-Cookie", "session=1")
 		w.WriteHeader(http.StatusEarlyHints)
 		_, _ = io.WriteString(w, "done")
@@ -177,9 +177,9 @@ func TestAPIOnlyInformationalHeads(t *testing.T) {
 }
 
 // A browser honors the cookies a WebSocket handshake sets.
-func TestAPIOnlyWebSocketHandshake(t *testing.T) {
+func TestNoBrowserContentWebSocketHandshake(t *testing.T) {
 	up := websocket.Upgrader{Subprotocols: []string{"chat"}}
-	url := startAPIOnlyFront(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	url := startNoBrowserContentFront(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := up.Upgrade(w, r, http.Header{"Set-Cookie": {"session=1"}})
 		if err != nil {
 			return
@@ -203,7 +203,7 @@ func TestAPIOnlyWebSocketHandshake(t *testing.T) {
 	require.Equal(t, "ping", string(msg))
 }
 
-// Without APIOnly a worker may serve pages.
+// Without NoBrowserContent a worker may serve pages.
 func TestFrontServesPagesByDefault(t *testing.T) {
 	routes := []*livekit.AgentHttp_AgentEndpoint{{Path: "/r", Methods: []string{"GET"}, Public: true}}
 	_, base := startWSFront(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

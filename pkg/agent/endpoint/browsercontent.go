@@ -22,18 +22,18 @@ import (
 	"strings"
 )
 
-// An API-only front serves data to clients, never pages to a browser that
-// navigates to it. See FrontParams.APIOnly.
+// The FrontParams.NoBrowserContent policy: a front serves data to clients, never
+// pages to a browser that navigates to it.
 
 const (
 	// does not affect a page that fetches the response
-	apiOnlyContentSecurityPolicy = "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; sandbox"
+	noBrowserContentPolicy = "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; sandbox"
 
 	opaqueContentType = "application/octet-stream"
 )
 
-// apiOnlyBlockedHeaders reach past the one response that carries them.
-var apiOnlyBlockedHeaders = []string{
+// browserHeaders reach past the one response that carries them.
+var browserHeaders = []string{
 	// state the browser keeps for the domain
 	"Alt-Svc",
 	"Clear-Site-Data",
@@ -48,9 +48,9 @@ var apiOnlyBlockedHeaders = []string{
 	"Www-Authenticate",
 }
 
-// apiOnlyContentTypes are media types no browser executes. Audio, video and
+// dataContentTypes are media types no browser executes. Audio, video and
 // +json types are allowed as families.
-var apiOnlyContentTypes = []string{
+var dataContentTypes = []string{
 	"application/json",
 	"application/jsonl",
 	"application/x-ndjson",
@@ -63,28 +63,28 @@ var apiOnlyContentTypes = []string{
 	"text/plain",
 }
 
-// restrictToAPI applies the API-only policy to a worker's response head,
+// stripBrowserContent applies the policy to a worker's response head,
 // informational and protocol switch heads included.
-func restrictToAPI(h http.Header, status int) {
+func stripBrowserContent(h http.Header, status int) {
 	maps.DeleteFunc(h, func(name string, _ []string) bool {
-		return slices.Contains(apiOnlyBlockedHeaders, name)
+		return slices.Contains(browserHeaders, name)
 	})
 	if status < 200 {
 		return
 	}
 	// always set: net/http sniffs a missing type from the body, which finds HTML
 	if status != http.StatusNoContent && status != http.StatusNotModified {
-		h.Set("Content-Type", apiOnlyContentType(h.Values("Content-Type")))
+		h.Set("Content-Type", dataContentType(h.Values("Content-Type")))
 	}
-	h.Set("Content-Security-Policy", apiOnlyContentSecurityPolicy)
+	h.Set("Content-Security-Policy", noBrowserContentPolicy)
 	h.Set("X-Content-Type-Options", "nosniff")
 	// the URL may carry an access_token
 	h.Set("Referrer-Policy", "no-referrer")
 }
 
-// apiOnlyContentType keeps an allowed type as sent. Any other is delivered as
+// dataContentType keeps an allowed type as sent. Any other is delivered as
 // opaque bytes, which a client can still read and a browser will not render.
-func apiOnlyContentType(values []string) string {
+func dataContentType(values []string) string {
 	if len(values) != 1 {
 		return opaqueContentType
 	}
@@ -92,7 +92,7 @@ func apiOnlyContentType(values []string) string {
 	if err != nil {
 		return opaqueContentType
 	}
-	if slices.Contains(apiOnlyContentTypes, mediaType) ||
+	if slices.Contains(dataContentTypes, mediaType) ||
 		strings.HasPrefix(mediaType, "audio/") ||
 		strings.HasPrefix(mediaType, "video/") ||
 		(strings.HasPrefix(mediaType, "application/") && strings.HasSuffix(mediaType, "+json")) {

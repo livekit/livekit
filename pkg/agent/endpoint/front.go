@@ -142,11 +142,11 @@ type FrontParams struct {
 	Logger        logger.Logger
 	Identity      Identity
 
-	// APIOnly keeps workers from serving web pages on this front's domain:
+	// NoBrowserContent keeps workers from serving web pages on this front's domain:
 	// request cookies are dropped, and so are response headers that act on the
 	// whole domain; a content type a browser would execute is delivered as
 	// opaque bytes.
-	APIOnly bool
+	NoBrowserContent bool
 
 	// MaxTunnelsPerWorker caps one worker's concurrent WebSocket tunnels. 0
 	// means half its session's MaxStreams.
@@ -263,14 +263,14 @@ func (f *Front) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var bodyConsumed atomic.Int64
 	a := &attempt{
-		req:       r,
-		escPath:   escPath,
-		target:    requestTarget(escPath, r.URL.RawQuery),
-		requestID: reqID,
-		granted:   granted,
-		webSocket: isWebSocketUpgrade(r),
-		apiOnly:   f.params.APIOnly,
-		pools:     f.pools,
+		req:              r,
+		escPath:          escPath,
+		target:           requestTarget(escPath, r.URL.RawQuery),
+		requestID:        reqID,
+		granted:          granted,
+		webSocket:        isWebSocketUpgrade(r),
+		noBrowserContent: f.params.NoBrowserContent,
+		pools:            f.pools,
 	}
 	a.body = &countingReader{r: r.Body, n: &bodyConsumed}
 	a.preamble = a.newPreamble()
