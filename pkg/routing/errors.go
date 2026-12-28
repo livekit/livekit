@@ -16,6 +16,8 @@ package routing
 
 import (
 	"errors"
+
+	"github.com/livekit/psrpc"
 )
 
 var (
@@ -30,6 +32,14 @@ var (
 	ErrChannelFull          = errors.New("channel is full")
 	ErrRoomCleanupExpired   = errors.New("room cleanup expired")
 	ErrRoomNotOnThisNode    = errors.New("room is recorded on another node")
+
+	// ErrRoomClaimed is the code of the error a node answers to a create of a room that another node
+	// holds. It is a code of its own, not a stock one, so that a check for it cannot match other errors.
+	ErrRoomClaimed = psrpc.ErrorCode("room_claimed")
+
+	// ErrRoomOnOtherNode is what a node answers to a create of a room that another node holds. It is
+	// not retried against the same node: the caller looks the node of the room up again.
+	ErrRoomOnOtherNode = psrpc.NewErrorf(ErrRoomClaimed, "room is hosted on another node")
 
 	// errors when starting signal connection
 	ErrRequestChannelClosed       = errors.New("request channel closed")

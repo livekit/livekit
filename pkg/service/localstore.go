@@ -123,7 +123,7 @@ func (s *LocalStore) LoadRoom(_ context.Context, roomName livekit.RoomName, incl
 		internal = s.roomInternal[roomName]
 	}
 
-	return room, internal, nil
+	return proto.CloneOf(room), proto.CloneOf(internal), nil
 }
 
 func (s *LocalStore) RoomExists(ctx context.Context, roomName livekit.RoomName) (bool, error) {
@@ -166,13 +166,12 @@ func (s *LocalStore) DeleteRoom(_ context.Context, roomName livekit.RoomName) er
 	return nil
 }
 
-func (s *LocalStore) DeleteRoomIfOwner(ctx context.Context, name livekit.RoomName, clear func(string) error) error {
-	s.globalLock.Lock()
-	defer s.globalLock.Unlock()
-	if err := clear(""); err != nil {
+func (s *LocalStore) DeleteRoomIfOwner(ctx context.Context, name livekit.RoomName, _ livekit.NodeID, clear func(string) error) error {
+	// Only one node uses a local store. The manager holds the name lock.
+	if err := s.DeleteRoom(ctx, name); err != nil {
 		return err
 	}
-	return s.DeleteRoom(ctx, name)
+	return clear("")
 }
 
 func (s *LocalStore) LockRoom(_ context.Context, _ livekit.RoomName, _ time.Duration) (string, error) {

@@ -36,10 +36,10 @@ import (
 // lookup that found no record waits for it to be closed before answering.
 type slowNode struct {
 	routing.Router
-	self  *livekit.Node
-	node  *routing.LocalNodeImpl
-	delay time.Duration
-	pause chan struct{}
+	self            *livekit.Node
+	node            *routing.LocalNodeImpl
+	delay           time.Duration
+	pause, lookedUp chan struct{}
 }
 
 func (n *slowNode) ListNodes() ([]*livekit.Node, error) {
@@ -50,6 +50,7 @@ func (n *slowNode) GetNodeForRoom(ctx context.Context, roomName livekit.RoomName
 	node, err := n.Router.GetNodeForRoom(ctx, roomName)
 	time.Sleep(n.delay)
 	if n.pause != nil && err != nil {
+		n.lookedUp <- struct{}{}
 		select {
 		case <-n.pause:
 		case <-time.After(10 * time.Second):
@@ -138,17 +139,25 @@ func TestPlacementKeepsAPlacementMadeSinceItsLookup(t *testing.T) {
 
 	a, b := slowNodeOn(t, rc, 0), slowNodeOn(t, rc, 0)
 	a.pause = make(chan struct{})
+	a.lookedUp = make(chan struct{}, 1)
+	resume := sync.OnceFunc(func() { close(a.pause) })
+	defer resume()
 	aDone := make(chan error, 1)
-	go func() { aDone <- allocatorOn(t, a, rc).SelectRoomNode(ctx, room, "") }()
+	allocator := allocatorOn(t, a, rc)
+	go func() { aDone <- allocator.SelectRoomNode(ctx, room, "") }()
 
 	// a has looked the room up and found no record; b places the room meanwhile
-	time.Sleep(200 * time.Millisecond)
+	select {
+	case <-a.lookedUp:
+	case <-time.After(5 * time.Second):
+		t.Fatal("held-up join did not look up the room")
+	}
 	require.NoError(t, allocatorOn(t, b, rc).SelectRoomNode(ctx, room, ""))
 	placed, err := rc.HGet(ctx, routing.NodeRoomKey, string(room)).Result()
 	require.NoError(t, err)
 	require.Equal(t, b.self.Id, placed)
 
-	close(a.pause)
+	resume()
 	require.NoError(t, <-aDone)
 	recorded, err := rc.HGet(ctx, routing.NodeRoomKey, string(room)).Result()
 	require.NoError(t, err)
@@ -184,4 +193,20 @@ func TestJoinBurstForAPlacedRoomSucceeds(t *testing.T) {
 		}
 	}
 	require.Empty(t, failed, "%d of %d joins failed", len(failed), joins)
+}
+
+// A route can outlive its node entry. Replacing it still requires the
+// exact node that the allocator observed.
+func TestPlacementReplacesOnlyTheMissingNode(t *testing.T) {
+	ctx := t.Context()
+	rc := redisClientDocker(t)
+	n := slowNodeOn(t, rc, 0)
+	room := livekit.RoomName(guid.New("RM_"))
+	require.NoError(t, n.SetNodeForRoom(ctx, room, "gone"))
+	require.NoError(t, allocatorOn(t, n, rc).SelectRoomNode(ctx, room, ""))
+	require.Equal(t, n.self.Id, rc.HGet(ctx, routing.NodeRoomKey, string(room)).Val())
+	holder, err := n.CompareAndSetNodeForRoom(ctx, room, "gone", "late")
+	require.NoError(t, err)
+	require.Equal(t, livekit.NodeID(n.self.Id), holder)
+	require.Equal(t, n.self.Id, rc.HGet(ctx, routing.NodeRoomKey, string(room)).Val())
 }

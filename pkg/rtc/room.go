@@ -145,6 +145,10 @@ type Room struct {
 	publisherUpdatesFlushQueued bool
 
 	closed chan struct{}
+	// cleaned is closed once the room's state (store, routing, manager entry) has been torn down.
+	cleaned     chan struct{}
+	cleanedOnce sync.Once
+	cleanupErr  error
 
 	// Join can notify the store while holding lock. Admission must not take
 	// that lock or hold a lock across I/O or participant shutdown.
@@ -157,7 +161,7 @@ type Room struct {
 	onParticipantJoined  func(p types.Participant)
 	onParticipantChanged func(p types.Participant)
 	onRoomUpdated        func()
-	onClose              func(types.RoomCloseReason) error
+	onClose              func(types.RoomCloseReason)
 
 	simulationLock                                 sync.Mutex
 	simulatedSpeakerUpdates                        map[livekit.ParticipantID]struct{}
@@ -309,6 +313,7 @@ func NewRoom(
 		publisherUpdatesSentAt:               make(map[livekit.ParticipantIdentity]time.Time),
 		closed:                               make(chan struct{}),
 		storeWritesDone:                      make(chan struct{}),
+		cleaned:                              make(chan struct{}),
 		trailer:                              []byte(utils.RandomSecret()),
 		disconnectSignalOnResumeParticipants: make(map[livekit.ParticipantIdentity]time.Time),
 		disconnectSignalOnResumeNoMessagesParticipants: make(map[livekit.ParticipantIdentity]*disconnectSignalOnResumeNoMessages),
@@ -865,16 +870,11 @@ func (r *Room) StoreWritesDone() <-chan struct{} {
 }
 
 func (r *Room) Close(reason types.RoomCloseReason) {
-	_ = r.CloseWithError(reason)
-}
-
-// CloseWithError reports the synchronous cleanup error to the caller that closes the room.
-func (r *Room) CloseWithError(reason types.RoomCloseReason) error {
 	r.lock.Lock()
 	select {
 	case <-r.closed:
 		r.lock.Unlock()
-		return nil
+		return
 	default:
 		// fall through
 	}
@@ -895,24 +895,25 @@ func (r *Room) CloseWithError(reason types.RoomCloseReason) error {
 	r.protoProxy.Stop()
 
 	if r.onClose != nil {
-		return r.onClose(reason)
+		r.onClose(reason)
 	}
-	return nil
 }
 
-func (r *Room) OnClose(f func(types.RoomCloseReason)) {
-	if f == nil {
-		r.onClose = nil
-		return
-	}
-	r.OnCloseWithError(func(reason types.RoomCloseReason) error {
-		f(reason)
-		return nil
+// Cleaned returns a channel closed once the room's shared state has been torn down after Close.
+func (r *Room) Cleaned() <-chan struct{} { return r.cleaned }
+
+// CleanupError returns the error of the teardown. It is only valid once Cleaned is closed.
+func (r *Room) CleanupError() error { return r.cleanupErr }
+
+// MarkCleaned is called by the room manager once teardown has finished, with its result.
+func (r *Room) MarkCleaned(err error) {
+	r.cleanedOnce.Do(func() {
+		r.cleanupErr = err
+		close(r.cleaned)
 	})
 }
 
-// OnCloseWithError registers a close callback whose error is returned by CloseWithError.
-func (r *Room) OnCloseWithError(f func(types.RoomCloseReason) error) {
+func (r *Room) OnClose(f func(types.RoomCloseReason)) {
 	r.onClose = f
 }
 

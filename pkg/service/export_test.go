@@ -28,3 +28,19 @@ func SetNoSubscriberRetry(timeout, interval time.Duration) func() {
 func (r *RoomManager) RoomWorkDrained() bool {
 	return len(r.reassertSlots) == 0 && r.idleCleanups.Load() == 0
 }
+
+// SetClosingRoomWait changes how long a create waits for a closing room, and returns a func that
+// restores it.
+func SetClosingRoomWait(wait time.Duration) func() {
+	prev := closingRoomWait
+	closingRoomWait = wait
+	return func() { closingRoomWait = prev }
+}
+
+// SetMaxRoomNameLocks changes how many room names can have a lock at the same time, and returns a
+// func that restores it.
+func SetMaxRoomNameLocks(n int) func() {
+	prev := maxRoomNameLocks
+	maxRoomNameLocks = n
+	return func() { maxRoomNameLocks = prev }
+}

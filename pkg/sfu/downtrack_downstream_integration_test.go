@@ -61,6 +61,7 @@ import (
 	"github.com/livekit/protocol/codecs/mime"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
+	"github.com/livekit/protocol/utils/mono"
 
 	. "github.com/livekit/livekit-server/pkg/sfu"
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
@@ -186,6 +187,7 @@ var (
 type downTrackHarness struct {
 	dt       *DownTrack
 	receiver *sfufakes.FakeTrackReceiver
+	listener *sfufakes.FakeDownTrackListener
 	pacer    pacer.Pacer
 	capture  *packetCapture
 	sender   *webrtc.PeerConnection
@@ -197,6 +199,13 @@ type downTrackHarness struct {
 func newBoundDownTrack(t *testing.T, h *vnettest.Hosts, factory *buffer.Factory, codecParams webrtc.RTPCodecParameters, p pacer.Pacer, meCfg vnettest.MediaEngineConfig, rcvOpts ...func(*sfufakes.FakeTrackReceiver)) *downTrackHarness {
 	t.Helper()
 
+	return newSeededDownTrack(t, h, factory, codecParams, p, meCfg, DownTrackState{}, rcvOpts...)
+}
+
+// newSeededDownTrack is newBoundDownTrack with state seeded before the DownTrack becomes writable.
+func newSeededDownTrack(t *testing.T, h *vnettest.Hosts, factory *buffer.Factory, codecParams webrtc.RTPCodecParameters, p pacer.Pacer, meCfg vnettest.MediaEngineConfig, state DownTrackState, rcvOpts ...func(*sfufakes.FakeTrackReceiver)) *downTrackHarness {
+	t.Helper()
+
 	sender := vnettest.NewPeerConnection(t, vnettest.PCConfig{Net: h.OfferNet, MediaEngine: meCfg, BufferFactory: factory.GetOrNew})
 	sub := vnettest.NewPeerConnection(t, vnettest.PCConfig{Net: h.AnswerNet, MediaEngine: meCfg, BufferFactory: factory.GetOrNew})
 	capture := captureTrack(sub)
@@ -205,13 +214,14 @@ func newBoundDownTrack(t *testing.T, h *vnettest.Hosts, factory *buffer.Factory,
 	for _, opt := range rcvOpts {
 		opt(rcv)
 	}
+	listener := &sfufakes.FakeDownTrackListener{}
 	dt, err := NewDownTrack(DownTrackParams{
 		Codecs:        []webrtc.RTPCodecParameters{codecParams},
 		Receiver:      rcv,
 		BufferFactory: factory,
 		Pacer:         p,
 		Logger:        logger.GetLogger(),
-		Listener:      &sfufakes.FakeDownTrackListener{},
+		Listener:      listener,
 		StreamID:      "fake-stream",
 		SubID:         "fake-sub",
 		MaxTrack:      500,
@@ -223,6 +233,7 @@ func newBoundDownTrack(t *testing.T, h *vnettest.Hosts, factory *buffer.Factory,
 	dt.SetTransceiver(tr)
 
 	vnettest.SignalPair(t, sender, sub)
+	dt.SeedState(state)
 	dt.SetConnected()
 
 	require.Eventually(t, func() bool {
@@ -232,6 +243,7 @@ func newBoundDownTrack(t *testing.T, h *vnettest.Hosts, factory *buffer.Factory,
 	return &downTrackHarness{
 		dt:       dt,
 		receiver: rcv,
+		listener: listener,
 		pacer:    p,
 		capture:  capture,
 		sender:   sender,
@@ -365,6 +377,121 @@ func TestDownTrackForwardsMedia(t *testing.T) {
 	// numbers must be contiguous.
 	for want := uint16(23333); want < 23333+numPackets; want++ {
 		require.True(t, seen[want], "sequence number %d was not forwarded", want)
+	}
+}
+
+func TestDownTrackReportsStreamStart(t *testing.T) {
+	h := vnettest.NewHosts(t)
+	factory := buffer.NewFactoryOfBufferFactory(500, 500).CreateBufferFactory()
+	p := discardPacer{pacer.NewPassThrough(logger.GetLogger(), newNullBWE())}
+	t.Cleanup(p.Stop)
+
+	sn := uint16(1000)
+	write := func(t *testing.T, dt *DownTrack, payloadSize int) int32 {
+		t.Helper()
+		ep, err := testutils.GetTestExtPacket(&testutils.TestExtPacketParams{
+			SequenceNumber: sn,
+			Timestamp:      uint32(sn) * 960,
+			SSRC:           0x12345678,
+			PayloadType:    111,
+			PayloadSize:    payloadSize,
+		})
+		require.NoError(t, err)
+		sn++
+		return dt.WriteRTP(ep, 0)
+	}
+	neverReports := func(t *testing.T, listener *sfufakes.FakeDownTrackListener, count int) {
+		t.Helper()
+		require.Never(t, func() bool { return listener.OnStreamStartedCallCount() > count }, 100*time.Millisecond, 10*time.Millisecond)
+	}
+
+	dh := newBoundDownTrack(t, h, factory, opusCodecParams, p, vnettest.MediaEngineConfig{})
+
+	require.Zero(t, write(t, dh.dt, 0))
+	neverReports(t, dh.listener, 0)
+
+	// time before the unmute is not part of the latency
+	const muted = 500 * time.Millisecond
+	dh.dt.Mute(true)
+	time.Sleep(muted)
+	dh.dt.Mute(false)
+
+	require.EqualValues(t, 1, write(t, dh.dt, 40))
+	require.Eventually(t, func() bool { return dh.listener.OnStreamStartedCallCount() == 1 }, time.Second, time.Millisecond)
+	latency := dh.listener.OnStreamStartedArgsForCall(0)
+	require.GreaterOrEqual(t, latency, time.Duration(0))
+	require.Less(t, latency, muted)
+
+	require.EqualValues(t, 1, write(t, dh.dt, 40))
+	neverReports(t, dh.listener, 1)
+
+	seeded := func(state DownTrackState) *downTrackHarness {
+		return newSeededDownTrack(t, vnettest.NewHosts(t), factory, opusCodecParams, p, vnettest.MediaEngineConfig{}, state)
+	}
+	reattached := seeded(dh.dt.GetState())
+	// migration seeds the forwarder, but not the stats
+	migrated := seeded(DownTrackState{ForwarderState: dh.dt.GetState().ForwarderState})
+	// the stats are still empty when it moves again
+	migratedAndReattached := seeded(migrated.dt.GetState())
+	for _, moved := range []*downTrackHarness{reattached, migrated, migratedAndReattached} {
+		require.EqualValues(t, 1, write(t, moved.dt, 40))
+		neverReports(t, moved.listener, 0)
+	}
+}
+
+func TestDownTrackStreamStartLatencyExcludesPublisherIdle(t *testing.T) {
+	const wait = 300 * time.Millisecond
+	long := -time.Hour
+	at := func(d time.Duration) *time.Duration { return &d }
+
+	// times are relative to the DownTrack becoming writable, the first packet is written after two waits
+	tests := []struct {
+		name          string
+		codec         webrtc.RTPCodecParameters
+		readyAt       *time.Duration
+		firstPacketAt *time.Duration
+		want          time.Duration
+	}{
+		{"publisher silent on a ready receiver", opusCodecParams, at(long), at(2 * wait), 0},
+		{"receiver ready late, publisher silent after", opusCodecParams, at(wait), at(2 * wait), wait},
+		{"receiver ready late, publisher already sending", opusCodecParams, at(2 * wait), at(2 * wait), 2 * wait},
+		{"publisher sent before the subscriber", opusCodecParams, at(long), at(long), 2 * wait},
+		{"first packet not known", opusCodecParams, at(long), nil, 2 * wait},
+		{"video", vp8CodecParams, at(long), at(2 * wait), 2 * wait},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			p := discardPacer{pacer.NewPassThrough(logger.GetLogger(), newNullBWE())}
+			t.Cleanup(p.Stop)
+			factory := buffer.NewFactoryOfBufferFactory(500, 500).CreateBufferFactory()
+			isVideo := mime.IsMimeTypeStringVideo(test.codec.MimeType)
+			dh := newBoundDownTrack(t, vnettest.NewHosts(t), factory, test.codec, p, vnettest.MediaEngineConfig{Video: isVideo})
+
+			writable := mono.Now()
+			resolve := func(offset *time.Duration) time.Time {
+				if offset == nil {
+					return time.Time{}
+				}
+				return writable.Add(*offset)
+			}
+			dh.receiver.GetStartTimesReturns(resolve(test.readyAt), resolve(test.firstPacketAt))
+			time.Sleep(2 * wait)
+
+			params := &testutils.TestExtPacketParams{SequenceNumber: 1000, Timestamp: 5000, SSRC: 0x12345678, PayloadType: 111, PayloadSize: 40}
+			ep, err := testutils.GetTestExtPacket(params)
+			if isVideo {
+				dh.dt.ForceForwardLayerForTest(buffer.VideoLayer{Spatial: 0, Temporal: 0})
+				params.PayloadType = 96
+				params.IsKeyFrame = true
+				ep, err = testutils.GetTestExtPacketVP8(params, &codec.VP8{FirstByte: 0x10, S: true, PictureID: 1, IsKeyFrame: true})
+			}
+			require.NoError(t, err)
+			require.EqualValues(t, 1, dh.dt.WriteRTP(ep, 0))
+			require.Eventually(t, func() bool { return dh.listener.OnStreamStartedCallCount() == 1 }, time.Second, time.Millisecond)
+			latency := dh.listener.OnStreamStartedArgsForCall(0)
+			require.GreaterOrEqual(t, latency, test.want)
+			require.Less(t, latency, test.want+wait)
+		})
 	}
 }
 

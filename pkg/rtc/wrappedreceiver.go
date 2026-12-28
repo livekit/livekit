@@ -19,6 +19,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/pion/webrtc/v4"
 	"go.uber.org/atomic"
@@ -455,6 +456,13 @@ func (d *DummyReceiver) GetTrackStats() *livekit.RTPStats {
 		return receiver.GetTrackStats()
 	}
 	return nil
+}
+
+func (d *DummyReceiver) GetStartTimes() (time.Time, time.Time) {
+	if receiver := d.getReceiver(); receiver != nil {
+		return receiver.GetStartTimes()
+	}
+	return time.Time{}, time.Time{}
 }
 
 func (d *DummyReceiver) AddOnReady(f func()) {

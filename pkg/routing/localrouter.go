@@ -66,6 +66,10 @@ func (r *LocalRouter) SetNodeForRoom(_ context.Context, _ livekit.RoomName, _ li
 	return nil
 }
 
+func (r *LocalRouter) GetOrClaimNodeForRoom(_ context.Context, _ livekit.RoomName, nodeID livekit.NodeID) (livekit.NodeID, error) {
+	return nodeID, nil
+}
+
 func (r *LocalRouter) CompareAndSetNodeForRoom(_ context.Context, _ livekit.RoomName, _ livekit.NodeID, nodeID livekit.NodeID) (livekit.NodeID, error) {
 	return nodeID, nil
 }

@@ -183,10 +183,9 @@ func (s *RoomService) DeleteRoom(ctx context.Context, req *livekit.DeleteRoomReq
 		return nil, err
 	}
 
-	// The manager already cleaned up the instance it closed. A room with
-	// this name may have been created again before the RPC returned.
+	res := &livekit.DeleteRoomResponse{}
 	RecordResponse(ctx, room)
-	return &livekit.DeleteRoomResponse{}, nil
+	return res, err
 }
 
 func (s *RoomService) ListParticipants(ctx context.Context, req *livekit.ListParticipantsRequest) (res *livekit.ListParticipantsResponse, err error) {

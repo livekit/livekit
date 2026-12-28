@@ -122,6 +122,7 @@ type BufferProvider interface {
 	GetAudioLevel() (float64, bool)
 	GetTemporalLayerFpsForSpatial(layer int32) []float32
 	GetStats() *livekit.RTPStats
+	GetFirstPacketTime() time.Time
 	GetDeltaStats() *StreamStatsWithLayers
 	GetDeltaStatsLite() *rtpstats.RTPDeltaInfoLite
 	GetLastSenderReportTime() time.Time
@@ -223,6 +224,7 @@ type BufferBase struct {
 	lastPliAt   atomic.Int64
 
 	rtpStats             *rtpstats.RTPStatsReceiver
+	firstPacketTime      time.Time // kept across stream restarts
 	ppsSnapshotId        uint32
 	rrSnapshotId         uint32
 	deltaStatsSnapshotId uint32
@@ -533,6 +535,9 @@ func (b *BufferBase) stopRTPStats(reason string) (stats *livekit.RTPStats, stats
 	if b.rtpStats != nil {
 		b.rtpStats.Stop()
 		stats = b.rtpStats.ToProto()
+		if b.firstPacketTime.IsZero() {
+			b.firstPacketTime = b.rtpStats.StartTime()
+		}
 
 		b.logger.Debugw(
 			"rtp stats",
@@ -1682,6 +1687,17 @@ func (b *BufferBase) GetStats() *livekit.RTPStats {
 	}
 
 	return b.rtpStats.ToProto()
+}
+
+// GetFirstPacketTime returns the mono time of the first packet with payload, zero if there is none.
+func (b *BufferBase) GetFirstPacketTime() time.Time {
+	b.RLock()
+	defer b.RUnlock()
+
+	if !b.firstPacketTime.IsZero() || b.rtpStats == nil {
+		return b.firstPacketTime
+	}
+	return b.rtpStats.StartTime()
 }
 
 func (b *BufferBase) GetDeltaStats() *StreamStatsWithLayers {

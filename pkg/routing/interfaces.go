@@ -134,6 +134,10 @@ type Router interface {
 
 	GetNodeForRoom(ctx context.Context, roomName livekit.RoomName) (*livekit.Node, error)
 	SetNodeForRoom(ctx context.Context, roomName livekit.RoomName, nodeId livekit.NodeID) error
+	// GetOrClaimNodeForRoom records nodeId as the node of the room if the room has none, in one step, and
+	// returns the node recorded for the room afterwards. That is nodeId if the claim succeeded, or the
+	// node that holds the room otherwise.
+	GetOrClaimNodeForRoom(ctx context.Context, roomName livekit.RoomName, nodeId livekit.NodeID) (livekit.NodeID, error)
 	// CompareAndSetNodeForRoom records nodeId for a room whose record is absent or names expected,
 	// and returns the node the record names after.
 	CompareAndSetNodeForRoom(ctx context.Context, roomName livekit.RoomName, expected livekit.NodeID, nodeId livekit.NodeID) (livekit.NodeID, error)

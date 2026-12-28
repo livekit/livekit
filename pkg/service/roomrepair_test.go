@@ -139,18 +139,22 @@ func TestParticipantWriteDuringLeave(t *testing.T) {
 				return
 			}
 
-			// Keep cleanup behind a repair so the next instance retains the store.
-			unlock := sync.OnceFunc(rm.roomLocks.lock(name))
+			// Check the participant before cleanup can hide a late write.
+			unlock, ok := rm.nameLocks.tryLock(name)
+			require.True(t, ok)
 			defer unlock()
 			room.Close(types.RoomCloseReasonIdleTimeout)
 			finishWrite()
+			require.Zero(t, router.ClearRoomStateCallCount())
+			_, err = store.LoadParticipant(ctx, name, p.Identity())
+			require.ErrorIs(t, err, ErrParticipantNotFound)
+			unlock()
 			next, err := rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: name})
 			require.NoError(t, err)
-			require.Equal(t, string(room.ID()), next.Sid)
+			require.NotEqual(t, string(room.ID()), next.Sid)
 			require.NotSame(t, room, rm.GetRoom(ctx, name))
-			unlock()
 			require.Eventually(t, rm.RoomWorkDrained, time.Second, time.Millisecond)
-			require.Zero(t, router.ClearRoomStateCallCount())
+			require.Equal(t, 1, router.ClearRoomStateCallCount())
 			_, err = store.LoadParticipant(ctx, name, p.Identity())
 			require.ErrorIs(t, err, ErrParticipantNotFound)
 		})

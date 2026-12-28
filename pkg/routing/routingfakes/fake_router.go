@@ -13,12 +13,8 @@ import (
 type FakeRouter struct {
 	ClearRoomStateStub        func(context.Context, livekit.RoomName, string) error
 	clearRoomStateMutex       sync.RWMutex
-	clearRoomStateArgsForCall []struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 string
-	}
-	clearRoomStateReturns struct {
+	clearRoomStateArgsForCall []FakeRouterClearRoomStateArgs
+	clearRoomStateReturns     struct {
 		result1 error
 	}
 	clearRoomStateReturnsOnCall map[int]struct {
@@ -26,13 +22,8 @@ type FakeRouter struct {
 	}
 	CompareAndSetNodeForRoomStub        func(context.Context, livekit.RoomName, livekit.NodeID, livekit.NodeID) (livekit.NodeID, error)
 	compareAndSetNodeForRoomMutex       sync.RWMutex
-	compareAndSetNodeForRoomArgsForCall []struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 livekit.NodeID
-		arg4 livekit.NodeID
-	}
-	compareAndSetNodeForRoomReturns struct {
+	compareAndSetNodeForRoomArgsForCall []FakeRouterCompareAndSetNodeForRoomArgs
+	compareAndSetNodeForRoomReturns     struct {
 		result1 livekit.NodeID
 		result2 error
 	}
@@ -42,12 +33,8 @@ type FakeRouter struct {
 	}
 	ConfirmRoomNodeStub        func(context.Context, livekit.RoomName, time.Duration) error
 	confirmRoomNodeMutex       sync.RWMutex
-	confirmRoomNodeArgsForCall []struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 time.Duration
-	}
-	confirmRoomNodeReturns struct {
+	confirmRoomNodeArgsForCall []FakeRouterConfirmRoomNodeArgs
+	confirmRoomNodeReturns     struct {
 		result1 error
 	}
 	confirmRoomNodeReturnsOnCall map[int]struct {
@@ -55,11 +42,8 @@ type FakeRouter struct {
 	}
 	CreateRoomStub        func(context.Context, *livekit.CreateRoomRequest) (*livekit.Room, error)
 	createRoomMutex       sync.RWMutex
-	createRoomArgsForCall []struct {
-		arg1 context.Context
-		arg2 *livekit.CreateRoomRequest
-	}
-	createRoomReturns struct {
+	createRoomArgsForCall []FakeRouterCreateRoomArgs
+	createRoomReturns     struct {
 		result1 *livekit.Room
 		result2 error
 	}
@@ -67,17 +51,13 @@ type FakeRouter struct {
 		result1 *livekit.Room
 		result2 error
 	}
-	DrainStub        func()
-	drainMutex       sync.RWMutex
-	drainArgsForCall []struct {
-	}
+	DrainStub                 func()
+	drainMutex                sync.RWMutex
+	drainArgsForCall          []struct{}
 	GetNodeForRoomStub        func(context.Context, livekit.RoomName) (*livekit.Node, error)
 	getNodeForRoomMutex       sync.RWMutex
-	getNodeForRoomArgsForCall []struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-	}
-	getNodeForRoomReturns struct {
+	getNodeForRoomArgsForCall []FakeRouterGetNodeForRoomArgs
+	getNodeForRoomReturns     struct {
 		result1 *livekit.Node
 		result2 error
 	}
@@ -85,11 +65,21 @@ type FakeRouter struct {
 		result1 *livekit.Node
 		result2 error
 	}
+	GetOrClaimNodeForRoomStub        func(context.Context, livekit.RoomName, livekit.NodeID) (livekit.NodeID, error)
+	getOrClaimNodeForRoomMutex       sync.RWMutex
+	getOrClaimNodeForRoomArgsForCall []FakeRouterGetOrClaimNodeForRoomArgs
+	getOrClaimNodeForRoomReturns     struct {
+		result1 livekit.NodeID
+		result2 error
+	}
+	getOrClaimNodeForRoomReturnsOnCall map[int]struct {
+		result1 livekit.NodeID
+		result2 error
+	}
 	GetRegionStub        func() string
 	getRegionMutex       sync.RWMutex
-	getRegionArgsForCall []struct {
-	}
-	getRegionReturns struct {
+	getRegionArgsForCall []struct{}
+	getRegionReturns     struct {
 		result1 string
 	}
 	getRegionReturnsOnCall map[int]struct {
@@ -97,12 +87,8 @@ type FakeRouter struct {
 	}
 	IsRoomNodeConfirmedStub        func(context.Context, livekit.RoomName, livekit.NodeID) (bool, error)
 	isRoomNodeConfirmedMutex       sync.RWMutex
-	isRoomNodeConfirmedArgsForCall []struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 livekit.NodeID
-	}
-	isRoomNodeConfirmedReturns struct {
+	isRoomNodeConfirmedArgsForCall []FakeRouterIsRoomNodeConfirmedArgs
+	isRoomNodeConfirmedReturns     struct {
 		result1 bool
 		result2 error
 	}
@@ -112,9 +98,8 @@ type FakeRouter struct {
 	}
 	ListNodesStub        func() ([]*livekit.Node, error)
 	listNodesMutex       sync.RWMutex
-	listNodesArgsForCall []struct {
-	}
-	listNodesReturns struct {
+	listNodesArgsForCall []struct{}
+	listNodesReturns     struct {
 		result1 []*livekit.Node
 		result2 error
 	}
@@ -124,11 +109,8 @@ type FakeRouter struct {
 	}
 	ReassertRoomNodeStub        func(context.Context, livekit.RoomName) (livekit.NodeID, bool, error)
 	reassertRoomNodeMutex       sync.RWMutex
-	reassertRoomNodeArgsForCall []struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-	}
-	reassertRoomNodeReturns struct {
+	reassertRoomNodeArgsForCall []FakeRouterReassertRoomNodeArgs
+	reassertRoomNodeReturns     struct {
 		result1 livekit.NodeID
 		result2 bool
 		result3 error
@@ -140,9 +122,8 @@ type FakeRouter struct {
 	}
 	RegisterNodeStub        func() error
 	registerNodeMutex       sync.RWMutex
-	registerNodeArgsForCall []struct {
-	}
-	registerNodeReturns struct {
+	registerNodeArgsForCall []struct{}
+	registerNodeReturns     struct {
 		result1 error
 	}
 	registerNodeReturnsOnCall map[int]struct {
@@ -150,11 +131,8 @@ type FakeRouter struct {
 	}
 	ReleaseRoomNodeStub        func(context.Context, livekit.RoomName) error
 	releaseRoomNodeMutex       sync.RWMutex
-	releaseRoomNodeArgsForCall []struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-	}
-	releaseRoomNodeReturns struct {
+	releaseRoomNodeArgsForCall []FakeRouterReleaseRoomNodeArgs
+	releaseRoomNodeReturns     struct {
 		result1 error
 	}
 	releaseRoomNodeReturnsOnCall map[int]struct {
@@ -162,9 +140,8 @@ type FakeRouter struct {
 	}
 	RemoveDeadNodesStub        func() error
 	removeDeadNodesMutex       sync.RWMutex
-	removeDeadNodesArgsForCall []struct {
-	}
-	removeDeadNodesReturns struct {
+	removeDeadNodesArgsForCall []struct{}
+	removeDeadNodesReturns     struct {
 		result1 error
 	}
 	removeDeadNodesReturnsOnCall map[int]struct {
@@ -172,12 +149,8 @@ type FakeRouter struct {
 	}
 	SetNodeForRoomStub        func(context.Context, livekit.RoomName, livekit.NodeID) error
 	setNodeForRoomMutex       sync.RWMutex
-	setNodeForRoomArgsForCall []struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 livekit.NodeID
-	}
-	setNodeForRoomReturns struct {
+	setNodeForRoomArgsForCall []FakeRouterSetNodeForRoomArgs
+	setNodeForRoomReturns     struct {
 		result1 error
 	}
 	setNodeForRoomReturnsOnCall map[int]struct {
@@ -185,9 +158,8 @@ type FakeRouter struct {
 	}
 	StartStub        func() error
 	startMutex       sync.RWMutex
-	startArgsForCall []struct {
-	}
-	startReturns struct {
+	startArgsForCall []struct{}
+	startReturns     struct {
 		result1 error
 	}
 	startReturnsOnCall map[int]struct {
@@ -195,12 +167,8 @@ type FakeRouter struct {
 	}
 	StartParticipantSignalStub        func(context.Context, livekit.RoomName, routing.ParticipantInit) (routing.StartParticipantSignalResults, error)
 	startParticipantSignalMutex       sync.RWMutex
-	startParticipantSignalArgsForCall []struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 routing.ParticipantInit
-	}
-	startParticipantSignalReturns struct {
+	startParticipantSignalArgsForCall []FakeRouterStartParticipantSignalArgs
+	startParticipantSignalReturns     struct {
 		result1 routing.StartParticipantSignalResults
 		result2 error
 	}
@@ -208,19 +176,13 @@ type FakeRouter struct {
 		result1 routing.StartParticipantSignalResults
 		result2 error
 	}
-	StopStub        func()
-	stopMutex       sync.RWMutex
-	stopArgsForCall []struct {
-	}
+	StopStub                    func()
+	stopMutex                   sync.RWMutex
+	stopArgsForCall             []struct{}
 	TakeOverRoomNodeStub        func(context.Context, livekit.RoomName, livekit.NodeID, bool) (livekit.NodeID, error)
 	takeOverRoomNodeMutex       sync.RWMutex
-	takeOverRoomNodeArgsForCall []struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 livekit.NodeID
-		arg4 bool
-	}
-	takeOverRoomNodeReturns struct {
+	takeOverRoomNodeArgsForCall []FakeRouterTakeOverRoomNodeArgs
+	takeOverRoomNodeReturns     struct {
 		result1 livekit.NodeID
 		result2 error
 	}
@@ -230,26 +192,104 @@ type FakeRouter struct {
 	}
 	UnregisterNodeStub        func() error
 	unregisterNodeMutex       sync.RWMutex
-	unregisterNodeArgsForCall []struct {
-	}
-	unregisterNodeReturns struct {
+	unregisterNodeArgsForCall []struct{}
+	unregisterNodeReturns     struct {
 		result1 error
 	}
 	unregisterNodeReturnsOnCall map[int]struct {
 		result1 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeRouterClearRoomStateArgs holds the arguments of one call to ClearRoomState.
+type FakeRouterClearRoomStateArgs struct {
+	Arg1 context.Context
+	Arg2 livekit.RoomName
+	Arg3 string
+}
+
+// FakeRouterCompareAndSetNodeForRoomArgs holds the arguments of one call to CompareAndSetNodeForRoom.
+type FakeRouterCompareAndSetNodeForRoomArgs struct {
+	Arg1 context.Context
+	Arg2 livekit.RoomName
+	Arg3 livekit.NodeID
+	Arg4 livekit.NodeID
+}
+
+// FakeRouterConfirmRoomNodeArgs holds the arguments of one call to ConfirmRoomNode.
+type FakeRouterConfirmRoomNodeArgs struct {
+	Arg1 context.Context
+	Arg2 livekit.RoomName
+	Arg3 time.Duration
+}
+
+// FakeRouterCreateRoomArgs holds the arguments of one call to CreateRoom.
+type FakeRouterCreateRoomArgs struct {
+	Arg1 context.Context
+	Arg2 *livekit.CreateRoomRequest
+}
+
+// FakeRouterGetNodeForRoomArgs holds the arguments of one call to GetNodeForRoom.
+type FakeRouterGetNodeForRoomArgs struct {
+	Arg1 context.Context
+	Arg2 livekit.RoomName
+}
+
+// FakeRouterGetOrClaimNodeForRoomArgs holds the arguments of one call to GetOrClaimNodeForRoom.
+type FakeRouterGetOrClaimNodeForRoomArgs struct {
+	Arg1 context.Context
+	Arg2 livekit.RoomName
+	Arg3 livekit.NodeID
+}
+
+// FakeRouterIsRoomNodeConfirmedArgs holds the arguments of one call to IsRoomNodeConfirmed.
+type FakeRouterIsRoomNodeConfirmedArgs struct {
+	Arg1 context.Context
+	Arg2 livekit.RoomName
+	Arg3 livekit.NodeID
+}
+
+// FakeRouterReassertRoomNodeArgs holds the arguments of one call to ReassertRoomNode.
+type FakeRouterReassertRoomNodeArgs struct {
+	Arg1 context.Context
+	Arg2 livekit.RoomName
+}
+
+// FakeRouterReleaseRoomNodeArgs holds the arguments of one call to ReleaseRoomNode.
+type FakeRouterReleaseRoomNodeArgs struct {
+	Arg1 context.Context
+	Arg2 livekit.RoomName
+}
+
+// FakeRouterSetNodeForRoomArgs holds the arguments of one call to SetNodeForRoom.
+type FakeRouterSetNodeForRoomArgs struct {
+	Arg1 context.Context
+	Arg2 livekit.RoomName
+	Arg3 livekit.NodeID
+}
+
+// FakeRouterStartParticipantSignalArgs holds the arguments of one call to StartParticipantSignal.
+type FakeRouterStartParticipantSignalArgs struct {
+	Arg1 context.Context
+	Arg2 livekit.RoomName
+	Arg3 routing.ParticipantInit
+}
+
+// FakeRouterTakeOverRoomNodeArgs holds the arguments of one call to TakeOverRoomNode.
+type FakeRouterTakeOverRoomNodeArgs struct {
+	Arg1 context.Context
+	Arg2 livekit.RoomName
+	Arg3 livekit.NodeID
+	Arg4 bool
 }
 
 func (fake *FakeRouter) ClearRoomState(arg1 context.Context, arg2 livekit.RoomName, arg3 string) error {
 	fake.clearRoomStateMutex.Lock()
 	ret, specificReturn := fake.clearRoomStateReturnsOnCall[len(fake.clearRoomStateArgsForCall)]
-	fake.clearRoomStateArgsForCall = append(fake.clearRoomStateArgsForCall, struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 string
-	}{arg1, arg2, arg3})
+	fake.clearRoomStateArgsForCall = append(fake.clearRoomStateArgsForCall, FakeRouterClearRoomStateArgs{arg1, arg2, arg3})
 	stub := fake.ClearRoomStateStub
 	fakeReturns := fake.clearRoomStateReturns
 	fake.recordInvocation("ClearRoomState", []interface{}{arg1, arg2, arg3})
@@ -279,7 +319,15 @@ func (fake *FakeRouter) ClearRoomStateArgsForCall(i int) (context.Context, livek
 	fake.clearRoomStateMutex.RLock()
 	defer fake.clearRoomStateMutex.RUnlock()
 	argsForCall := fake.clearRoomStateArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeRouter) ClearRoomStateArgs() []FakeRouterClearRoomStateArgs {
+	fake.clearRoomStateMutex.RLock()
+	defer fake.clearRoomStateMutex.RUnlock()
+	args := make([]FakeRouterClearRoomStateArgs, len(fake.clearRoomStateArgsForCall))
+	copy(args, fake.clearRoomStateArgsForCall)
+	return args
 }
 
 func (fake *FakeRouter) ClearRoomStateReturns(result1 error) {
@@ -308,12 +356,7 @@ func (fake *FakeRouter) ClearRoomStateReturnsOnCall(i int, result1 error) {
 func (fake *FakeRouter) CompareAndSetNodeForRoom(arg1 context.Context, arg2 livekit.RoomName, arg3 livekit.NodeID, arg4 livekit.NodeID) (livekit.NodeID, error) {
 	fake.compareAndSetNodeForRoomMutex.Lock()
 	ret, specificReturn := fake.compareAndSetNodeForRoomReturnsOnCall[len(fake.compareAndSetNodeForRoomArgsForCall)]
-	fake.compareAndSetNodeForRoomArgsForCall = append(fake.compareAndSetNodeForRoomArgsForCall, struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 livekit.NodeID
-		arg4 livekit.NodeID
-	}{arg1, arg2, arg3, arg4})
+	fake.compareAndSetNodeForRoomArgsForCall = append(fake.compareAndSetNodeForRoomArgsForCall, FakeRouterCompareAndSetNodeForRoomArgs{arg1, arg2, arg3, arg4})
 	stub := fake.CompareAndSetNodeForRoomStub
 	fakeReturns := fake.compareAndSetNodeForRoomReturns
 	fake.recordInvocation("CompareAndSetNodeForRoom", []interface{}{arg1, arg2, arg3, arg4})
@@ -343,7 +386,15 @@ func (fake *FakeRouter) CompareAndSetNodeForRoomArgsForCall(i int) (context.Cont
 	fake.compareAndSetNodeForRoomMutex.RLock()
 	defer fake.compareAndSetNodeForRoomMutex.RUnlock()
 	argsForCall := fake.compareAndSetNodeForRoomArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakeRouter) CompareAndSetNodeForRoomArgs() []FakeRouterCompareAndSetNodeForRoomArgs {
+	fake.compareAndSetNodeForRoomMutex.RLock()
+	defer fake.compareAndSetNodeForRoomMutex.RUnlock()
+	args := make([]FakeRouterCompareAndSetNodeForRoomArgs, len(fake.compareAndSetNodeForRoomArgsForCall))
+	copy(args, fake.compareAndSetNodeForRoomArgsForCall)
+	return args
 }
 
 func (fake *FakeRouter) CompareAndSetNodeForRoomReturns(result1 livekit.NodeID, result2 error) {
@@ -375,11 +426,7 @@ func (fake *FakeRouter) CompareAndSetNodeForRoomReturnsOnCall(i int, result1 liv
 func (fake *FakeRouter) ConfirmRoomNode(arg1 context.Context, arg2 livekit.RoomName, arg3 time.Duration) error {
 	fake.confirmRoomNodeMutex.Lock()
 	ret, specificReturn := fake.confirmRoomNodeReturnsOnCall[len(fake.confirmRoomNodeArgsForCall)]
-	fake.confirmRoomNodeArgsForCall = append(fake.confirmRoomNodeArgsForCall, struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 time.Duration
-	}{arg1, arg2, arg3})
+	fake.confirmRoomNodeArgsForCall = append(fake.confirmRoomNodeArgsForCall, FakeRouterConfirmRoomNodeArgs{arg1, arg2, arg3})
 	stub := fake.ConfirmRoomNodeStub
 	fakeReturns := fake.confirmRoomNodeReturns
 	fake.recordInvocation("ConfirmRoomNode", []interface{}{arg1, arg2, arg3})
@@ -409,7 +456,15 @@ func (fake *FakeRouter) ConfirmRoomNodeArgsForCall(i int) (context.Context, live
 	fake.confirmRoomNodeMutex.RLock()
 	defer fake.confirmRoomNodeMutex.RUnlock()
 	argsForCall := fake.confirmRoomNodeArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeRouter) ConfirmRoomNodeArgs() []FakeRouterConfirmRoomNodeArgs {
+	fake.confirmRoomNodeMutex.RLock()
+	defer fake.confirmRoomNodeMutex.RUnlock()
+	args := make([]FakeRouterConfirmRoomNodeArgs, len(fake.confirmRoomNodeArgsForCall))
+	copy(args, fake.confirmRoomNodeArgsForCall)
+	return args
 }
 
 func (fake *FakeRouter) ConfirmRoomNodeReturns(result1 error) {
@@ -438,10 +493,7 @@ func (fake *FakeRouter) ConfirmRoomNodeReturnsOnCall(i int, result1 error) {
 func (fake *FakeRouter) CreateRoom(arg1 context.Context, arg2 *livekit.CreateRoomRequest) (*livekit.Room, error) {
 	fake.createRoomMutex.Lock()
 	ret, specificReturn := fake.createRoomReturnsOnCall[len(fake.createRoomArgsForCall)]
-	fake.createRoomArgsForCall = append(fake.createRoomArgsForCall, struct {
-		arg1 context.Context
-		arg2 *livekit.CreateRoomRequest
-	}{arg1, arg2})
+	fake.createRoomArgsForCall = append(fake.createRoomArgsForCall, FakeRouterCreateRoomArgs{arg1, arg2})
 	stub := fake.CreateRoomStub
 	fakeReturns := fake.createRoomReturns
 	fake.recordInvocation("CreateRoom", []interface{}{arg1, arg2})
@@ -471,7 +523,15 @@ func (fake *FakeRouter) CreateRoomArgsForCall(i int) (context.Context, *livekit.
 	fake.createRoomMutex.RLock()
 	defer fake.createRoomMutex.RUnlock()
 	argsForCall := fake.createRoomArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeRouter) CreateRoomArgs() []FakeRouterCreateRoomArgs {
+	fake.createRoomMutex.RLock()
+	defer fake.createRoomMutex.RUnlock()
+	args := make([]FakeRouterCreateRoomArgs, len(fake.createRoomArgsForCall))
+	copy(args, fake.createRoomArgsForCall)
+	return args
 }
 
 func (fake *FakeRouter) CreateRoomReturns(result1 *livekit.Room, result2 error) {
@@ -502,13 +562,12 @@ func (fake *FakeRouter) CreateRoomReturnsOnCall(i int, result1 *livekit.Room, re
 
 func (fake *FakeRouter) Drain() {
 	fake.drainMutex.Lock()
-	fake.drainArgsForCall = append(fake.drainArgsForCall, struct {
-	}{})
+	fake.drainArgsForCall = append(fake.drainArgsForCall, struct{}{})
 	stub := fake.DrainStub
 	fake.recordInvocation("Drain", []interface{}{})
 	fake.drainMutex.Unlock()
 	if stub != nil {
-		fake.DrainStub()
+		stub()
 	}
 }
 
@@ -527,10 +586,7 @@ func (fake *FakeRouter) DrainCalls(stub func()) {
 func (fake *FakeRouter) GetNodeForRoom(arg1 context.Context, arg2 livekit.RoomName) (*livekit.Node, error) {
 	fake.getNodeForRoomMutex.Lock()
 	ret, specificReturn := fake.getNodeForRoomReturnsOnCall[len(fake.getNodeForRoomArgsForCall)]
-	fake.getNodeForRoomArgsForCall = append(fake.getNodeForRoomArgsForCall, struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-	}{arg1, arg2})
+	fake.getNodeForRoomArgsForCall = append(fake.getNodeForRoomArgsForCall, FakeRouterGetNodeForRoomArgs{arg1, arg2})
 	stub := fake.GetNodeForRoomStub
 	fakeReturns := fake.getNodeForRoomReturns
 	fake.recordInvocation("GetNodeForRoom", []interface{}{arg1, arg2})
@@ -560,7 +616,15 @@ func (fake *FakeRouter) GetNodeForRoomArgsForCall(i int) (context.Context, livek
 	fake.getNodeForRoomMutex.RLock()
 	defer fake.getNodeForRoomMutex.RUnlock()
 	argsForCall := fake.getNodeForRoomArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeRouter) GetNodeForRoomArgs() []FakeRouterGetNodeForRoomArgs {
+	fake.getNodeForRoomMutex.RLock()
+	defer fake.getNodeForRoomMutex.RUnlock()
+	args := make([]FakeRouterGetNodeForRoomArgs, len(fake.getNodeForRoomArgsForCall))
+	copy(args, fake.getNodeForRoomArgsForCall)
+	return args
 }
 
 func (fake *FakeRouter) GetNodeForRoomReturns(result1 *livekit.Node, result2 error) {
@@ -589,11 +653,80 @@ func (fake *FakeRouter) GetNodeForRoomReturnsOnCall(i int, result1 *livekit.Node
 	}{result1, result2}
 }
 
+func (fake *FakeRouter) GetOrClaimNodeForRoom(arg1 context.Context, arg2 livekit.RoomName, arg3 livekit.NodeID) (livekit.NodeID, error) {
+	fake.getOrClaimNodeForRoomMutex.Lock()
+	ret, specificReturn := fake.getOrClaimNodeForRoomReturnsOnCall[len(fake.getOrClaimNodeForRoomArgsForCall)]
+	fake.getOrClaimNodeForRoomArgsForCall = append(fake.getOrClaimNodeForRoomArgsForCall, FakeRouterGetOrClaimNodeForRoomArgs{arg1, arg2, arg3})
+	stub := fake.GetOrClaimNodeForRoomStub
+	fakeReturns := fake.getOrClaimNodeForRoomReturns
+	fake.recordInvocation("GetOrClaimNodeForRoom", []interface{}{arg1, arg2, arg3})
+	fake.getOrClaimNodeForRoomMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2, arg3)
+	}
+	if specificReturn {
+		return ret.result1, ret.result2
+	}
+	return fakeReturns.result1, fakeReturns.result2
+}
+
+func (fake *FakeRouter) GetOrClaimNodeForRoomCallCount() int {
+	fake.getOrClaimNodeForRoomMutex.RLock()
+	defer fake.getOrClaimNodeForRoomMutex.RUnlock()
+	return len(fake.getOrClaimNodeForRoomArgsForCall)
+}
+
+func (fake *FakeRouter) GetOrClaimNodeForRoomCalls(stub func(context.Context, livekit.RoomName, livekit.NodeID) (livekit.NodeID, error)) {
+	fake.getOrClaimNodeForRoomMutex.Lock()
+	defer fake.getOrClaimNodeForRoomMutex.Unlock()
+	fake.GetOrClaimNodeForRoomStub = stub
+}
+
+func (fake *FakeRouter) GetOrClaimNodeForRoomArgsForCall(i int) (context.Context, livekit.RoomName, livekit.NodeID) {
+	fake.getOrClaimNodeForRoomMutex.RLock()
+	defer fake.getOrClaimNodeForRoomMutex.RUnlock()
+	argsForCall := fake.getOrClaimNodeForRoomArgsForCall[i]
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeRouter) GetOrClaimNodeForRoomArgs() []FakeRouterGetOrClaimNodeForRoomArgs {
+	fake.getOrClaimNodeForRoomMutex.RLock()
+	defer fake.getOrClaimNodeForRoomMutex.RUnlock()
+	args := make([]FakeRouterGetOrClaimNodeForRoomArgs, len(fake.getOrClaimNodeForRoomArgsForCall))
+	copy(args, fake.getOrClaimNodeForRoomArgsForCall)
+	return args
+}
+
+func (fake *FakeRouter) GetOrClaimNodeForRoomReturns(result1 livekit.NodeID, result2 error) {
+	fake.getOrClaimNodeForRoomMutex.Lock()
+	defer fake.getOrClaimNodeForRoomMutex.Unlock()
+	fake.GetOrClaimNodeForRoomStub = nil
+	fake.getOrClaimNodeForRoomReturns = struct {
+		result1 livekit.NodeID
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeRouter) GetOrClaimNodeForRoomReturnsOnCall(i int, result1 livekit.NodeID, result2 error) {
+	fake.getOrClaimNodeForRoomMutex.Lock()
+	defer fake.getOrClaimNodeForRoomMutex.Unlock()
+	fake.GetOrClaimNodeForRoomStub = nil
+	if fake.getOrClaimNodeForRoomReturnsOnCall == nil {
+		fake.getOrClaimNodeForRoomReturnsOnCall = make(map[int]struct {
+			result1 livekit.NodeID
+			result2 error
+		})
+	}
+	fake.getOrClaimNodeForRoomReturnsOnCall[i] = struct {
+		result1 livekit.NodeID
+		result2 error
+	}{result1, result2}
+}
+
 func (fake *FakeRouter) GetRegion() string {
 	fake.getRegionMutex.Lock()
 	ret, specificReturn := fake.getRegionReturnsOnCall[len(fake.getRegionArgsForCall)]
-	fake.getRegionArgsForCall = append(fake.getRegionArgsForCall, struct {
-	}{})
+	fake.getRegionArgsForCall = append(fake.getRegionArgsForCall, struct{}{})
 	stub := fake.GetRegionStub
 	fakeReturns := fake.getRegionReturns
 	fake.recordInvocation("GetRegion", []interface{}{})
@@ -645,11 +778,7 @@ func (fake *FakeRouter) GetRegionReturnsOnCall(i int, result1 string) {
 func (fake *FakeRouter) IsRoomNodeConfirmed(arg1 context.Context, arg2 livekit.RoomName, arg3 livekit.NodeID) (bool, error) {
 	fake.isRoomNodeConfirmedMutex.Lock()
 	ret, specificReturn := fake.isRoomNodeConfirmedReturnsOnCall[len(fake.isRoomNodeConfirmedArgsForCall)]
-	fake.isRoomNodeConfirmedArgsForCall = append(fake.isRoomNodeConfirmedArgsForCall, struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 livekit.NodeID
-	}{arg1, arg2, arg3})
+	fake.isRoomNodeConfirmedArgsForCall = append(fake.isRoomNodeConfirmedArgsForCall, FakeRouterIsRoomNodeConfirmedArgs{arg1, arg2, arg3})
 	stub := fake.IsRoomNodeConfirmedStub
 	fakeReturns := fake.isRoomNodeConfirmedReturns
 	fake.recordInvocation("IsRoomNodeConfirmed", []interface{}{arg1, arg2, arg3})
@@ -679,7 +808,15 @@ func (fake *FakeRouter) IsRoomNodeConfirmedArgsForCall(i int) (context.Context, 
 	fake.isRoomNodeConfirmedMutex.RLock()
 	defer fake.isRoomNodeConfirmedMutex.RUnlock()
 	argsForCall := fake.isRoomNodeConfirmedArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeRouter) IsRoomNodeConfirmedArgs() []FakeRouterIsRoomNodeConfirmedArgs {
+	fake.isRoomNodeConfirmedMutex.RLock()
+	defer fake.isRoomNodeConfirmedMutex.RUnlock()
+	args := make([]FakeRouterIsRoomNodeConfirmedArgs, len(fake.isRoomNodeConfirmedArgsForCall))
+	copy(args, fake.isRoomNodeConfirmedArgsForCall)
+	return args
 }
 
 func (fake *FakeRouter) IsRoomNodeConfirmedReturns(result1 bool, result2 error) {
@@ -711,8 +848,7 @@ func (fake *FakeRouter) IsRoomNodeConfirmedReturnsOnCall(i int, result1 bool, re
 func (fake *FakeRouter) ListNodes() ([]*livekit.Node, error) {
 	fake.listNodesMutex.Lock()
 	ret, specificReturn := fake.listNodesReturnsOnCall[len(fake.listNodesArgsForCall)]
-	fake.listNodesArgsForCall = append(fake.listNodesArgsForCall, struct {
-	}{})
+	fake.listNodesArgsForCall = append(fake.listNodesArgsForCall, struct{}{})
 	stub := fake.ListNodesStub
 	fakeReturns := fake.listNodesReturns
 	fake.recordInvocation("ListNodes", []interface{}{})
@@ -767,10 +903,7 @@ func (fake *FakeRouter) ListNodesReturnsOnCall(i int, result1 []*livekit.Node, r
 func (fake *FakeRouter) ReassertRoomNode(arg1 context.Context, arg2 livekit.RoomName) (livekit.NodeID, bool, error) {
 	fake.reassertRoomNodeMutex.Lock()
 	ret, specificReturn := fake.reassertRoomNodeReturnsOnCall[len(fake.reassertRoomNodeArgsForCall)]
-	fake.reassertRoomNodeArgsForCall = append(fake.reassertRoomNodeArgsForCall, struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-	}{arg1, arg2})
+	fake.reassertRoomNodeArgsForCall = append(fake.reassertRoomNodeArgsForCall, FakeRouterReassertRoomNodeArgs{arg1, arg2})
 	stub := fake.ReassertRoomNodeStub
 	fakeReturns := fake.reassertRoomNodeReturns
 	fake.recordInvocation("ReassertRoomNode", []interface{}{arg1, arg2})
@@ -800,7 +933,15 @@ func (fake *FakeRouter) ReassertRoomNodeArgsForCall(i int) (context.Context, liv
 	fake.reassertRoomNodeMutex.RLock()
 	defer fake.reassertRoomNodeMutex.RUnlock()
 	argsForCall := fake.reassertRoomNodeArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeRouter) ReassertRoomNodeArgs() []FakeRouterReassertRoomNodeArgs {
+	fake.reassertRoomNodeMutex.RLock()
+	defer fake.reassertRoomNodeMutex.RUnlock()
+	args := make([]FakeRouterReassertRoomNodeArgs, len(fake.reassertRoomNodeArgsForCall))
+	copy(args, fake.reassertRoomNodeArgsForCall)
+	return args
 }
 
 func (fake *FakeRouter) ReassertRoomNodeReturns(result1 livekit.NodeID, result2 bool, result3 error) {
@@ -835,8 +976,7 @@ func (fake *FakeRouter) ReassertRoomNodeReturnsOnCall(i int, result1 livekit.Nod
 func (fake *FakeRouter) RegisterNode() error {
 	fake.registerNodeMutex.Lock()
 	ret, specificReturn := fake.registerNodeReturnsOnCall[len(fake.registerNodeArgsForCall)]
-	fake.registerNodeArgsForCall = append(fake.registerNodeArgsForCall, struct {
-	}{})
+	fake.registerNodeArgsForCall = append(fake.registerNodeArgsForCall, struct{}{})
 	stub := fake.RegisterNodeStub
 	fakeReturns := fake.registerNodeReturns
 	fake.recordInvocation("RegisterNode", []interface{}{})
@@ -888,10 +1028,7 @@ func (fake *FakeRouter) RegisterNodeReturnsOnCall(i int, result1 error) {
 func (fake *FakeRouter) ReleaseRoomNode(arg1 context.Context, arg2 livekit.RoomName) error {
 	fake.releaseRoomNodeMutex.Lock()
 	ret, specificReturn := fake.releaseRoomNodeReturnsOnCall[len(fake.releaseRoomNodeArgsForCall)]
-	fake.releaseRoomNodeArgsForCall = append(fake.releaseRoomNodeArgsForCall, struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-	}{arg1, arg2})
+	fake.releaseRoomNodeArgsForCall = append(fake.releaseRoomNodeArgsForCall, FakeRouterReleaseRoomNodeArgs{arg1, arg2})
 	stub := fake.ReleaseRoomNodeStub
 	fakeReturns := fake.releaseRoomNodeReturns
 	fake.recordInvocation("ReleaseRoomNode", []interface{}{arg1, arg2})
@@ -921,7 +1058,15 @@ func (fake *FakeRouter) ReleaseRoomNodeArgsForCall(i int) (context.Context, live
 	fake.releaseRoomNodeMutex.RLock()
 	defer fake.releaseRoomNodeMutex.RUnlock()
 	argsForCall := fake.releaseRoomNodeArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeRouter) ReleaseRoomNodeArgs() []FakeRouterReleaseRoomNodeArgs {
+	fake.releaseRoomNodeMutex.RLock()
+	defer fake.releaseRoomNodeMutex.RUnlock()
+	args := make([]FakeRouterReleaseRoomNodeArgs, len(fake.releaseRoomNodeArgsForCall))
+	copy(args, fake.releaseRoomNodeArgsForCall)
+	return args
 }
 
 func (fake *FakeRouter) ReleaseRoomNodeReturns(result1 error) {
@@ -950,8 +1095,7 @@ func (fake *FakeRouter) ReleaseRoomNodeReturnsOnCall(i int, result1 error) {
 func (fake *FakeRouter) RemoveDeadNodes() error {
 	fake.removeDeadNodesMutex.Lock()
 	ret, specificReturn := fake.removeDeadNodesReturnsOnCall[len(fake.removeDeadNodesArgsForCall)]
-	fake.removeDeadNodesArgsForCall = append(fake.removeDeadNodesArgsForCall, struct {
-	}{})
+	fake.removeDeadNodesArgsForCall = append(fake.removeDeadNodesArgsForCall, struct{}{})
 	stub := fake.RemoveDeadNodesStub
 	fakeReturns := fake.removeDeadNodesReturns
 	fake.recordInvocation("RemoveDeadNodes", []interface{}{})
@@ -1003,11 +1147,7 @@ func (fake *FakeRouter) RemoveDeadNodesReturnsOnCall(i int, result1 error) {
 func (fake *FakeRouter) SetNodeForRoom(arg1 context.Context, arg2 livekit.RoomName, arg3 livekit.NodeID) error {
 	fake.setNodeForRoomMutex.Lock()
 	ret, specificReturn := fake.setNodeForRoomReturnsOnCall[len(fake.setNodeForRoomArgsForCall)]
-	fake.setNodeForRoomArgsForCall = append(fake.setNodeForRoomArgsForCall, struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 livekit.NodeID
-	}{arg1, arg2, arg3})
+	fake.setNodeForRoomArgsForCall = append(fake.setNodeForRoomArgsForCall, FakeRouterSetNodeForRoomArgs{arg1, arg2, arg3})
 	stub := fake.SetNodeForRoomStub
 	fakeReturns := fake.setNodeForRoomReturns
 	fake.recordInvocation("SetNodeForRoom", []interface{}{arg1, arg2, arg3})
@@ -1037,7 +1177,15 @@ func (fake *FakeRouter) SetNodeForRoomArgsForCall(i int) (context.Context, livek
 	fake.setNodeForRoomMutex.RLock()
 	defer fake.setNodeForRoomMutex.RUnlock()
 	argsForCall := fake.setNodeForRoomArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeRouter) SetNodeForRoomArgs() []FakeRouterSetNodeForRoomArgs {
+	fake.setNodeForRoomMutex.RLock()
+	defer fake.setNodeForRoomMutex.RUnlock()
+	args := make([]FakeRouterSetNodeForRoomArgs, len(fake.setNodeForRoomArgsForCall))
+	copy(args, fake.setNodeForRoomArgsForCall)
+	return args
 }
 
 func (fake *FakeRouter) SetNodeForRoomReturns(result1 error) {
@@ -1066,8 +1214,7 @@ func (fake *FakeRouter) SetNodeForRoomReturnsOnCall(i int, result1 error) {
 func (fake *FakeRouter) Start() error {
 	fake.startMutex.Lock()
 	ret, specificReturn := fake.startReturnsOnCall[len(fake.startArgsForCall)]
-	fake.startArgsForCall = append(fake.startArgsForCall, struct {
-	}{})
+	fake.startArgsForCall = append(fake.startArgsForCall, struct{}{})
 	stub := fake.StartStub
 	fakeReturns := fake.startReturns
 	fake.recordInvocation("Start", []interface{}{})
@@ -1119,11 +1266,7 @@ func (fake *FakeRouter) StartReturnsOnCall(i int, result1 error) {
 func (fake *FakeRouter) StartParticipantSignal(arg1 context.Context, arg2 livekit.RoomName, arg3 routing.ParticipantInit) (routing.StartParticipantSignalResults, error) {
 	fake.startParticipantSignalMutex.Lock()
 	ret, specificReturn := fake.startParticipantSignalReturnsOnCall[len(fake.startParticipantSignalArgsForCall)]
-	fake.startParticipantSignalArgsForCall = append(fake.startParticipantSignalArgsForCall, struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 routing.ParticipantInit
-	}{arg1, arg2, arg3})
+	fake.startParticipantSignalArgsForCall = append(fake.startParticipantSignalArgsForCall, FakeRouterStartParticipantSignalArgs{arg1, arg2, arg3})
 	stub := fake.StartParticipantSignalStub
 	fakeReturns := fake.startParticipantSignalReturns
 	fake.recordInvocation("StartParticipantSignal", []interface{}{arg1, arg2, arg3})
@@ -1153,7 +1296,15 @@ func (fake *FakeRouter) StartParticipantSignalArgsForCall(i int) (context.Contex
 	fake.startParticipantSignalMutex.RLock()
 	defer fake.startParticipantSignalMutex.RUnlock()
 	argsForCall := fake.startParticipantSignalArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeRouter) StartParticipantSignalArgs() []FakeRouterStartParticipantSignalArgs {
+	fake.startParticipantSignalMutex.RLock()
+	defer fake.startParticipantSignalMutex.RUnlock()
+	args := make([]FakeRouterStartParticipantSignalArgs, len(fake.startParticipantSignalArgsForCall))
+	copy(args, fake.startParticipantSignalArgsForCall)
+	return args
 }
 
 func (fake *FakeRouter) StartParticipantSignalReturns(result1 routing.StartParticipantSignalResults, result2 error) {
@@ -1184,13 +1335,12 @@ func (fake *FakeRouter) StartParticipantSignalReturnsOnCall(i int, result1 routi
 
 func (fake *FakeRouter) Stop() {
 	fake.stopMutex.Lock()
-	fake.stopArgsForCall = append(fake.stopArgsForCall, struct {
-	}{})
+	fake.stopArgsForCall = append(fake.stopArgsForCall, struct{}{})
 	stub := fake.StopStub
 	fake.recordInvocation("Stop", []interface{}{})
 	fake.stopMutex.Unlock()
 	if stub != nil {
-		fake.StopStub()
+		stub()
 	}
 }
 
@@ -1209,12 +1359,7 @@ func (fake *FakeRouter) StopCalls(stub func()) {
 func (fake *FakeRouter) TakeOverRoomNode(arg1 context.Context, arg2 livekit.RoomName, arg3 livekit.NodeID, arg4 bool) (livekit.NodeID, error) {
 	fake.takeOverRoomNodeMutex.Lock()
 	ret, specificReturn := fake.takeOverRoomNodeReturnsOnCall[len(fake.takeOverRoomNodeArgsForCall)]
-	fake.takeOverRoomNodeArgsForCall = append(fake.takeOverRoomNodeArgsForCall, struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 livekit.NodeID
-		arg4 bool
-	}{arg1, arg2, arg3, arg4})
+	fake.takeOverRoomNodeArgsForCall = append(fake.takeOverRoomNodeArgsForCall, FakeRouterTakeOverRoomNodeArgs{arg1, arg2, arg3, arg4})
 	stub := fake.TakeOverRoomNodeStub
 	fakeReturns := fake.takeOverRoomNodeReturns
 	fake.recordInvocation("TakeOverRoomNode", []interface{}{arg1, arg2, arg3, arg4})
@@ -1244,7 +1389,15 @@ func (fake *FakeRouter) TakeOverRoomNodeArgsForCall(i int) (context.Context, liv
 	fake.takeOverRoomNodeMutex.RLock()
 	defer fake.takeOverRoomNodeMutex.RUnlock()
 	argsForCall := fake.takeOverRoomNodeArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakeRouter) TakeOverRoomNodeArgs() []FakeRouterTakeOverRoomNodeArgs {
+	fake.takeOverRoomNodeMutex.RLock()
+	defer fake.takeOverRoomNodeMutex.RUnlock()
+	args := make([]FakeRouterTakeOverRoomNodeArgs, len(fake.takeOverRoomNodeArgsForCall))
+	copy(args, fake.takeOverRoomNodeArgsForCall)
+	return args
 }
 
 func (fake *FakeRouter) TakeOverRoomNodeReturns(result1 livekit.NodeID, result2 error) {
@@ -1276,8 +1429,7 @@ func (fake *FakeRouter) TakeOverRoomNodeReturnsOnCall(i int, result1 livekit.Nod
 func (fake *FakeRouter) UnregisterNode() error {
 	fake.unregisterNodeMutex.Lock()
 	ret, specificReturn := fake.unregisterNodeReturnsOnCall[len(fake.unregisterNodeArgsForCall)]
-	fake.unregisterNodeArgsForCall = append(fake.unregisterNodeArgsForCall, struct {
-	}{})
+	fake.unregisterNodeArgsForCall = append(fake.unregisterNodeArgsForCall, struct{}{})
 	stub := fake.UnregisterNodeStub
 	fakeReturns := fake.unregisterNodeReturns
 	fake.recordInvocation("UnregisterNode", []interface{}{})
@@ -1336,9 +1488,18 @@ func (fake *FakeRouter) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeRouter) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeRouter) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

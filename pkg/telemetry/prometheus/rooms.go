@@ -57,6 +57,9 @@ var (
 	promSubscribePaceShadow                *prometheus.HistogramVec
 
 	promPeerConnection *prometheus.CounterVec
+
+	// milliseconds
+	pubSubTimeBuckets = []float64{20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 30000}
 )
 
 func initRoomStats(nodeID string, nodeType livekit.NodeType) {
@@ -149,7 +152,7 @@ func initRoomStats(nodeID string, nodeType livekit.NodeType) {
 		Subsystem:   "pubsubtime",
 		Name:        "ms",
 		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
-		Buckets:     []float64{100, 200, 500, 700, 1000, 5000, 10000},
+		Buckets:     pubSubTimeBuckets,
 	}, append(promStreamLabels, "sdk", "kind", "count"))
 	promPubSubOutcome = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace:   livekitNamespace,
@@ -157,7 +160,7 @@ func initRoomStats(nodeID string, nodeType livekit.NodeType) {
 		Name:        "outcome_ms",
 		Help:        "Time to publish or subscribe a track, one sample per attempt. A failed attempt records the time it failed at.",
 		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
-		Buckets:     []float64{100, 200, 500, 1000, 2000, 5000, 10000, 15000},
+		Buckets:     pubSubTimeBuckets,
 	}, []string{"direction", "type", "outcome"})
 	promSubscribePaceShadow = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace:   livekitNamespace,

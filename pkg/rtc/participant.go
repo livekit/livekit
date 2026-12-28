@@ -356,15 +356,16 @@ type ParticipantImpl struct {
 	dirty   atomic.Bool
 	version atomic.Uint32
 
+	migrateStateLock            sync.Mutex   // serializes state transitions
 	migrateState                atomic.Value // types.MigrateState
 	migratedTracksPublishedFuse core.Fuse
+	migrationCompleteFuse       core.Fuse
 
 	onClose            map[string]func(types.LocalParticipant)
 	onClaimsChanged    func(participant types.LocalParticipant)
 	onICEConfigChanged func(participant types.LocalParticipant, iceConfig *livekit.ICEConfig)
 
 	cachedDownTracks map[livekit.TrackID]*downTrackState
-	forwarderState   map[livekit.TrackID]*livekit.RTPForwarderState
 
 	supervisor *supervisor.ParticipantSupervisor
 
@@ -1900,6 +1901,10 @@ func (p *ParticipantImpl) NotifyMigration() {
 }
 
 func (p *ParticipantImpl) SetMigrateState(s types.MigrateState) {
+	// publisher and primary transports can complete the migration at the same time
+	p.migrateStateLock.Lock()
+	defer p.migrateStateLock.Unlock()
+
 	preState := p.MigrateState()
 	if preState == types.MigrateStateComplete || preState == s {
 		return
@@ -1915,6 +1920,9 @@ func (p *ParticipantImpl) SetMigrateState(s types.MigrateState) {
 
 	switch s {
 	case types.MigrateStateSync:
+		// create the data channels before the offer can start SCTP, the client can send on them as soon as
+		// SCTP is up and the first message on a stream without a data channel is lost
+		p.TransportManager.ProcessPendingPublisherDataChannels()
 		p.TransportManager.ProcessPendingPublisherOffer()
 
 	case types.MigrateStateComplete:
@@ -1925,8 +1933,7 @@ func (p *ParticipantImpl) SetMigrateState(s types.MigrateState) {
 				p.reliableDataInfo.migrateInPubDataCache.Store(NewMigrationDataCache(p.params.LastPubReliableSeq, time.Now().Add(migrationWaitContinuousMsgDuration)))
 			}
 		}
-		p.TransportManager.ProcessPendingPublisherDataChannels()
-		go p.cacheForwarderState()
+		p.migrationCompleteFuse.Break()
 	}
 
 	go func() {
@@ -2143,16 +2150,12 @@ func (p *ParticipantImpl) onTrackSubscribed(subTrack types.SubscribedTrack) {
 		}
 		if p.params.UseOneShotSignallingMode {
 			if p.TransportManager.HasPublisherEverConnected() {
-				dt := subTrack.DownTrack()
-				dt.SeedState(sfu.DownTrackState{ForwarderState: p.getAndDeleteForwarderState(subTrack.ID())})
-				dt.SetConnected()
+				subTrack.DownTrack().SetConnected()
 			}
 			// ONE-SHOT-SIGNALLING-MODE-TODO: video support should add to publisher PC for congestion control
 		} else {
 			if p.TransportManager.HasSubscriberEverConnected() {
-				dt := subTrack.DownTrack()
-				dt.SeedState(sfu.DownTrackState{ForwarderState: p.getAndDeleteForwarderState(subTrack.ID())})
-				dt.SetConnected()
+				subTrack.DownTrack().SetConnected()
 			}
 			p.TransportManager.AddSubscribedTrack(subTrack)
 		}
@@ -2206,6 +2209,13 @@ func (h AnyTransportHandler) OnSubscribedTrackCodecUnmatched(trackID livekit.Tra
 	h.p.onSubscribedTrackCodecUnmatched(trackID)
 }
 
+// the stream allocator runs on whichever transport sends media: the subscriber
+// transport in dual peer connection mode, the publisher transport in single
+// peer connection mode
+func (h AnyTransportHandler) OnStreamStateChange(update *streamallocator.StreamStateUpdate) error {
+	return h.p.onStreamStateChange(update)
+}
+
 // ----------------------------------------------------------
 
 type PublisherTransportHandler struct {
@@ -2229,14 +2239,17 @@ func (h PublisherTransportHandler) OnInitialConnected() {
 }
 
 func (h PublisherTransportHandler) OnDataMessage(kind livekit.DataPacket_Kind, data []byte) {
+	h.p.waitForMigrationComplete()
 	h.p.onReceivedDataMessage(kind, data)
 }
 
 func (h PublisherTransportHandler) OnDataMessageUnlabeled(data []byte) {
+	h.p.waitForMigrationComplete()
 	h.p.onReceivedDataMessageUnlabeled(data)
 }
 
 func (h PublisherTransportHandler) OnDataTrackMessage(data []byte, arrivalTime int64) {
+	h.p.waitForMigrationComplete()
 	h.p.onReceivedDataTrackMessage(data, arrivalTime)
 }
 
@@ -2256,10 +2269,6 @@ type SubscriberTransportHandler struct {
 
 func (h SubscriberTransportHandler) OnOffer(sd webrtc.SessionDescription, offerId uint32, midToTrackID map[string]string) error {
 	return h.p.onSubscriberOffer(sd, offerId, midToTrackID)
-}
-
-func (h SubscriberTransportHandler) OnStreamStateChange(update *streamallocator.StreamStateUpdate) error {
-	return h.p.onStreamStateChange(update)
 }
 
 func (h SubscriberTransportHandler) OnInitialConnected() {
@@ -2674,6 +2683,18 @@ func (p *ParticipantImpl) handlePendingRemoteTracks() {
 	p.pendingTracksLock.Unlock()
 	for _, rt := range pendingTracks {
 		p.onMediaTrack(rt.track, rt.receiver)
+	}
+}
+
+// waitForMigrationComplete holds data received from a migrating in participant till the migration completes
+func (p *ParticipantImpl) waitForMigrationComplete() {
+	if !p.params.Migration {
+		return
+	}
+
+	select {
+	case <-p.migrationCompleteFuse.Watch():
+	case <-p.disconnected:
 	}
 }
 
@@ -4400,34 +4421,9 @@ func (p *ParticipantImpl) postRtcp(pkts []rtcp.Packet) {
 func (p *ParticipantImpl) setDownTracksConnected() {
 	for _, t := range p.SubscriptionManager.GetSubscribedTracks() {
 		if dt := t.DownTrack(); dt != nil {
-			dt.SeedState(sfu.DownTrackState{ForwarderState: p.getAndDeleteForwarderState(t.ID())})
 			dt.SetConnected()
 		}
 	}
-}
-
-func (p *ParticipantImpl) cacheForwarderState() {
-	// if migrating in, get forwarder state from migrating out node to facilitate resume
-	if fs, err := p.helper().GetSubscriberForwarderState(p); err == nil && fs != nil {
-		p.lock.Lock()
-		p.forwarderState = fs
-		p.lock.Unlock()
-
-		for _, t := range p.SubscriptionManager.GetSubscribedTracks() {
-			if dt := t.DownTrack(); dt != nil {
-				dt.SeedState(sfu.DownTrackState{ForwarderState: p.getAndDeleteForwarderState(t.ID())})
-			}
-		}
-	}
-}
-
-func (p *ParticipantImpl) getAndDeleteForwarderState(trackID livekit.TrackID) *livekit.RTPForwarderState {
-	p.lock.Lock()
-	fs := p.forwarderState[trackID]
-	delete(p.forwarderState, trackID)
-	p.lock.Unlock()
-
-	return fs
 }
 
 func (p *ParticipantImpl) CacheDownTrack(trackID livekit.TrackID, rtpTransceiver *webrtc.RTPTransceiver, downTrack sfu.DownTrackState) {

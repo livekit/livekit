@@ -110,6 +110,8 @@ func TestDelayedRoomRepair(t *testing.T) {
 			}
 			unblock := sync.OnceFunc(func() { close(gate.resume) })
 			defer unblock()
+			// Upstream claims the route on create. Lose it to force repair.
+			require.NoError(t, rc.HDel(ctx, routing.NodeRoomKey, string(name)).Err())
 			gate.armed.Store(true)
 			scan, cancel := context.WithCancel(ctx)
 			defer cancel()
@@ -143,9 +145,14 @@ func TestDelayedRoomRepair(t *testing.T) {
 					require.NoError(t, err)
 				} else {
 					old.Close(types.RoomCloseReasonIdleTimeout)
+					defer service.SetClosingRoomWait(50 * time.Millisecond)()
+					_, err := rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: string(name)})
+					require.ErrorIs(t, err, service.ErrRoomClosing)
+					require.Same(t, old, rm.GetRoom(ctx, name))
+					unblock()
 					replacement, err := rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: string(name), Metadata: "new", MaxParticipants: 23, SyncStreams: true})
 					require.NoError(t, err)
-					require.Equal(t, string(old.ID()), replacement.Sid)
+					require.NotEqual(t, string(old.ID()), replacement.Sid)
 					require.NotSame(t, old, rm.GetRoom(ctx, name))
 				}
 			}
@@ -219,6 +226,24 @@ func TestRoomRepairYieldsToWritesAndDeletes(t *testing.T) {
 	t.Run("redis", func(t *testing.T) { test(t, service.NewRedisStore(redisClientDocker(t))) })
 }
 
+// Pause the delete pipeline after the cleanup has reserved all slots.
+// The route must remain visible until those deletes finish.
+type beforeRoomDelete struct {
+	once  atomic.Bool
+	pause func()
+}
+
+func (g *beforeRoomDelete) DialHook(next redis.DialHook) redis.DialHook          { return next }
+func (g *beforeRoomDelete) ProcessHook(next redis.ProcessHook) redis.ProcessHook { return next }
+func (g *beforeRoomDelete) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		if len(cmds) == 5 && cmds[0].Name() == "eval" && cmds[0].Args()[3] == service.RoomsKey && g.once.CompareAndSwap(false, true) {
+			g.pause()
+		}
+		return next(ctx, cmds)
+	}
+}
+
 // A scan must defer while the previous owner clears its route and store.
 // If cleanup outlives its lease, its delayed deletes must all be harmless.
 func TestRoomReclaimDuringCleanup(t *testing.T) {
@@ -231,11 +256,11 @@ func TestRoomReclaimDuringCleanup(t *testing.T) {
 				name += "{tag}"
 			}
 			router, id := redisRouterFor(t, rc)
-			a := &afterClearRouter{Router: router}
-			first := runningRoom(t, rc, a, id, name)
+			first := runningRoom(t, rc, router, id, name)
 			b, nextID := redisRouterFor(t, rc)
+			require.NoError(t, b.SetNodeForRoom(ctx, name, nextID))
 			next := runningRoom(t, rc, b, nextID, name)
-			require.NoError(t, a.SetNodeForRoom(ctx, name, id))
+			require.NoError(t, router.SetNodeForRoom(ctx, name, id))
 			room := next.GetRoom(ctx, name)
 			room.OnParticipantChanged(func(types.Participant) {})
 			p := rtc.NewMockParticipant("b", types.CurrentProtocol, false, false, room.LocalParticipantListener())
@@ -245,7 +270,7 @@ func TestRoomReclaimDuringCleanup(t *testing.T) {
 			cleared, resume, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(resume) })
 			defer unblock()
-			a.afterClear = func() { close(cleared); <-resume }
+			rc.AddHook(&beforeRoomDelete{pause: func() { close(cleared); <-resume }})
 			go func() {
 				defer close(done)
 				first.GetRoom(ctx, name).Close(types.RoomCloseReasonAPIDelete)
@@ -255,7 +280,11 @@ func TestRoomReclaimDuringCleanup(t *testing.T) {
 			token, err := rc.Get(ctx, lock).Result()
 			require.NoError(t, err)
 			next.ReassertRooms(ctx, time.Minute)
-			require.ErrorIs(t, rc.HGet(ctx, routing.NodeRoomKey, string(name)).Err(), redis.Nil)
+			require.Equal(t, string(id), rc.HGet(ctx, routing.NodeRoomKey, string(name)).Val())
+			require.True(t, rc.HExists(ctx, service.RoomsKey, string(name)).Val())
+			_, err = b.CompareAndSetNodeForRoom(ctx, name, id, nextID)
+			require.ErrorIs(t, err, routing.ErrRoomOnOtherNode)
+			require.Equal(t, string(id), rc.HGet(ctx, routing.NodeRoomKey, string(name)).Val())
 			require.Equal(t, token, rc.Get(ctx, lock).Val())
 
 			if scenario == "during-lock" {
@@ -264,6 +293,10 @@ func TestRoomReclaimDuringCleanup(t *testing.T) {
 				require.ErrorIs(t, rc.HGet(ctx, service.RoomsKey, string(name)).Err(), redis.Nil)
 			} else {
 				require.Eventually(t, func() bool { return rc.Get(ctx, lock).Err() == redis.Nil }, 8*time.Second, 10*time.Millisecond)
+				// The old route remains until the new node takes it over.
+				owner, err := b.TakeOverRoomNode(ctx, name, id, false)
+				require.NoError(t, err)
+				require.Equal(t, nextID, owner)
 			}
 			next.ReassertRooms(ctx, time.Minute)
 			store := service.NewRedisStore(rc)
@@ -296,14 +329,13 @@ func TestRoomReclaimDuringCleanup(t *testing.T) {
 }
 
 // Closing the last instance must finish even if Redis took longer than
-// the lease to return from clearing the route.
+// the lease to execute the store deletes.
 func TestIdleRoomCleanupAfterExpiry(t *testing.T) {
 	ctx := t.Context()
 	rc := redisClientDocker(t)
 	router, id := redisRouterFor(t, rc)
 	name := livekit.RoomName(guid.New("RM_"))
-	a := &afterClearRouter{Router: router}
-	rm := runningRoom(t, rc, a, id, name)
+	rm := runningRoom(t, rc, router, id, name)
 	store := service.NewRedisStore(rc)
 	require.NoError(t, router.SetNodeForRoom(ctx, name, id))
 	require.NoError(t, store.StoreParticipant(ctx, name, &livekit.ParticipantInfo{Identity: "alice", Sid: "PA_a"}))
@@ -313,7 +345,7 @@ func TestIdleRoomCleanupAfterExpiry(t *testing.T) {
 	cleared, resume := make(chan struct{}), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(resume) })
 	defer unblock()
-	a.afterClear = func() { close(cleared); <-resume }
+	rc.AddHook(&beforeRoomDelete{pause: func() { close(cleared); <-resume }})
 	rm.GetRoom(ctx, name).Close(types.RoomCloseReasonIdleTimeout)
 	waitForRoomOperation(t, cleared)
 	lock := service.RoomLockPrefix + string(name)
@@ -338,12 +370,11 @@ func TestRoomCleanupRetry(t *testing.T) {
 			ctx := t.Context()
 			name := livekit.RoomName(guid.New("RM_") + "{tag}")
 			router, id := redisRouterFor(t, rc)
-			a := &afterClearRouter{Router: router}
-			rm := runningRoom(t, rc, a, id, name)
+			rm := runningRoom(t, rc, router, id, name)
 			store := service.NewRedisStore(rc)
 			require.NoError(t, router.SetNodeForRoom(ctx, name, id))
 			sid := string(rm.GetRoom(ctx, name).ID())
-			a.afterClear = func() {
+			rc.AddHook(&beforeRoomDelete{pause: func() {
 				// Expire one slot independently of the others.
 				key := "{" + service.RoomInternalKey + "}:delete:" + string(name)
 				require.True(t, rc.PExpire(ctx, key, 0).Val())
@@ -354,9 +385,12 @@ func TestRoomCleanupRetry(t *testing.T) {
 					require.NoError(t, store.StoreAgentDispatch(ctx, &livekit.AgentDispatch{Room: string(name), Id: "D"}))
 					require.NoError(t, store.StoreAgentJob(ctx, &livekit.Job{Room: &livekit.Room{Name: string(name)}, DispatchId: "D", Id: "J"}))
 				case "new placement":
+					// Expire the gate too, then place on the very same node.
+					require.ErrorIs(t, router.SetNodeForRoom(ctx, name, id), routing.ErrRoomOnOtherNode)
+					require.True(t, rc.PExpire(ctx, routing.RoomCleanupKey(name), 0).Val())
 					require.NoError(t, router.SetNodeForRoom(ctx, name, id))
 				}
-			}
+			}})
 			_, err := rm.DeleteRoom(ctx, &livekit.DeleteRoomRequest{Room: string(name)})
 			require.NoError(t, err)
 			switch scenario {
@@ -398,5 +432,23 @@ func TestRoomCleanupRetryStopsAtShutdown(t *testing.T) {
 			require.Equal(t, 2, router.ClearRoomStateCallCount())
 			require.ErrorIs(t, rc.HGet(t.Context(), service.RoomsKey, string(name)).Err(), redis.Nil)
 		}
+	}
+}
+
+func TestRepairRestoresEitherRoomHash(t *testing.T) {
+	ctx := t.Context()
+	rc := redisClientDocker(t)
+	router, id := redisRouterFor(t, rc)
+	name := livekit.RoomName(guid.New("RM_"))
+	rm := runningRoom(t, rc, router, id, name)
+	store := service.NewRedisStore(rc)
+	for _, hash := range []string{service.RoomInternalKey, service.RoomsKey} {
+		require.EqualValues(t, 1, rc.HDel(ctx, hash, string(name)).Val())
+		rm.ReassertRooms(ctx, time.Minute)
+		room, internal, err := store.LoadRoom(ctx, name, true)
+		require.NoError(t, err)
+		require.NotNil(t, internal)
+		require.Equal(t, string(rm.GetRoom(ctx, name).ID()), room.Sid)
+		require.Equal(t, "old", room.Metadata)
 	}
 }

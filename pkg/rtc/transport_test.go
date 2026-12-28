@@ -555,6 +555,7 @@ func TestRestartOfferAnsweredWhileGathering(t *testing.T) {
 }
 
 func TestNegotiationFailed(t *testing.T) {
+	t.Parallel()
 	params := TransportParams{
 		Config:    &WebRTCConfig{},
 		IsOfferer: true,
@@ -582,19 +583,45 @@ func TestNegotiationFailed(t *testing.T) {
 	connectTransports(t, transportA, transportB, handlerA, handlerB, false, 1, 1)
 
 	// reset OnOffer to force a negotiation failure
+	offerSent := make(chan struct{}, 1)
 	handlerA.OnOfferCalls(func(sd webrtc.SessionDescription, offerId uint32, _midToTrackID map[string]string) error {
+		select {
+		case offerSent <- struct{}{}:
+		default:
+		}
 		return nil
 	})
 	var failed atomic.Int32
 	handlerA.OnNegotiationFailedCalls(func() {
 		failed.Inc()
 	})
+
+	// Capture a stale timeout version from the already-completed initial offer.
+	transportA.signalStateCheckTimerMu.Lock()
+	staleVersion := transportA.negotiateCounter - 1
+	transportA.signalStateCheckTimerMu.Unlock()
+	transportA.postEvent(event{signal: signalNegotiationTimeout, data: staleVersion})
+	handled := make(chan struct{})
+	transportA.eventsQueue.Enqueue(func(event) { close(handled) }, event{})
+	<-handled
+	require.Zero(t, failed.Load())
+
 	transportA.Negotiate(true)
+	<-offerSent
+
+	// A stale timeout from an earlier offer must neither fail the new offer nor cancel its timer.
+	transportA.postEvent(event{signal: signalNegotiationTimeout, data: staleVersion})
+	handled = make(chan struct{})
+	transportA.eventsQueue.Enqueue(func(event) { close(handled) }, event{})
+	<-handled
+	require.Zero(t, failed.Load())
+
 	require.Eventually(t, func() bool {
 		return failed.Load() == 1
 	}, negotiationFailedTimeout+time.Second, 10*time.Millisecond, "negotiation failed")
 
 	transportA.Close()
+	transportB.Close()
 }
 
 func TestFilteringCandidates(t *testing.T) {
@@ -1869,4 +1896,161 @@ func TestSignalStateCheckTimerDataRace(t *testing.T) {
 	close(start)
 	wg.Wait()
 	tr.clearSignalStateCheckTimer()
+}
+
+func TestNegotiationTimeoutSuppressedAfterFailedAnswer(t *testing.T) {
+	paramsA := TransportParams{
+		Config:    &WebRTCConfig{},
+		IsOfferer: true,
+		Handler:   &transportfakes.FakeHandler{},
+	}
+	handlerA := paramsA.Handler.(*transportfakes.FakeHandler)
+	transportA, err := NewPCTransport(paramsA)
+	require.NoError(t, err)
+	defer transportA.Close()
+	_, err = transportA.pc.CreateDataChannel(ReliableDataChannel, nil)
+	require.NoError(t, err)
+
+	paramsB := TransportParams{
+		Config:    &WebRTCConfig{},
+		IsOfferer: false,
+		Handler:   &transportfakes.FakeHandler{},
+	}
+	handlerB := paramsB.Handler.(*transportfakes.FakeHandler)
+	transportB, err := NewPCTransport(paramsB)
+	require.NoError(t, err)
+	defer transportB.Close()
+
+	handleICEExchange(t, transportA, transportB, handlerA, handlerB)
+	connectTransports(t, transportA, transportB, handlerA, handlerB, false, 1, 1)
+
+	type offerMsg struct {
+		sdp webrtc.SessionDescription
+		id  uint32
+	}
+	offers := make(chan offerMsg, 1)
+	handlerA.OnOfferCalls(func(sd webrtc.SessionDescription, offerId uint32, _ map[string]string) error {
+		offers <- offerMsg{sd, offerId}
+		return nil
+	})
+	var failed atomic.Int32
+	handlerA.OnNegotiationFailedCalls(func() {
+		failed.Inc()
+	})
+
+	transportA.Negotiate(true)
+	offered := <-offers
+
+	// Capture the active timer generation before the answer clears it.
+	transportA.signalStateCheckTimerMu.Lock()
+	offerVersion := transportA.negotiateCounter
+	transportA.signalStateCheckTimerMu.Unlock()
+
+	// Deliver a syntactically valid SDP answer whose SetRemoteDescription fails
+	// (leaving negotiationState non-none after clearSignalStateCheckTimer runs).
+	badAnswer := webrtc.SessionDescription{
+		Type: webrtc.SDPTypeAnswer,
+		SDP:  "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n",
+	}
+	require.NoError(t, transportA.HandleRemoteDescription(badAnswer, offered.id))
+	require.Eventually(t, func() bool {
+		return failed.Load() == 1
+	}, time.Second, 5*time.Millisecond, "expected failed answer to trigger negotiation failure once")
+
+	// A timeout queued for the same offer version right before clearSignalStateCheckTimer
+	// must not trigger a second negotiation failure.
+	transportA.postEvent(event{signal: signalNegotiationTimeout, data: offerVersion})
+	handled := make(chan struct{})
+	transportA.eventsQueue.Enqueue(func(event) { close(handled) }, event{})
+	<-handled
+	require.Equal(t, int32(1), failed.Load())
+}
+
+// TestNegotiationTimeoutAnswerRace exercises real negotiationFailedTimeout expiry
+// concurrently with HandleRemoteDescription through public PCTransport entries.
+// It avoids testing/synctest because CI replaces sync.Mutex with go-deadlock,
+// whose global timer pool panics when synctest tests share a binary with normal tests.
+func TestNegotiationTimeoutAnswerRace(t *testing.T) {
+	t.Parallel()
+	se := webrtc.SettingEngine{}
+	se.SetInterfaceFilter(func(string) bool { return false })
+
+	type offerMessage struct {
+		sdp webrtc.SessionDescription
+		id  uint32
+	}
+	type entry struct {
+		tr       *PCTransport
+		answer   webrtc.SessionDescription
+		offerID  uint32
+		deadline time.Time
+		retry    bool
+		err      error
+		sigState webrtc.SignalingState
+	}
+
+	const count = 32
+	entries := make([]entry, count)
+	for i := range count {
+		h := &transportfakes.FakeHandler{}
+		offers := make(chan offerMessage, 2)
+		h.OnOfferCalls(func(sd webrtc.SessionDescription, id uint32, _ map[string]string) error {
+			offers <- offerMessage{sd, id}
+			return nil
+		})
+		cfg := &WebRTCConfig{}
+		cfg.SettingEngine = se
+		tr, err := NewPCTransport(TransportParams{Config: cfg, IsOfferer: true, Handler: h})
+		require.NoError(t, err)
+		t.Cleanup(tr.Close)
+		require.NoError(t, tr.CreateDataChannel(ReliableDataChannel, nil))
+
+		tr.Negotiate(true)
+		offered := <-offers
+		deadline := time.Now().Add(negotiationFailedTimeout)
+
+		client, err := webrtc.NewAPI(webrtc.WithSettingEngine(se)).NewPeerConnection(webrtc.Configuration{})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = client.Close() })
+		require.NoError(t, client.SetRemoteDescription(offered.sdp))
+		answer, err := client.CreateAnswer(nil)
+		require.NoError(t, err)
+
+		retry := i%2 == 1
+		if retry {
+			tr.Negotiate(true)
+		}
+		entries[i] = entry{
+			tr:       tr,
+			answer:   answer,
+			offerID:  offered.id,
+			deadline: deadline,
+			retry:    retry,
+		}
+	}
+
+	var wg sync.WaitGroup
+	for i := range entries {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			e := &entries[i]
+			// Spread answer arrivals across the deadline window from -3ms to +3ms.
+			offset := -3*time.Millisecond + time.Duration(i)*200*time.Microsecond
+			time.Sleep(time.Until(e.deadline.Add(offset)))
+			e.err = e.tr.HandleRemoteDescription(e.answer, e.offerID)
+			handled := make(chan struct{})
+			e.tr.eventsQueue.Enqueue(func(event) { close(handled) }, event{})
+			<-handled
+			e.sigState = e.tr.pc.SignalingState()
+		}(i)
+	}
+	wg.Wait()
+	for _, e := range entries {
+		require.NoError(t, e.err)
+		if !e.retry {
+			require.Equal(t, webrtc.SignalingStateStable, e.sigState)
+		}
+	}
+	time.Sleep(20 * time.Millisecond)
 }

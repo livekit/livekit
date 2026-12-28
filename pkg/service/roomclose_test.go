@@ -63,8 +63,19 @@ func (j *jitter) sleep(max time.Duration) {
 	time.Sleep(d)
 }
 
+// Fail before a delete is authorized, as a lost reservation or a
+// different owner would. A failure clearing the route happens later.
+type failedRoomDelete struct {
+	ObjectStore
+	err error
+}
+
+func (s failedRoomDelete) DeleteRoomIfOwner(context.Context, livekit.RoomName, livekit.NodeID, func(string) error) error {
+	return s.err
+}
+
 func TestDeleteRoomThroughManager(t *testing.T) {
-	for _, scenario := range []string{"recreated", "stored only", "cleanup failed", "other owner"} {
+	for _, scenario := range []string{"recreated", "stored only", "cleanup failed", "other owner", "clear failed"} {
 		t.Run(scenario, func(t *testing.T) {
 			rm, router, store := reassertTestRoomManager(t, testConfig(t))
 			ctx := WithGrants(t.Context(), &auth.ClaimGrants{Video: &auth.VideoGrant{RoomCreate: true}}, "")
@@ -80,9 +91,11 @@ func TestDeleteRoomThroughManager(t *testing.T) {
 			failure := errors.New("could not clear route")
 			switch scenario {
 			case "cleanup failed":
-				router.ClearRoomStateReturns(failure)
+				rm.roomStore = failedRoomDelete{store, failure}
 			case "other owner":
-				router.ClearRoomStateReturns(routing.ErrRoomNotOnThisNode)
+				rm.roomStore = failedRoomDelete{store, routing.ErrRoomNotOnThisNode}
+			case "clear failed":
+				router.ClearRoomStateReturns(failure)
 			}
 
 			router.CreateRoomReturns(room, nil)
@@ -97,16 +110,20 @@ func TestDeleteRoomThroughManager(t *testing.T) {
 			})
 			svc := &RoomService{router: router, roomStore: store, roomClient: client, topicFormatter: rpc.NewTopicFormatter()}
 			res, err := svc.DeleteRoom(ctx, &livekit.DeleteRoomRequest{Room: name})
-			if scenario == "cleanup failed" {
+			if scenario == "cleanup failed" || scenario == "clear failed" {
 				require.ErrorIs(t, err, failure)
 				require.Nil(t, res)
 			} else {
 				require.NoError(t, err)
 				require.NotNil(t, res)
 			}
-			require.Equal(t, 1, router.ClearRoomStateCallCount())
+			if scenario == "cleanup failed" || scenario == "other owner" {
+				require.Zero(t, router.ClearRoomStateCallCount())
+			} else {
+				require.Equal(t, 1, router.ClearRoomStateCallCount())
+			}
 			stored, _, err := store.LoadRoom(ctx, name, false)
-			if scenario == "stored only" {
+			if scenario == "stored only" || scenario == "clear failed" {
 				require.ErrorIs(t, err, ErrRoomNotFound)
 				return
 			}
@@ -136,7 +153,7 @@ func (s *pausedMetadataStore) StoreRoom(ctx context.Context, room *livekit.Room,
 }
 
 func TestRoomStoreWritesDuringClose(t *testing.T) {
-	for _, scenario := range []string{"public delete", "same SID replacement", "shutdown", "idle shutdown"} {
+	for _, scenario := range []string{"public delete", "replacement after teardown", "shutdown", "idle shutdown"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := WithGrants(t.Context(), &auth.ClaimGrants{Video: &auth.VideoGrant{RoomCreate: true}}, "")
 			rm, router, store := reassertTestRoomManager(t, testConfig(t))
@@ -201,9 +218,10 @@ func TestRoomStoreWritesDuringClose(t *testing.T) {
 				resume()
 				wait(done)
 				require.Equal(t, 1, router.ClearRoomStateCallCount())
-			case "same SID replacement":
-				// Keep cleanup behind a repair so allocation reuses the old SID.
-				unlock := sync.OnceFunc(rm.roomLocks.lock(name))
+			case "replacement after teardown":
+				// Even after the write drains, cleanup must finish before allocation.
+				unlock, ok := rm.nameLocks.tryLock(name)
+				require.True(t, ok)
 				defer unlock()
 				closeIdle()
 				go func() {
@@ -216,13 +234,16 @@ func TestRoomStoreWritesDuringClose(t *testing.T) {
 				case <-time.After(50 * time.Millisecond):
 				}
 				resume()
-				wait(done)
+				<-old.StoreWritesDone()
+				require.Same(t, old, rm.GetRoom(ctx, name))
+				require.Zero(t, router.ClearRoomStateCallCount())
 				unlock()
+				wait(done)
 				require.Eventually(t, rm.RoomWorkDrained, time.Second, time.Millisecond)
 				next := rm.GetRoom(ctx, name)
 				require.NotNil(t, next)
 				require.NotSame(t, old, next)
-				require.Equal(t, old.ID(), next.ID())
+				require.NotEqual(t, old.ID(), next.ID())
 				// A callback that starts late must not overwrite the replacement.
 				rm.persistRoom(ctx, old, old.ToProto())
 				stored, internal, err := store.LoadRoom(ctx, name, true)
@@ -240,7 +261,7 @@ func TestRoomStoreWritesDuringClose(t *testing.T) {
 				require.Equal(t, "PA_new", participant.Sid)
 				_, err = old.AddAgentDispatch(&livekit.AgentDispatch{Room: name, Id: "late"})
 				require.ErrorIs(t, err, rtc.ErrRoomClosed)
-				require.Zero(t, router.ClearRoomStateCallCount())
+				require.Equal(t, 1, router.ClearRoomStateCallCount())
 				return
 			default:
 				saved := stopCleanupWait
@@ -267,8 +288,7 @@ func TestRoomStoreWritesDuringClose(t *testing.T) {
 	}
 }
 
-// A join that finds a room closed, before the room's close cleanup has run, makes a newer instance
-// of the room. The cleanup leaves that instance in the room map, with its record and store entry.
+// A create waits for a repair and the old room's cleanup before replacing it.
 func TestRejoinDuringCloseKeepsTheNewInstance(t *testing.T) {
 	ctx := context.Background()
 	rm, router, store := hookedTestRoomManager(t, testConfig(t))
@@ -281,6 +301,8 @@ func TestRejoinDuringCloseKeepsTheNewInstance(t *testing.T) {
 	// a reassertion of r1 holds the room's lock, so r1's close cleanup waits
 	entered := make(chan struct{})
 	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 	var once sync.Once
 	router.ReassertRoomNodeCalls(func(context.Context, livekit.RoomName) (livekit.NodeID, bool, error) {
 		once.Do(func() { close(entered) })
@@ -301,13 +323,24 @@ func TestRejoinDuringCloseKeepsTheNewInstance(t *testing.T) {
 	}()
 	require.Eventually(t, r1.IsClosed, time.Second, 5*time.Millisecond)
 
-	_, err = rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: roomName})
-	require.NoError(t, err)
+	created := make(chan error, 1)
+	go func() {
+		_, err := rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: roomName})
+		created <- err
+	}()
+	select {
+	case err := <-created:
+		t.Fatalf("create passed a blocked repair: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	require.Same(t, r1, rm.GetRoom(ctx, roomName))
+	require.Zero(t, router.ClearRoomStateCallCount())
+	unblock()
+	require.NoError(t, <-created)
 	r2 := rm.GetRoom(ctx, roomName)
 	require.NotNil(t, r2)
 	require.NotSame(t, r1, r2)
 
-	close(release)
 	<-scanned
 	select {
 	case <-closed:
@@ -320,15 +353,14 @@ func TestRejoinDuringCloseKeepsTheNewInstance(t *testing.T) {
 	exists, err := store.RoomExists(ctx, roomName)
 	require.NoError(t, err)
 	require.True(t, exists, "r1's close cleanup deleted the store entry of the running r2")
-	require.Zero(t, router.ClearRoomStateCallCount(), "r1's close cleanup cleared the record of the running r2")
-	require.Zero(t, router.ReleaseRoomNodeCallCount(), "r1's close cleanup released the confirmation of the running r2")
+	require.Equal(t, 1, router.ClearRoomStateCallCount())
+	require.Equal(t, 1, router.ReleaseRoomNodeCallCount())
+	require.NotEqual(t, r1.ID(), r2.ID())
 }
 
-// Let the old close observe itself as current and remove its map entry.
-// A join can replace the closed room while ReleaseRoomNode is still pending.
-// The replacement has the same node ID and can reuse the room SID. A node-only
-// compare-and-delete would still succeed for that record.
-func TestRejoinAfterMapRemovalKeepsTheNewInstance(t *testing.T) {
+// Releasing the old confirmation is part of teardown. The closed instance
+// stays in the map until this finishes, including when the call stalls.
+func TestRejoinDuringConfirmationRelease(t *testing.T) {
 	ctx := context.Background()
 	rm, router, store := reassertTestRoomManager(t, testConfig(t))
 	const name = "same-node"
@@ -350,7 +382,12 @@ func TestRejoinAfterMapRemovalKeepsTheNewInstance(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("old cleanup did not reach ReleaseRoomNode")
 	}
-	require.Nil(t, rm.GetRoom(ctx, name))
+	require.Same(t, old, rm.GetRoom(ctx, name))
+	defer SetClosingRoomWait(30 * time.Millisecond)()
+	_, err = rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: name})
+	require.ErrorIs(t, err, ErrRoomClosing)
+	require.Zero(t, router.ClearRoomStateCallCount())
+	unblock()
 	_, err = rm.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: name, Metadata: "replacement"})
 	require.NoError(t, err)
 	replacement := rm.GetRoom(ctx, name)
@@ -367,7 +404,7 @@ func TestRejoinAfterMapRemovalKeepsTheNewInstance(t *testing.T) {
 	// Require the entire state to survive before any scan can mask the loss.
 	require.Same(t, replacement, rm.GetRoom(ctx, name))
 	require.False(t, replacement.IsClosed())
-	require.Zero(t, router.ClearRoomStateCallCount())
+	require.Equal(t, 1, router.ClearRoomStateCallCount())
 	stored, _, err := store.LoadRoom(ctx, name, false)
 	require.NoError(t, err)
 	require.Equal(t, "replacement", stored.Metadata)
@@ -516,7 +553,7 @@ func TestSupersededDecisionsRacingClosesLeaveNoMarks(t *testing.T) {
 		wg.Wait()
 		// a superseded close runs after the scan has released the room's lock
 		require.Eventually(t, func() bool { return rm.GetRoom(ctx, roomName) == nil }, 5*time.Second, time.Millisecond)
-		unlock := rm.roomLocks.lock(roomName)
+		unlock, _ := rm.nameLocks.lock(ctx, roomName, false)
 		unlock()
 
 		require.False(t, rm.isSuperseded(room), "%s kept its superseded mark after its cleanup", roomName)
@@ -678,16 +715,16 @@ func TestScanEndsWhenEveryCallHangs(t *testing.T) {
 	require.LessOrEqual(t, again, failuresToStop+reassertWorkers)
 }
 
-// slowStore makes RoomExists take a while for some rooms, ignoring its context, as RedisStore's
+// slowStore makes LoadRoom take a while for some rooms, ignoring its context, as RedisStore's
 // calls do.
 type slowStore struct {
 	*LocalStore
 	delays map[livekit.RoomName]time.Duration
 }
 
-func (s *slowStore) RoomExists(ctx context.Context, roomName livekit.RoomName) (bool, error) {
+func (s *slowStore) LoadRoom(ctx context.Context, roomName livekit.RoomName, includeInternal bool) (*livekit.Room, *livekit.RoomInternal, error) {
 	time.Sleep(s.delays[roomName])
-	return s.LocalStore.RoomExists(ctx, roomName)
+	return s.LocalStore.LoadRoom(ctx, roomName, includeInternal)
 }
 
 // Closing idle rooms doesn't wait on a reassertion of a room it closes, even one whose store call
@@ -1175,7 +1212,7 @@ func TestStoreCallsHangingPastTheirDeadlineKeepConfirmingLiveRooms(t *testing.T)
 			time.Sleep(interval * 3 / 2)
 		}
 	}
-	store.roomExists = func(livekit.RoomName) { hang() }
+	store.loadRoom = func(livekit.RoomName) { hang() }
 	store.listParticipants = func(livekit.RoomName) error { hang(); return nil }
 	w := watchConfirmations(router)
 	w.runFor(rm, interval, scans)

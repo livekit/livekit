@@ -476,6 +476,34 @@ func Test_RTPStatsSender_getIntervalStats(t *testing.T) {
 	})
 }
 
+func Test_RTPStatsSender_OnStart(t *testing.T) {
+	update := func(r *RTPStatsSender, sn uint64, payloadSize int) {
+		r.Update(time.Now().UnixNano(), sn, 1000, true, 12, payloadSize, 0, false)
+	}
+	newSender := func(onStart func(r *RTPStatsSender)) *RTPStatsSender {
+		r := NewRTPStatsSender(RTPStatsParams{}, 128)
+		r.SetClockRate(90000)
+		t.Cleanup(r.Stop)
+		r.OnStart(func() { onStart(r) })
+		return r
+	}
+
+	// the callback can read the stats
+	starts := make(chan bool, 2)
+	r := newSender(func(r *RTPStatsSender) { starts <- r.IsActive() })
+	update(r, 1, 0)
+	require.Never(t, func() bool { return len(starts) != 0 }, 50*time.Millisecond, 10*time.Millisecond)
+	update(r, 2, 100)
+	update(r, 3, 100)
+	require.Eventually(t, func() bool { return len(starts) == 1 }, time.Second, time.Millisecond)
+	require.True(t, <-starts)
+
+	cleared := newSender(func(*RTPStatsSender) { starts <- true })
+	cleared.OnStart(nil)
+	update(cleared, 1, 100)
+	require.Never(t, func() bool { return len(starts) != 0 }, 50*time.Millisecond, 10*time.Millisecond)
+}
+
 func BenchmarkRTPStatsReceiver_Update(b *testing.B) {
 	const clockRate = 90000
 	const hdrSize = 12

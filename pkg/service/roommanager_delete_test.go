@@ -89,8 +89,8 @@ func TestClosingRoomKeepsTheStateOfTheNextNode(t *testing.T) {
 		joinB <- store.StoreParticipant(ctx, roomName, &livekit.ParticipantInfo{Sid: "PA_b", Identity: "b"})
 	}
 
-	// node A runs the room, and closes it; B's join runs between A clearing the record and A
-	// deleting the room's store entries
+	// B joins immediately after A clears the route, while A still holds
+	// the allocation lock. A must already have deleted the store entries.
 	redisA, nodeA := redisRouterFor(t, rc)
 	routerA := &afterClearRouter{Router: redisA}
 	nodeAInfo, err := routing.NewLocalNode(nil)
@@ -106,7 +106,9 @@ func TestClosingRoomKeepsTheStateOfTheNextNode(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, rc.HSet(ctx, routing.NodeRoomKey, string(roomName), string(nodeA)).Err())
 
+	var stillStored bool
 	routerA.afterClear = func() {
+		stillStored = rc.HExists(ctx, service.RoomsKey, string(roomName)).Val()
 		go joinThroughB()
 		// give B's join the time to finish, unless it waits for A
 		select {
@@ -117,6 +119,7 @@ func TestClosingRoomKeepsTheStateOfTheNextNode(t *testing.T) {
 	}
 	rm.GetRoom(ctx, roomName).Close(types.RoomCloseReasonIdleTimeout)
 	require.NoError(t, <-joinB)
+	require.False(t, stillStored)
 
 	recorded, err := rc.HGet(ctx, routing.NodeRoomKey, string(roomName)).Result()
 	require.NoError(t, err)

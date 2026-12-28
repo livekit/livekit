@@ -364,7 +364,19 @@ func roomDataKeys(key string) []string {
 	return []string{key, "\x00\x00" + key}
 }
 
-func (s *RedisStore) DeleteRoomIfOwner(ctx context.Context, roomName livekit.RoomName, clear func(string) error) error {
+// Reserve the route after the individual data slots, so its lease outlives
+// their delete permissions. Placement, takeover and repair check this gate.
+var reserveRoomRoute = redis.NewScript(`
+local owner = redis.call("hget", KEYS[1], ARGV[1])
+if owner and owner ~= ARGV[2] then return -1 end
+if ARGV[3] ~= "" and redis.call("get", KEYS[3]) ~= ARGV[3] then return -1 end
+if redis.call("exists", KEYS[2]) == 1 then return 0 end
+redis.call("psetex", KEYS[2], ARGV[5], ARGV[4])
+redis.call("psetex", KEYS[3], ARGV[6], ARGV[4])
+return 1
+`)
+
+func (s *RedisStore) DeleteRoomIfOwner(ctx context.Context, roomName livekit.RoomName, owner livekit.NodeID, clear func(string) error) error {
 	name := string(roomName)
 	var entries [][]string
 	for _, hash := range []string{RoomsKey, RoomInternalKey} {
@@ -375,26 +387,6 @@ func (s *RedisStore) DeleteRoomIfOwner(ctx context.Context, roomName livekit.Roo
 		entries = append(entries, append(roomDataKeys(key), "\x00"+key))
 	}
 
-	// After a successful clear, even a placement on this same node is
-	// new. Check for an absent record under the new gate instead of
-	// clearing the route a second time.
-	cleared := false
-	clearIfOwner := func(token string) error {
-		if !cleared {
-			err := clear(token)
-			cleared = err == nil
-			return err
-		}
-		exists, err := s.rc.HExists(s.ctx, routing.NodeRoomKey, name).Result()
-		if err != nil {
-			return err
-		}
-		if exists {
-			return routing.ErrRoomNotOnThisNode
-		}
-		return nil
-	}
-
 	var previous string
 	for range maxRetries {
 		token, err := s.LockRoom(ctx, roomName, cleanupLease)
@@ -402,7 +394,7 @@ func (s *RedisStore) DeleteRoomIfOwner(ctx context.Context, roomName livekit.Roo
 			return err
 		}
 		started := time.Now()
-		err = s.deleteRoomAttempt(ctx, roomName, entries, previous, token, clearIfOwner)
+		err = s.deleteRoomAttempt(roomName, owner, entries, previous, token, clear)
 		if !errors.Is(err, routing.ErrRoomCleanupExpired) || ctx.Err() != nil || time.Since(started) >= cleanupMarkerTTL {
 			return err
 		}
@@ -411,13 +403,13 @@ func (s *RedisStore) DeleteRoomIfOwner(ctx context.Context, roomName livekit.Roo
 	return routing.ErrRoomCleanupExpired
 }
 
-func (s *RedisStore) deleteRoomAttempt(ctx context.Context, roomName livekit.RoomName, entries [][]string, previous, token string, clear func(string) error) error {
+func (s *RedisStore) deleteRoomAttempt(roomName livekit.RoomName, owner livekit.NodeID, entries [][]string, previous, token string, clear func(string) error) error {
 	// If the delete pipeline fails, commands may still be in flight. Leave
 	// both leases to expire after the delete permissions in that case.
 	release := true
 	defer func() {
 		if release {
-			_ = s.UnlockRoom(ctx, roomName, token)
+			_ = s.UnlockRoom(s.ctx, roomName, token)
 		}
 	}()
 
@@ -437,11 +429,15 @@ func (s *RedisStore) deleteRoomAttempt(ctx context.Context, roomName livekit.Roo
 		}
 	}
 	gate := routing.RoomCleanupKey(roomName)
-	locked, err := s.rc.SetNX(s.ctx, gate, token, cleanupLease).Result()
+	routeKeys := []string{routing.NodeRoomKey, gate, routing.RoomCleanupMarker(roomName)}
+	locked, err := reserveRoomRoute.Run(s.ctx, s.rc, routeKeys, name, string(owner), previous, token, cleanupLease.Milliseconds(), cleanupMarkerTTL.Milliseconds()).Int()
 	if err != nil {
 		return err
 	}
-	if !locked {
+	if locked < 0 {
+		return routing.ErrRoomNotOnThisNode
+	}
+	if locked == 0 {
 		return ErrRoomLockFailed
 	}
 	defer func() {
@@ -458,10 +454,6 @@ func (s *RedisStore) deleteRoomAttempt(ctx context.Context, roomName livekit.Roo
 		// They cannot establish ownership for a fresh attempt.
 		return ErrRoomLockFailed
 	}
-	if err := clear(token); err != nil {
-		return err
-	}
-
 	for _, keys := range entries {
 		if len(keys) == 4 {
 			pp.Eval(s.ctx, deleteRoomEntry, keys, token, name)
@@ -479,7 +471,7 @@ func (s *RedisStore) deleteRoomAttempt(ctx context.Context, roomName livekit.Roo
 			return routing.ErrRoomCleanupExpired
 		}
 	}
-	return nil
+	return clear(token)
 }
 
 func (s *RedisStore) LockRoom(_ context.Context, roomName livekit.RoomName, duration time.Duration) (string, error) {

@@ -69,12 +69,9 @@ func (r *RoomManager) ReassertRoomsEvery(ctx context.Context, interval time.Dura
 	}
 }
 
-// ReassertRooms repairs each room this node runs: the room's node record when it has none,
-// and with it the room's store entry;
-// the store entry when the store has lost the room; and each participant the store lacks. When the
-// record names another available node, that node runs the room, and this copy is closed as
-// superseded, its participants told to reconnect so they join the recorded copy. When the record
-// names a node that is no longer available, this node takes the room over.
+// ReassertRooms restores missing routes, room data and participants from
+// live rooms. It takes over routes pointing to unavailable nodes and asks
+// participants on superseded copies to reconnect to the recorded owner.
 //
 // A node closes its copy only for a node that has confirmed running the room: each node confirms
 // the rooms whose record names it on every call. A record naming an available node that hasn't
@@ -161,7 +158,7 @@ func (r *RoomManager) reassertRoom(ctx context.Context, room *rtc.Room, interval
 	// only after this reassertion's writes, which the cleanup then deletes with the rest. A call
 	// still running at its deadline keeps the lock until it returns (callDeadlines.do).
 	roomName := room.Name()
-	unlock, ok := r.roomLocks.tryLock(roomName)
+	unlock, ok := r.nameLocks.tryLock(roomName)
 	if !ok {
 		<-r.reassertSlots
 		return false, errRoomBusy
@@ -222,8 +219,14 @@ func (r *RoomManager) reassertRoom(ctx context.Context, room *rtc.Room, interval
 				// sees the mark and deletes it, whatever the room closes for: closing it here, or
 				// an idle close or delete since the check above. A marked room writes nothing to
 				// the room's store entries, and its cleanup leaves them, as they belong to owner.
-				r.superseded.Store(room, struct{}{})
-				if superseded = r.isLive(room); superseded {
+				// Shutdown may already have claimed cleanup without the name lock.
+				r.lock.Lock()
+				if r.rooms[roomName] == room && !r.cleaning[room] {
+					r.superseded.Store(room, struct{}{})
+					superseded = !room.IsClosed()
+				}
+				r.lock.Unlock()
+				if superseded {
 					room.Logger().Infow("room is recorded on another node, closing this copy", "recordedNodeID", owner)
 				}
 				return false, nil
@@ -259,7 +262,12 @@ func (r *RoomManager) reassertRoom(ctx context.Context, room *rtc.Room, interval
 	if !recorded {
 		var exists bool
 		err := calls.do(func(ctx context.Context) (err error) {
-			exists, err = r.roomStore.RoomExists(ctx, roomName)
+			// The two hashes can be lost independently.
+			_, internal, err := r.roomStore.LoadRoom(ctx, roomName, true)
+			if errors.Is(err, ErrRoomNotFound) {
+				return nil
+			}
+			exists = internal != nil || room.Internal() == nil
 			return err
 		})
 		if err != nil {
@@ -285,13 +293,13 @@ func (r *RoomManager) reassertRoom(ctx context.Context, room *rtc.Room, interval
 			return true, err
 		}
 	}
-	return true, r.reassertParticipants(calls, room)
+	return true, r.reassertParticipants(calls, room, interval)
 }
 
 // reassertParticipants stores each participant of the room that the store lacks, or holds as
 // another session, checked on every call, whether or not the room's record or store entry was
 // lost: a join can store the room again before a scan, and a store write can fail.
-func (r *RoomManager) reassertParticipants(calls *callDeadlines, room *rtc.Room) error {
+func (r *RoomManager) reassertParticipants(calls *callDeadlines, room *rtc.Room, interval time.Duration) error {
 	roomName := room.Name()
 	var stored []*livekit.ParticipantInfo
 	err := calls.do(func(ctx context.Context) (err error) {
@@ -315,6 +323,11 @@ func (r *RoomManager) reassertParticipants(calls *callDeadlines, room *rtc.Room)
 		if err := calls.do(func(ctx context.Context) error {
 			if !r.isLive(room) || room.GetParticipant(p.Identity()) != p || p.IsClosed() || p.IsDisconnected() {
 				return nil
+			}
+			// A slow list could have observed a new owner's participants.
+			// Recheck ownership before replacing an observed session.
+			if err := r.router.ConfirmRoomNode(ctx, roomName, confirmedIntervals*interval); err != nil {
+				return err
 			}
 			// A concurrent write wins over this scan.
 			_, err := r.roomStore.RepairParticipant(ctx, roomName, prev, info)
@@ -441,63 +454,4 @@ func (r *RoomManager) nodeAvailable(calls *callDeadlines, nodeID livekit.NodeID)
 		}
 	}
 	return false, nil
-}
-
-// roomLocks hands out a mutex per room name, kept while anyone holds or waits for it.
-type roomLocks struct {
-	mu    sync.Mutex
-	locks map[livekit.RoomName]*roomLock
-}
-
-type roomLock struct {
-	sync.Mutex
-	refs int
-}
-
-// Pin the entry so neither Lock nor TryLock needs to run under the map lock.
-// A worker can return to the map while a timed-out call still holds a room lock.
-func (l *roomLocks) retain(roomName livekit.RoomName) *roomLock {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.locks == nil {
-		l.locks = make(map[livekit.RoomName]*roomLock)
-	}
-	rl := l.locks[roomName]
-	if rl == nil {
-		rl = &roomLock{}
-		l.locks[roomName] = rl
-	}
-	rl.refs++
-	return rl
-}
-
-func (l *roomLocks) release(roomName livekit.RoomName, rl *roomLock) {
-	l.mu.Lock()
-	if rl.refs--; rl.refs == 0 {
-		delete(l.locks, roomName)
-	}
-	l.mu.Unlock()
-}
-
-func (l *roomLocks) lock(roomName livekit.RoomName) (unlock func()) {
-	rl := l.retain(roomName)
-	rl.Lock()
-	return l.unlocker(roomName, rl)
-}
-
-// tryLock is lock, but returns at once, with ok false, when the room's lock is held.
-func (l *roomLocks) tryLock(roomName livekit.RoomName) (unlock func(), ok bool) {
-	rl := l.retain(roomName)
-	if !rl.TryLock() {
-		l.release(roomName, rl)
-		return nil, false
-	}
-	return l.unlocker(roomName, rl), true
-}
-
-func (l *roomLocks) unlocker(roomName livekit.RoomName, rl *roomLock) func() {
-	return func() {
-		rl.Unlock()
-		l.release(roomName, rl)
-	}
 }

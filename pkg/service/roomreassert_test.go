@@ -34,21 +34,21 @@ import (
 )
 
 // hookedStore runs beforeRepairRoom, when set, before the room manager repairs a room, fails
-// ListParticipants with the error listParticipants returns, when set, and runs roomExists, when
-// set, before RoomExists.
+// ListParticipants with the error listParticipants returns, when set, and runs loadRoom, when
+// set, before LoadRoom.
 type hookedStore struct {
 	*LocalStore
 	beforeRepairRoom func()
 	listParticipants func(livekit.RoomName) error
-	// roomExists, when set, runs before RoomExists, ignoring its context as RedisStore does
-	roomExists func(livekit.RoomName)
+	// loadRoom, when set, runs before LoadRoom, ignoring its context as RedisStore does
+	loadRoom func(livekit.RoomName)
 }
 
-func (s *hookedStore) RoomExists(ctx context.Context, roomName livekit.RoomName) (bool, error) {
-	if s.roomExists != nil {
-		s.roomExists(roomName)
+func (s *hookedStore) LoadRoom(ctx context.Context, roomName livekit.RoomName, includeInternal bool) (*livekit.Room, *livekit.RoomInternal, error) {
+	if s.loadRoom != nil {
+		s.loadRoom(roomName)
 	}
-	return s.LocalStore.RoomExists(ctx, roomName)
+	return s.LocalStore.LoadRoom(ctx, roomName, includeInternal)
 }
 
 func (s *hookedStore) ListParticipants(ctx context.Context, roomName livekit.RoomName) ([]*livekit.ParticipantInfo, error) {
@@ -103,7 +103,7 @@ func testConfig(t *testing.T) *config.Config {
 }
 
 func TestRoomLocksWhileCallOutlivesWorker(t *testing.T) {
-	var locks roomLocks
+	locks := newRoomNameLocks(10)
 	finish, ok := locks.tryLock("slow")
 	require.True(t, ok)
 
@@ -206,6 +206,7 @@ func TestReassertionWritesDoNotOutliveARoomDeletedMeanwhile(t *testing.T) {
 func TestIdleRoomsCloseWhileReassertionIsBlocked(t *testing.T) {
 	ctx := context.Background()
 	conf := testConfig(t)
+	conf.Redis.Address = "unused" // enable the worker with the fake router and store
 	conf.NodeStats.StatsUpdateInterval = 100 * time.Millisecond
 	rm, router, _ := reassertTestRoomManager(t, conf)
 	// every reassertion call hangs until its context ends

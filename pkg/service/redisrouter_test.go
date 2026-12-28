@@ -136,3 +136,16 @@ func TestTakeoverAndConfirmationAreOrdered(t *testing.T) {
 	}
 	require.ErrorIs(t, rc.HGet(ctx, routing.NodeRoomKey, string(room)).Err(), redis.Nil)
 }
+
+func TestConfirmationRequiresCurrentRoute(t *testing.T) {
+	ctx := t.Context()
+	rc := redisClientDocker(t)
+	name := livekit.RoomName(guid.New("RM_"))
+	a := redisRouterOn(t, rc, "ND_a")
+	require.NoError(t, a.SetNodeForRoom(ctx, name, "ND_a"))
+	require.NoError(t, a.ConfirmRoomNode(ctx, name, time.Minute))
+	require.NoError(t, a.SetNodeForRoom(ctx, name, "ND_b"))
+	confirmed, err := a.IsRoomNodeConfirmed(ctx, name, "ND_a")
+	require.NoError(t, err)
+	require.False(t, confirmed)
+}

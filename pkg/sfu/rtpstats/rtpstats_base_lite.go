@@ -225,6 +225,17 @@ func (r *rtpStatsBaseLite) IsActive() bool {
 	return r.initialized && r.endTime == 0
 }
 
+// StartTime returns the mono time of the first packet, zero if there is none.
+func (r *rtpStatsBaseLite) StartTime() time.Time {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+
+	if r.startTime == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, r.startTime)
+}
+
 func (r *rtpStatsBaseLite) UpdateNack(nackCount uint32) {
 	r.lock.Lock()
 	defer r.lock.Unlock()

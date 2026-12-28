@@ -192,7 +192,12 @@ func (r *StandardRoomAllocator) SelectRoomNode(ctx context.Context, roomName liv
 
 		// the write replaces only the record this lookup found, so a placement made since, by a
 		// join through another node or one held up past any lock lease, is never overwritten
-		current, err := r.router.CompareAndSetNodeForRoom(ctx, roomName, expected, selected)
+		var current livekit.NodeID
+		if expected == "" {
+			current, err = r.router.GetOrClaimNodeForRoom(ctx, roomName, selected)
+		} else {
+			current, err = r.router.CompareAndSetNodeForRoom(ctx, roomName, expected, selected)
+		}
 		if err != nil {
 			return err
 		}

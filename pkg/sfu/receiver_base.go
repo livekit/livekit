@@ -117,7 +117,8 @@ type ReceiverBaseParams struct {
 }
 
 type ReceiverBase struct {
-	params ReceiverBaseParams
+	params    ReceiverBaseParams
+	createdAt time.Time
 
 	pliThrottleConfig               PLIThrottleConfig
 	audioConfig                     AudioConfig
@@ -163,6 +164,7 @@ type ReceiverBase struct {
 func NewReceiverBase(params ReceiverBaseParams, trackInfo *livekit.TrackInfo, codecState ReceiverCodecState) *ReceiverBase {
 	r := &ReceiverBase{
 		params:         params,
+		createdAt:      mono.Now(),
 		codecState:     codecState,
 		isRED:          mime.IsMimeTypeStringRED(params.Codec.MimeType),
 		trackInfo:      proto.CloneOf(trackInfo),
@@ -847,6 +849,21 @@ func (r *ReceiverBase) GetTrackStats() *livekit.RTPStats {
 	}
 
 	return rtpstats.AggregateRTPStats(allStats)
+}
+
+func (r *ReceiverBase) GetStartTimes() (time.Time, time.Time) {
+	var firstPacketAt time.Time
+	for _, buff := range r.GetAllBuffers() {
+		if buff == nil {
+			continue
+		}
+
+		at := buff.GetFirstPacketTime()
+		if firstPacketAt.IsZero() || (!at.IsZero() && at.Before(firstPacketAt)) {
+			firstPacketAt = at
+		}
+	}
+	return r.createdAt, firstPacketAt
 }
 
 func (r *ReceiverBase) GetAudioLevel() (float64, bool) {
