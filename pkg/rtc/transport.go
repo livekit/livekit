@@ -993,7 +993,7 @@ func (t *PCTransport) onDataChannel(dc *webrtc.DataChannel) {
 	}
 	dc.OnClose(release)
 	dc.OnOpen(func() {
-		t.params.Logger.Infow("data channel open", zap.Inline(dataChannelLogObject{dc}))
+		t.params.Logger.Debugw("data channel open", zap.Inline(dataChannelLogObject{dc}))
 		var kind livekit.DataPacket_Kind
 		var isDataTrack bool
 		var isUnlabeled bool
@@ -1453,7 +1453,7 @@ func (t *PCTransport) CreateDataChannel(label string, dci *webrtc.DataChannelIni
 			}
 		}
 		t.lock.Unlock()
-		t.params.Logger.Infow("data channel open", zap.Inline(dataChannelLogObject{dc}))
+		t.params.Logger.Debugw("data channel open", zap.Inline(dataChannelLogObject{dc}))
 
 		go func() {
 			defer rawDC.Close()
