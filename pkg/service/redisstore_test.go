@@ -16,6 +16,7 @@ package service_test
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -518,6 +519,27 @@ func TestLocalListRoomsSelectionSemantics(t *testing.T) {
 				require.Empty(t, room.Metadata)
 			}
 			require.ElementsMatch(t, tc.expected, names)
+		})
+	}
+}
+
+func BenchmarkLocalListRoomsByName(b *testing.B) {
+	for _, size := range []int{100, 1000, 10000} {
+		b.Run(fmt.Sprintf("rooms=%d", size), func(b *testing.B) {
+			ctx := b.Context()
+			store := service.NewLocalStore()
+			for i := range size {
+				name := fmt.Sprintf("room-%d", i)
+				require.NoError(b, store.StoreRoom(ctx, &livekit.Room{Name: name}, &livekit.RoomInternal{}))
+			}
+			names := []livekit.RoomName{"room-1", "room-2", "room-3"}
+			b.ReportAllocs()
+			for b.Loop() {
+				rooms, err := store.ListRooms(ctx, names)
+				if err != nil || len(rooms) != len(names) {
+					b.Fatalf("got %d rooms, err=%v", len(rooms), err)
+				}
+			}
 		})
 	}
 }

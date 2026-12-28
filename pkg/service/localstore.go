@@ -116,17 +116,26 @@ func (s *LocalStore) RoomExists(ctx context.Context, roomName livekit.RoomName) 
 }
 
 func (s *LocalStore) ListRooms(_ context.Context, roomNames []livekit.RoomName) ([]*livekit.Room, error) {
-	names := make(map[livekit.RoomName]struct{}, len(roomNames))
-	for _, name := range roomNames {
-		names[name] = struct{}{}
-	}
 	s.lock.RLock()
 	defer s.lock.RUnlock()
-	rooms := make([]*livekit.Room, 0, len(s.rooms))
-	for _, r := range s.rooms {
-		_, found := names[livekit.RoomName(r.Name)]
-		if roomNames == nil || found {
-			rooms = append(rooms, r)
+
+	if roomNames == nil {
+		rooms := make([]*livekit.Room, 0, len(s.rooms))
+		for _, room := range s.rooms {
+			rooms = append(rooms, room)
+		}
+		return rooms, nil
+	}
+
+	rooms := make([]*livekit.Room, 0, min(len(roomNames), len(s.rooms)))
+	seen := make(map[livekit.RoomName]struct{}, cap(rooms))
+	for _, name := range roomNames {
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		if room, ok := s.rooms[name]; ok {
+			seen[name] = struct{}{}
+			rooms = append(rooms, room)
 		}
 	}
 	return rooms, nil
