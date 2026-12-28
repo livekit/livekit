@@ -332,15 +332,6 @@ func TestFrontSlashAlternateIgnoresEncodedSlash(t *testing.T) {
 	require.Equal(t, http.StatusNotFound, serveFront(f, "/known%2F").Code)
 }
 
-func TestIsReservedAgentName(t *testing.T) {
-	for _, n := range []string{"_", ".", ".."} {
-		require.True(t, IsReservedAgentName(n), n)
-	}
-	for _, n := range []string{"", "a", "_x", "x_", "...", "LODHA Vayam Agent", "%5F"} {
-		require.False(t, IsReservedAgentName(n), n)
-	}
-}
-
 // matching runs before anything sizes the request head, so the split is where
 // an over-long path is refused.
 func TestSplitEndpointPathLength(t *testing.T) {

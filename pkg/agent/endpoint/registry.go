@@ -19,18 +19,13 @@ import (
 	"errors"
 	"sync"
 	"sync/atomic"
+
+	protoagent "github.com/livekit/protocol/agent"
 )
 
 // UnnamedSegment is the URL segment that addresses workers registered with an
 // empty agent name or deployment.
-const UnnamedSegment = "_"
-
-// IsReservedAgentName reports whether a name cannot address a worker. These are
-// unreserved characters (RFC 3986 §2.3), so percent-encoding them yields no
-// distinct form to address them by.
-func IsReservedAgentName(agentName string) bool {
-	return agentName == UnnamedSegment || agentName == "." || agentName == ".."
-}
+const UnnamedSegment = protoagent.UnnamedSegment
 
 // DefaultMaxStreams bounds concurrent endpoint exchanges per worker session.
 const DefaultMaxStreams = 256

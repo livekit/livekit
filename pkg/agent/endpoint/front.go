@@ -32,13 +32,14 @@ import (
 
 	"github.com/livekit/livekit-server/pkg/agent/endpoint/router"
 	"github.com/livekit/livekit-server/pkg/agent/endpoint/wire"
+	protoagent "github.com/livekit/protocol/agent"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 )
 
 const (
 	// PathPrefix is the public route namespace: /agents/{agent_name}/{deployment}/{path...}
-	PathPrefix = "/agents/"
+	PathPrefix = protoagent.EndpointPathPrefix
 
 	// MaxPathLength caps the escaped route path. Matching runs before the
 	// request head is sized, so this is the only bound on it.
