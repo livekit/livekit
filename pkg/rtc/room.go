@@ -69,7 +69,8 @@ const (
 
 var (
 	// var to allow unit test override
-	roomUpdateInterval = 5 * time.Second // frequency to update room participant counts
+	roomUpdateInterval = 5 * time.Second  // frequency to update room participant counts
+	agentRejoinTimeout = 15 * time.Second // time to wait for an agent to join again before ending its job
 
 	ErrJobShutdownTimeout = psrpc.NewErrorf(psrpc.DeadlineExceeded, "timed out waiting for agent job to shutdown")
 )
@@ -185,6 +186,8 @@ type agentJob struct {
 	*livekit.Job
 	lock sync.Mutex
 	done chan struct{}
+
+	rejoinBy time.Time // guarded by Room.lock
 }
 
 // This provides utilities attached the agent dispatch to ensure that all pending jobs are created
@@ -233,6 +236,11 @@ func newAgentJob(j *livekit.Job) *agentJob {
 		Job:  j,
 		done: make(chan struct{}),
 	}
+}
+
+func (j *agentJob) belongsTo(p types.LocalParticipant) bool {
+	jobID, attempt, ok := agent.ParseJobAttempt(p.ClaimGrants().Attributes[agent.JobAttemptAttributeKey])
+	return ok && string(jobID) == j.Id && attempt == agent.JobAttempt(j.State)
 }
 
 func (j *agentJob) participantLeft() {
@@ -1499,6 +1507,14 @@ func (r *Room) RemoveParticipant(
 	}
 
 	agentJob := r.agentParticpants[identity]
+	// an agent whose connection stalled joins again with the same token, before or after it is removed here
+	neverConnected := reason == types.ParticipantCloseReasonPeerConnectionDisconnected && p.ActiveAt().IsZero()
+	if agentJob != nil && (reason == types.ParticipantCloseReasonDuplicateIdentity || neverConnected) {
+		r.waitForAgentRejoinLocked(identity, agentJob)
+		agentJob = nil
+	} else {
+		delete(r.agentParticpants, identity)
+	}
 
 	delete(r.participants, identity)
 	delete(r.participantOpts, identity)
@@ -1512,7 +1528,6 @@ func (r *Room) RemoveParticipant(
 		delete(r.launchedParticipantEgress, identity)
 	}
 	delete(r.launchedTrackEgresses, identity)
-	delete(r.agentParticpants, identity)
 	// recorded while the participant is being removed, not after it is closed:
 	// the room is already empty to CloseIfEmpty, which runs every second
 	r.leftAt.Store(time.Now().Unix())
@@ -1561,14 +1576,7 @@ func (r *Room) RemoveParticipant(
 	}
 
 	if agentJob != nil {
-		agentJob.participantLeft()
-
-		go func() {
-			_, err := r.agentClient.TerminateJob(context.Background(), agentJob.Id, rpc.JobTerminateReason_AGENT_LEFT_ROOM)
-			if err != nil {
-				r.logger.Infow("failed sending TerminateJob RPC", "error", err, "jobID", agentJob.Id, "participant", identity)
-			}
-		}()
+		r.terminateAgentJob(identity, agentJob)
 	}
 
 	p.ClearParticipantListener()
@@ -1582,6 +1590,37 @@ func (r *Room) RemoveParticipant(
 		}
 		r.broadcastParticipantState(p, broadcastOptions{skipSource: true})
 	}
+}
+
+// waitForAgentRejoinLocked terminates the job unless its agent joins again within agentRejoinTimeout
+func (r *Room) waitForAgentRejoinLocked(identity livekit.ParticipantIdentity, agentJob *agentJob) {
+	rejoinBy := time.Now().Add(agentRejoinTimeout)
+	agentJob.rejoinBy = rejoinBy
+	time.AfterFunc(agentRejoinTimeout, func() {
+		r.lock.Lock()
+		p := r.participants[identity]
+		rejoined := p != nil && agentJob.belongsTo(p)
+		// a later removal of the agent has its own timer
+		if rejoined || r.agentParticpants[identity] != agentJob || agentJob.rejoinBy != rejoinBy {
+			r.lock.Unlock()
+			return
+		}
+		delete(r.agentParticpants, identity)
+		r.lock.Unlock()
+
+		r.terminateAgentJob(identity, agentJob)
+	})
+}
+
+func (r *Room) terminateAgentJob(identity livekit.ParticipantIdentity, agentJob *agentJob) {
+	agentJob.participantLeft()
+
+	go func() {
+		_, err := r.agentClient.TerminateJob(context.Background(), agentJob.Id, rpc.JobTerminateReason_AGENT_LEFT_ROOM)
+		if err != nil {
+			r.logger.Infow("failed sending TerminateJob RPC", "error", err, "jobID", agentJob.Id, "participant", identity)
+		}
+	}()
 }
 
 func (r *Room) subscribeToExistingTracks(p types.LocalParticipant, isSync bool) {
