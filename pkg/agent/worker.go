@@ -247,7 +247,7 @@ func EndpointRegisterHandler(req *livekit.RegisterWorkerRequest, res *livekit.Re
 	if req.GetAgentName() == "" {
 		return errors.New("agent HTTP endpoints require an agent name")
 	}
-	if endpoint.IsReservedAgentName(req.GetAgentName()) {
+	if protoagent.IsReservedAgentName(req.GetAgentName()) {
 		return fmt.Errorf("agent name %q is reserved and cannot serve HTTP endpoints", req.GetAgentName())
 	}
 	settings, err := endpoint.NegotiateSettings(req)
