@@ -122,6 +122,22 @@ func ValidateRTPPacket(pkt *rtp.Packet, expectedPayloadType uint8, expectedSSRC 
 	return nil
 }
 
+// SetRTPHeaderExtension sets a header extension, using the two-byte format when
+// the ID or the payload does not fit the one-byte one. rtp.Header.SetExtension
+// picks the format from the size of the first payload only, so an ID above 14
+// overflows its 4 bits and makes every extension in the packet unreadable.
+func SetRTPHeaderExtension(hdr *rtp.Header, id uint8, payload []byte) error {
+	if id <= 14 && len(payload) <= 16 {
+		return hdr.SetExtension(id, payload)
+	}
+
+	if !hdr.Extension {
+		hdr.Extension = true
+		hdr.ExtensionProfile = rtp.ExtensionProfileTwoByte
+	}
+	return hdr.SetExtensionWithProfile(id, payload, rtp.ExtensionProfileTwoByte)
+}
+
 func IsSimulcastMode(m livekit.VideoLayer_Mode) bool {
 	return m == livekit.VideoLayer_ONE_SPATIAL_LAYER_PER_STREAM || m == livekit.VideoLayer_ONE_SPATIAL_LAYER_PER_STREAM_INCOMPLETE_RTCP_SR
 }

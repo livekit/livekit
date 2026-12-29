@@ -380,6 +380,48 @@ func TestDownTrackForwardsMedia(t *testing.T) {
 	}
 }
 
+// TestDownTrackForwardsHighExtensionID checks that extensions survive the wire when
+// one of them has an ID that does not fit the one-byte header extension format.
+func TestDownTrackForwardsHighExtensionID(t *testing.T) {
+	h := vnettest.NewHosts(t)
+	factory := buffer.NewFactoryOfBufferFactory(500, 500).CreateBufferFactory()
+	p := pacer.NewPassThrough(logger.GetLogger(), newNullBWE())
+	t.Cleanup(p.Stop)
+
+	dh := newBoundDownTrack(t, h, factory, opusCodecParams, p, vnettest.MediaEngineConfig{HeaderExtensions: true})
+	listener := &sfufakes.FakeDownTrackStreamAllocatorListener{}
+	listener.IsBWEEnabledReturns(true)
+	listener.BWETypeReturns(bwe.BWETypeRemote)
+	dh.dt.SetStreamAllocatorListener(listener)
+	dh.dt.SetRTPHeaderExtensionsForTest()
+	absSendTimeExtID, _ := dh.dt.ExtIDsForTest()
+	require.NotZero(t, absSendTimeExtID)
+	const absCaptureTimeExtID = 16
+	dh.dt.SetAbsCaptureTimeExtIDForTest(absCaptureTimeExtID)
+
+	ep, err := testutils.GetTestExtPacket(&testutils.TestExtPacketParams{
+		SequenceNumber: 1000,
+		Timestamp:      5000,
+		SSRC:           0x12345678,
+		PayloadType:    111,
+		PayloadSize:    40,
+	})
+	require.NoError(t, err)
+	ep.AbsCaptureTimeExt = act.AbsCaptureTimeFromValue(0x0102030405060708, 9)
+	var want [act.MaxSize]byte
+	n, err := ep.AbsCaptureTimeExt.MarshalTo(want[:])
+	require.NoError(t, err)
+
+	require.EqualValues(t, 1, dh.dt.WriteRTP(ep, 0))
+	require.Eventually(t, func() bool {
+		return dh.capture.count() == 1
+	}, 10*time.Second, 20*time.Millisecond, "expected the forwarded packet to arrive")
+
+	pkt := dh.capture.all()[0]
+	require.Equal(t, want[:n], pkt.GetExtension(absCaptureTimeExtID))
+	require.Len(t, pkt.GetExtension(uint8(absSendTimeExtID)), 3)
+}
+
 func TestDownTrackReportsStreamStart(t *testing.T) {
 	h := vnettest.NewHosts(t)
 	factory := buffer.NewFactoryOfBufferFactory(500, 500).CreateBufferFactory()

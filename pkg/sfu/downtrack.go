@@ -1155,11 +1155,11 @@ func (d *DownTrack) WriteRTP(extPkt *buffer.ExtPacket, layer int32) int32 {
 		ddBytes, ddExt = inline, pacerPacket.HoldExtension(inline)
 	}
 	if d.dependencyDescriptorExtID != 0 && len(ddExt) != 0 {
-		hdr.SetExtension(uint8(d.dependencyDescriptorExtID), ddExt)
+		utils.SetRTPHeaderExtension(hdr, uint8(d.dependencyDescriptorExtID), ddExt)
 	}
 	if d.playoutDelayExtID != 0 && d.playoutDelay != nil {
 		if val := d.playoutDelay.GetDelayExtension(hdr.SequenceNumber); val != nil {
-			hdr.SetExtension(uint8(d.playoutDelayExtID), val)
+			utils.SetRTPHeaderExtension(hdr, uint8(d.playoutDelayExtID), val)
 
 			// NOTE: play out delay extension is not cached in sequencer,
 			// i. e. they will not be added to retransmitted packet.
@@ -1198,7 +1198,7 @@ func (d *DownTrack) WriteRTP(extPkt *buffer.ExtPacket, layer int32) int32 {
 		if n != 0 {
 			actBytes = actBuf[:n]
 			if actExt := pacerPacket.HoldExtension(actBytes); actExt != nil {
-				hdr.SetExtension(uint8(d.absCaptureTimeExtID), actExt)
+				utils.SetRTPHeaderExtension(hdr, uint8(d.absCaptureTimeExtID), actExt)
 			}
 		}
 	}
@@ -2357,11 +2357,11 @@ func (d *DownTrack) retransmitPacket(epm *extPacketMeta, sourcePkt []byte, isPro
 			ddBytes = epm.ddBytes[:epm.ddBytesSize]
 		}
 		if len(ddBytes) != 0 {
-			hdr.SetExtension(uint8(d.dependencyDescriptorExtID), ddBytes)
+			utils.SetRTPHeaderExtension(hdr, uint8(d.dependencyDescriptorExtID), ddBytes)
 		}
 	}
 	if d.absCaptureTimeExtID != 0 && epm.actBytesSize != 0 {
-		hdr.SetExtension(uint8(d.absCaptureTimeExtID), epm.actBytes[:epm.actBytesSize])
+		utils.SetRTPHeaderExtension(hdr, uint8(d.absCaptureTimeExtID), epm.actBytes[:epm.actBytesSize])
 	}
 	d.addDummyExtensions(hdr)
 
@@ -2680,10 +2680,10 @@ func (d *DownTrack) WriteProbePackets(bytesToSend int, usePadding bool) int {
 func (d *DownTrack) addDummyExtensions(hdr *rtp.Header) {
 	// add dummy extensions (actual ones will be filed by pacer) to get header size
 	if d.absSendTimeExtID != 0 {
-		hdr.SetExtension(uint8(d.absSendTimeExtID), dummyAbsSendTimeExt)
+		utils.SetRTPHeaderExtension(hdr, uint8(d.absSendTimeExtID), dummyAbsSendTimeExt)
 	}
 	if d.transportWideExtID != 0 {
-		hdr.SetExtension(uint8(d.transportWideExtID), dummyTransportCCExt)
+		utils.SetRTPHeaderExtension(hdr, uint8(d.transportWideExtID), dummyTransportCCExt)
 	}
 }
 
