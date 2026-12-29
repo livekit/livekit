@@ -854,13 +854,7 @@ func (s *SIPService) transferSIPParticipantRequest(ctx context.Context, req *liv
 		return nil, psrpc.NewErrorf(psrpc.InvalidArgument, "no SIP session associated with participant")
 	}
 
-	return &rpc.InternalTransferSIPParticipantRequest{
-		SipCallId:      callID,
-		TransferTo:     req.TransferTo,
-		PlayDialtone:   req.PlayDialtone,
-		Headers:        req.Headers,
-		RingingTimeout: req.RingingTimeout,
-	}, nil
+	return rpc.NewTransferSIPParticipantRequest(callID, req)
 }
 
 // wrapSIPContextError converts raw context.DeadlineExceeded / context.Canceled

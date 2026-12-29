@@ -20,6 +20,7 @@ import (
 
 	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/rpc"
 	"github.com/livekit/protocol/utils"
 	"github.com/livekit/protocol/utils/guid"
 	"github.com/livekit/psrpc"
@@ -296,6 +297,65 @@ func TestCreateSIPParticipantSourceCallUnsupported(t *testing.T) {
 		code, _ := psrpc.GetErrorCode(err)
 		require.Equal(t, psrpc.Unimplemented, code)
 	})
+}
+
+type sipParticipantRoomService struct {
+	livekit.RoomService
+}
+
+func (sipParticipantRoomService) GetParticipant(context.Context, *livekit.RoomParticipantIdentity) (*livekit.ParticipantInfo, error) {
+	return &livekit.ParticipantInfo{Attributes: map[string]string{livekit.AttrSIPCallID: "call-id"}}, nil
+}
+
+type transferSIPClient struct {
+	rpc.SIPClient
+	req *rpc.InternalTransferSIPParticipantRequest
+}
+
+func (c *transferSIPClient) TransferSIPParticipant(_ context.Context, _ string, req *rpc.InternalTransferSIPParticipantRequest, _ ...psrpc.RequestOption) (*rpc.InternalTransferSIPParticipantResponse, error) {
+	c.req = req
+	return &rpc.InternalTransferSIPParticipantResponse{}, nil
+}
+
+func TestTransferSIPParticipantDialtone(t *testing.T) {
+	const (
+		disabled = livekit.SIPDialtone_SIP_DIALTONE_DISABLED
+		etsi     = livekit.SIPDialtone_SIP_DIALTONE_ETSI
+		us       = livekit.SIPDialtone_SIP_DIALTONE_US
+	)
+	ctx := service.WithGrants(context.Background(), &auth.ClaimGrants{
+		SIP:   &auth.SIPGrant{Call: true},
+		Video: &auth.VideoGrant{RoomAdmin: true, Room: "room"},
+	}, "")
+
+	for _, c := range []struct {
+		name         string
+		playDialtone bool
+		dialtone     livekit.SIPDialtone
+		expected     livekit.SIPDialtone
+	}{
+		{"none", false, disabled, disabled},
+		{"play_dialtone only", true, disabled, etsi},
+		{"dialtone only", false, us, us},
+		{"both", true, us, us},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			client := &transferSIPClient{}
+			s := service.NewSIPService(nil, "", nil, client, nil, sipParticipantRoomService{}, nil)
+			_, err := s.TransferSIPParticipant(ctx, &livekit.TransferSIPParticipantRequest{
+				RoomName:            "room",
+				ParticipantIdentity: "caller",
+				TransferTo:          "tel:+15550001001",
+				PlayDialtone:        c.playDialtone,
+				Dialtone:            c.dialtone,
+			})
+			require.NoError(t, err)
+			require.Equal(t, "call-id", client.req.SipCallId)
+			require.Equal(t, "tel:+15550001001", client.req.TransferTo)
+			require.Equal(t, c.expected, client.req.Dialtone)
+			require.Equal(t, c.expected != disabled, client.req.PlayDialtone)
+		})
+	}
 }
 
 func TestSIPOutboundTrunkUpdateValidation(t *testing.T) {
