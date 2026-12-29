@@ -1509,11 +1509,14 @@ func (r *Room) RemoveParticipant(
 	agentJob := r.agentParticpants[identity]
 	// an agent whose connection stalled joins again with the same token, before or after it is removed here
 	neverConnected := reason == types.ParticipantCloseReasonPeerConnectionDisconnected && p.ActiveAt().IsZero()
-	if agentJob != nil && (reason == types.ParticipantCloseReasonDuplicateIdentity || neverConnected) {
-		r.waitForAgentRejoinLocked(identity, agentJob)
-		agentJob = nil
-	} else {
-		delete(r.agentParticpants, identity)
+	if agentJob != nil {
+		if reason == types.ParticipantCloseReasonDuplicateIdentity || neverConnected {
+			r.waitForAgentRejoinLocked(identity, agentJob)
+			agentJob = nil
+		} else {
+			agentJob.rejoinBy = time.Time{}
+			delete(r.agentParticpants, identity)
+		}
 	}
 
 	delete(r.participants, identity)
@@ -1600,12 +1603,15 @@ func (r *Room) waitForAgentRejoinLocked(identity livekit.ParticipantIdentity, ag
 		r.lock.Lock()
 		p := r.participants[identity]
 		rejoined := p != nil && agentJob.belongsTo(p)
-		// a later removal of the agent has its own timer
-		if rejoined || r.agentParticpants[identity] != agentJob || agentJob.rejoinBy != rejoinBy {
+		// rejoinBy changes when the agent is removed again
+		if rejoined || agentJob.rejoinBy != rejoinBy {
 			r.lock.Unlock()
 			return
 		}
-		delete(r.agentParticpants, identity)
+		// another job can have the identity by now
+		if r.agentParticpants[identity] == agentJob {
+			delete(r.agentParticpants, identity)
+		}
 		r.lock.Unlock()
 
 		r.terminateAgentJob(identity, agentJob)

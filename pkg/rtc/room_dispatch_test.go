@@ -363,13 +363,15 @@ func TestAgentRejoin(t *testing.T) {
 		wasActive  bool
 		rejoin     string
 		terminated bool
+		newJob     bool
 	}{
-		{"replaced", duplicate, true, attempt, false},
-		{"replaced by another attempt", duplicate, true, otherAttempt, true},
-		{"replacement does not join", duplicate, true, "", true},
-		{"removed before it joins again", disconnected, false, attempt, false},
-		{"removed and does not join again", disconnected, false, "", true},
-		{"disconnected after it was active", disconnected, true, attempt, true},
+		{"replaced", duplicate, true, attempt, false, false},
+		{"replaced by another attempt", duplicate, true, otherAttempt, true, false},
+		{"replacement does not join", duplicate, true, "", true, false},
+		{"removed before it joins again", disconnected, false, attempt, false, false},
+		{"removed and does not join again", disconnected, false, "", true, false},
+		{"disconnected after it was active", disconnected, true, attempt, true, false},
+		{"another job takes the identity", duplicate, true, "", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client := terminatingAgentClient{terminated: make(chan string, 2)}
@@ -392,6 +394,11 @@ func TestAgentRejoin(t *testing.T) {
 			if tc.rejoin != "" {
 				pID = join(tc.rejoin)
 			}
+			if tc.newJob {
+				room.lock.Lock()
+				room.agentParticpants["agent"] = newAgentJob(&livekit.Job{Id: "new"})
+				room.lock.Unlock()
+			}
 			time.Sleep(2 * agentRejoinTimeout)
 			if !tc.terminated {
 				require.Empty(t, client.terminated)
@@ -399,6 +406,8 @@ func TestAgentRejoin(t *testing.T) {
 				room.RemoveParticipant("agent", pID, types.ParticipantCloseReasonClientRequestLeave)
 			}
 			require.Eventually(t, func() bool { return len(client.terminated) == 1 }, time.Second, 10*time.Millisecond)
+			require.Equal(t, "job", <-client.terminated)
+			require.Equal(t, tc.newJob, room.agentParticpants["agent"] != nil)
 		})
 	}
 }
