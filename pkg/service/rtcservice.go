@@ -407,6 +407,7 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 			ConnectAttempts: connectAttempts,
 			StartedAt:       startedAt,
 			EndedAt:         time.Now(),
+			RoomName:        roomName,
 			RoomID:          roomID,
 			ParticipantID:   pID,
 			ClientInfo:      pi.Client,

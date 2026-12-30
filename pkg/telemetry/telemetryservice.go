@@ -51,6 +51,7 @@ type JoinAttempt struct {
 	EndedAt         time.Time
 
 	// empty when the attempt did not get far enough to know them
+	RoomName      livekit.RoomName
 	RoomID        livekit.RoomID
 	ParticipantID livekit.ParticipantID
 

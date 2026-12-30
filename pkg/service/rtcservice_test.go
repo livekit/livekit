@@ -265,6 +265,7 @@ func TestReportJoinAttempt(t *testing.T) {
 			require.Equal(t, tc.result, attempt.Result)
 			require.Equal(t, tc.statusCode, attempt.StatusCode)
 			require.Equal(t, tc.connectAttempts, attempt.ConnectAttempts)
+			require.Equal(t, livekit.RoomName(tc.room), attempt.RoomName)
 			require.Equal(t, tc.roomID, attempt.RoomID)
 			require.Equal(t, tc.participantID, attempt.ParticipantID)
 			require.Equal(t, livekit.ParticipantIdentity("alice"), attempt.Identity)
