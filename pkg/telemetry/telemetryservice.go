@@ -88,6 +88,10 @@ type DiscoveryReport struct {
 	Discoveries []Discovery
 	// the client was told about more participants than are tracked, the rest are not reported
 	Truncated bool
+	// counts the reports of a signal connection from 1, a gap means that a report was lost
+	Number int
+	// the last report of the signal connection, always sent and can be without discoveries
+	Final bool
 }
 
 //go:generate go run github.com/maxbrunsfeld/counterfeiter/v6 -generate

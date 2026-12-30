@@ -77,7 +77,10 @@ func (d *discoveryTracker) Stop() {
 	}
 
 	d.group.Remove(d)
-	d.Report()
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.report(true)
 }
 
 // ResponseSent should be called after a response has been written to the client.
@@ -113,21 +116,24 @@ func (d *discoveryTracker) ResponseSent(res *livekit.SignalResponse) {
 func (d *discoveryTracker) Report() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.report()
+	d.report(false)
 }
 
-func (d *discoveryTracker) report() {
-	if len(d.next.Discoveries) == 0 && d.next.Truncated == d.truncatedReported {
+func (d *discoveryTracker) report(final bool) {
+	if !final && len(d.next.Discoveries) == 0 && d.next.Truncated == d.truncatedReported {
 		return
 	}
 
-	d.onReport(d.next)
+	d.next.Number++
+	report := d.next
+	report.Final = final
+	d.onReport(report)
 	d.next.Discoveries = nil
 	d.truncatedReported = d.next.Truncated
 }
 
 func (d *discoveryTracker) enterRoom(room *livekit.Room, participant *livekit.ParticipantInfo) {
-	d.report()
+	d.report(false)
 
 	d.next.RoomID = livekit.RoomID(room.GetSid())
 	d.next.ParticipantID = livekit.ParticipantID(participant.GetSid())
