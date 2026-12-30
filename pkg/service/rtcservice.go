@@ -449,7 +449,11 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 		resolveLogger(false)
 	}
 
-	signalStats := rtc.NewBytesSignalStats(r.Context(), s.telemetry)
+	// the participant can be on a different node, so the signal connection has its own group
+	reporters := types.NewStatsReporterGroup(rtc.BytesTrackStatsReportInterval)
+	defer reporters.Stop()
+
+	signalStats := rtc.NewBytesSignalStats(r.Context(), s.telemetry, reporters)
 	if join := initialResponse.GetJoin(); join != nil {
 		signalStats.ResolveRoom(join.GetRoom())
 		signalStats.ResolveParticipant(join.GetParticipant())

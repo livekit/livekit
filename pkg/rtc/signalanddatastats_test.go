@@ -183,12 +183,43 @@ func TestBytesTrackStatsStopReportsOnceAndLeavesGroup(t *testing.T) {
 func TestBytesSignalStatsStopBeforeJoinDoesNotReport(t *testing.T) {
 	ts := &telemetryfakes.FakeTelemetryService{}
 	ts.RoomProjectReporterReturns(roomobs.NewNoopProjectReporter())
-	s := NewBytesSignalStats(context.Background(), ts)
+	s := NewBytesSignalStats(context.Background(), ts, nil)
 
 	s.AddBytes(100, true)
 	s.Stop()
 
 	require.Zero(t, ts.TrackStatsCallCount())
+}
+
+func TestBytesSignalStatsRoomMove(t *testing.T) {
+	ts := &telemetryfakes.FakeTelemetryService{}
+	ts.RoomProjectReporterReturns(roomobs.NewNoopProjectReporter())
+	group := types.NewStatsReporterGroup(time.Hour)
+	defer group.Stop()
+	s := NewBytesSignalStats(context.Background(), ts, group)
+
+	s.ResolveRoom(&livekit.Room{Sid: "RM_1"})
+	s.ResolveParticipant(&livekit.ParticipantInfo{Sid: "PA_1"})
+	s.AddBytes(100, true)
+	s.Reset()
+
+	// a report that was already running when the room was left
+	s.AddBytes(200, true)
+	s.Report()
+
+	s.ResolveRoom(&livekit.Room{Sid: "RM_2"})
+	s.ResolveParticipant(&livekit.ParticipantInfo{Sid: "PA_2"})
+	s.Stop()
+
+	require.Equal(t, 2, ts.TrackStatsCallCount())
+	for i, expected := range []struct {
+		roomID livekit.RoomID
+		bytes  uint64
+	}{{"RM_1", 100}, {"RM_2", 200}} {
+		roomID, _, _, stat := ts.TrackStatsArgsForCall(i)
+		require.Equal(t, expected.roomID, roomID)
+		require.Equal(t, expected.bytes, stat.Streams[0].PrimaryBytes)
+	}
 }
 
 func TestBytesTrackStatsStopDuringTicksReportsAllBytes(t *testing.T) {

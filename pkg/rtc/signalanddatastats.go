@@ -224,10 +224,9 @@ type BytesSignalStats struct {
 	participantResolver roomobs.ParticipantReporterResolver
 	trackResolver       roomobs.KeyResolver
 
-	mu      sync.Mutex
-	ri      *livekit.Room
-	pi      *livekit.ParticipantInfo
-	stopped chan struct{}
+	mu sync.Mutex
+	ri *livekit.Room
+	pi *livekit.ParticipantInfo
 
 	types.NullParticipantTelemetryListener
 }
@@ -235,6 +234,7 @@ type BytesSignalStats struct {
 func NewBytesSignalStats(
 	ctx context.Context,
 	telemetryService telemetry.TelemetryService,
+	group *types.StatsReporterGroup,
 ) *BytesSignalStats {
 	projectReporter := telemetryService.RoomProjectReporter(ctx)
 	participantReporter, participantReporterResolver := roomobs.DeferredParticipantReporter(projectReporter)
@@ -248,6 +248,7 @@ func NewBytesSignalStats(
 	b.BytesTrackStats = BytesTrackStats{
 		telemetryListener: b.telemetryListener,
 		reporter:          trackReporter,
+		group:             group,
 	}
 	return b
 }
@@ -283,12 +284,8 @@ func (s *BytesSignalStats) ResolveParticipant(pi *livekit.ParticipantInfo) {
 func (s *BytesSignalStats) Reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopped != nil {
-		s.done.Break()
-		<-s.stopped
-		s.stopped = nil
-		s.done = core.Fuse{}
-	}
+	s.group.Remove(s)
+	s.reportLocked()
 	s.ri = nil
 	s.pi = nil
 
@@ -312,35 +309,28 @@ func (s *BytesSignalStats) maybeStart() {
 	)
 	s.trackResolver.Resolve(string(s.trackID))
 
-	s.stopped = make(chan struct{})
-	go s.worker()
+	s.lastReportAt = time.Now()
+	s.group.Add(s)
 }
 
-// Stop ends the worker, which sends the final report. Signal stats run their own worker, as the
-// signal connection can be on a different node from the participant.
+// Stop sends the final report.
 func (s *BytesSignalStats) Stop() {
+	s.group.Remove(s)
+	s.Report()
+}
+
+func (s *BytesSignalStats) Report() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.done.Break()
+	s.reportLocked()
 }
 
-func (s *BytesSignalStats) worker() {
-	s.lastReportAt = time.Now()
-	ticker := time.NewTicker(BytesTrackStatsReportInterval)
-	defer func() {
-		ticker.Stop()
-		s.Report()
-		close(s.stopped)
-	}()
-
-	for {
-		select {
-		case <-s.done.Watch():
-			return
-		case <-ticker.C:
-			s.Report()
-		}
+// the group can call Report once more after Remove, when the room is not known
+func (s *BytesSignalStats) reportLocked() {
+	if s.ri == nil || s.pi == nil {
+		return
 	}
+	s.BytesTrackStats.Report()
 }
 
 func (s *BytesSignalStats) telemetryListener() types.ParticipantTelemetryListener {
