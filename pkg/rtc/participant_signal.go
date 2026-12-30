@@ -135,6 +135,16 @@ func (p *ParticipantImpl) SendParticipantUpdate(participantsToUpdate []*livekit.
 // treat them as attribute changes, so they are never sent to clients.
 const serverAttributePrefix = "lk.rtc."
 
+// HasNonServerAttributes returns true if any attribute is not a server attribute.
+func HasNonServerAttributes(attrs map[string]string) bool {
+	for k := range attrs {
+		if !strings.HasPrefix(k, serverAttributePrefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // withoutServerAttributes returns pi, or a copy without server attributes when it has any.
 // The input is shared across participants, so it is never changed.
 func withoutServerAttributes(pi *livekit.ParticipantInfo) *livekit.ParticipantInfo {
