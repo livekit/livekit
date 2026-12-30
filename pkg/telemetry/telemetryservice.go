@@ -65,6 +65,30 @@ type JoinAttempt struct {
 	ClientInfo  *livekit.ClientInfo
 }
 
+// Discovery lists what a client was told about for the first time in one message.
+type Discovery struct {
+	// when the message was written to the client
+	At           time.Time
+	Participants []livekit.ParticipantID
+	Tracks       []livekit.TrackID
+}
+
+// DiscoveryReport holds the discoveries of a signal connection since its last report.
+// A client that reconnects is told about everything again.
+type DiscoveryReport struct {
+	RoomID livekit.RoomID
+	// the participant that was told
+	ParticipantID livekit.ParticipantID
+	ConnectionID  livekit.ConnectionID
+	Reconnect     bool
+	// server time of the last pong the client got on its previous connection, zero when not known.
+	// Anything sent on that connection after this may not have reached the client
+	LastPongAt  time.Time
+	Discoveries []Discovery
+	// the client was told about more participants than are tracked, the rest are not reported
+	Truncated bool
+}
+
 //go:generate go run github.com/maxbrunsfeld/counterfeiter/v6 -generate
 
 //counterfeiter:generate . TelemetryService
@@ -78,6 +102,9 @@ type TelemetryService interface {
 
 	// ParticipantJoinAttempted - a request to join a room, or to reconnect to it, has finished, successfully or not
 	ParticipantJoinAttempted(ctx context.Context, attempt JoinAttempt)
+	// DiscoveryListener returns the function to call with the discoveries of a signal connection, nil to not track them
+	// The function should not block, as it can hold up responses to the client
+	DiscoveryListener(ctx context.Context) func(DiscoveryReport)
 	// ParticipantJoined - a participant establishes signal connection to a room
 	ParticipantJoined(ctx context.Context, room *livekit.Room, participant *livekit.ParticipantInfo, clientInfo *livekit.ClientInfo, clientMeta *livekit.AnalyticsClientMeta, shouldSendEvent bool, guard *ReferenceGuard)
 	// ParticipantActive - a participant establishes media connection
@@ -151,6 +178,9 @@ func (n NullTelemetryService) RoomStarted(ctx context.Context, room *livekit.Roo
 func (n NullTelemetryService) RoomEnded(ctx context.Context, room *livekit.Room, reason livekit.RoomEndReason) {
 }
 func (n NullTelemetryService) ParticipantJoinAttempted(ctx context.Context, attempt JoinAttempt) {}
+func (n NullTelemetryService) DiscoveryListener(ctx context.Context) func(DiscoveryReport) {
+	return nil
+}
 func (n NullTelemetryService) ParticipantJoined(ctx context.Context, room *livekit.Room, participant *livekit.ParticipantInfo, clientInfo *livekit.ClientInfo, clientMeta *livekit.AnalyticsClientMeta, shouldSendEvent bool, guard *ReferenceGuard) {
 }
 func (n NullTelemetryService) ParticipantActive(ctx context.Context, room *livekit.Room, participant *livekit.ParticipantInfo, clientMeta *livekit.AnalyticsClientMeta, isMigration bool, isWarp bool, guard *ReferenceGuard) {

@@ -491,6 +491,15 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 	reporters := types.NewStatsReporterGroup(rtc.BytesTrackStatsReportInterval)
 	defer reporters.Stop()
 
+	discoveryReport := telemetry.DiscoveryReport{
+		ParticipantID: pi.ID,
+		ConnectionID:  connID,
+		Reconnect:     pi.Reconnect,
+	}
+	if pi.Reconnect && pi.LastPongTimestamp > 0 {
+		discoveryReport.LastPongAt = time.UnixMilli(pi.LastPongTimestamp)
+	}
+	discoveries := newDiscoveryTracker(s.telemetry.DiscoveryListener(r.Context()), reporters, discoveryReport, pi.Identity)
 	signalStats := rtc.NewBytesSignalStats(r.Context(), s.telemetry, reporters)
 	if join := initialResponse.GetJoin(); join != nil {
 		signalStats.ResolveRoom(join.GetRoom())
@@ -535,6 +544,7 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 		}
 
 		signalStats.Stop()
+		discoveries.Stop()
 	}()
 
 	// upgrade only once the basics are good to go
@@ -588,6 +598,7 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 	} else {
 		reportJoinAttempt(telemetry.JoinResultOK, 0)
 	}
+	discoveries.ResponseSent(initialResponse)
 	joinDuration = time.Since(startedAt)
 	prometheus.RecordSessionJoinLatency(types.ProtocolVersion(pi.Client.GetProtocol()).MetricLabel(), joinDuration)
 
@@ -660,6 +671,7 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 			return false
 		} else {
 			signalStats.AddBytes(uint64(count), true)
+			discoveries.ResponseSent(res)
 		}
 
 		return true

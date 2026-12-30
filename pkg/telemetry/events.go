@@ -77,6 +77,10 @@ func (t *telemetryService) RoomEnded(ctx context.Context, room *livekit.Room, re
 
 func (t *telemetryService) ParticipantJoinAttempted(ctx context.Context, attempt JoinAttempt) {}
 
+func (t *telemetryService) DiscoveryListener(ctx context.Context) func(DiscoveryReport) {
+	return nil
+}
+
 func (t *telemetryService) ParticipantJoined(
 	ctx context.Context,
 	room *livekit.Room,
