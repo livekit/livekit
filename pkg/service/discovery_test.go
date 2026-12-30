@@ -44,7 +44,12 @@ func TestDiscoveryTracker(t *testing.T) {
 	}
 
 	var got []telemetry.DiscoveryReport
-	d := newDiscoveryTracker(func(report telemetry.DiscoveryReport) { got = append(got, report) }, nil, telemetry.DiscoveryReport{ParticipantID: "PA_me"}, "me")
+	number := 0
+	d := newDiscoveryTracker(func(report telemetry.DiscoveryReport) {
+		number++
+		require.Equal(t, number, report.Number)
+		got = append(got, report)
+	}, nil, telemetry.DiscoveryReport{ParticipantID: "PA_me"}, "me")
 
 	// sends the update, and checks what was reported for it
 	expect := func(participants []livekit.ParticipantID, tracks []livekit.TrackID, res *livekit.SignalResponse) {
@@ -58,6 +63,7 @@ func TestDiscoveryTracker(t *testing.T) {
 			return
 		}
 		require.Len(t, got, 1)
+		require.False(t, got[0].Final)
 		require.Equal(t, livekit.ParticipantID("PA_me"), got[0].ParticipantID)
 		require.Len(t, got[0].Discoveries, 1)
 		require.False(t, got[0].Discoveries[0].At.IsZero())
@@ -117,4 +123,12 @@ func TestDiscoveryTracker(t *testing.T) {
 	// one that was left out is not reported late when there is space again
 	expect(nil, nil, updateResponse(left("PA_0", "p0")))
 	expect(nil, nil, updateResponse(many[maxKnownParticipants-1]))
+
+	// the final report is sent once, even with nothing new
+	got = nil
+	d.Stop()
+	d.Report()
+	require.Len(t, got, 1)
+	require.True(t, got[0].Final)
+	require.Empty(t, got[0].Discoveries)
 }
