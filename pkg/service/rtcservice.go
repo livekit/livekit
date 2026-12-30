@@ -35,6 +35,7 @@ import (
 
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
+	"github.com/livekit/protocol/utils/guid"
 	"github.com/livekit/psrpc"
 
 	"github.com/livekit/livekit-server/pkg/config"
@@ -331,6 +332,7 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 	}
 
 	startedAt := time.Now()
+	connID := livekit.ConnectionID(guid.New("CO_"))
 	var (
 		roomName            livekit.RoomName
 		roomID              livekit.RoomID
@@ -344,7 +346,7 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 		err  error
 	)
 
-	pLogger, loggerResolver := utils.GetLogger(r.Context()).WithDeferredValues()
+	pLogger, loggerResolver := utils.GetLogger(r.Context()).WithValues("connID", connID).WithDeferredValues()
 
 	getLoggerFields := func() []any {
 		return []any{
@@ -407,6 +409,7 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 			ConnectAttempts: connectAttempts,
 			StartedAt:       startedAt,
 			EndedAt:         time.Now(),
+			ConnectionID:    connID,
 			RoomName:        roomName,
 			RoomID:          roomID,
 			ParticipantID:   pID,
@@ -438,6 +441,7 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 		return
 	}
 
+	pi.ConnectionID = connID
 	participantIdentity = pi.Identity
 	if pi.ID != "" {
 		pID = pi.ID
@@ -473,7 +477,6 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 		return
 	}
 
-	pLogger = pLogger.WithValues("connID", cr.ConnectionID)
 	if !pi.Reconnect && initialResponse.GetJoin() != nil {
 		joinRoomID := livekit.RoomID(initialResponse.GetJoin().GetRoom().GetSid())
 		if joinRoomID != "" {

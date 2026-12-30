@@ -89,13 +89,14 @@ func TestSignal(t *testing.T) {
 		err = server.Start()
 		require.NoError(t, err)
 
-		_, reqSink, resSource, err := client.StartParticipantSignal(
+		connID, reqSink, resSource, err := client.StartParticipantSignal(
 			context.Background(),
 			livekit.RoomName("room1"),
-			routing.ParticipantInit{},
+			routing.ParticipantInit{ConnectionID: "CO_1"},
 			livekit.NodeID("node1"),
 		)
 		require.NoError(t, err)
+		require.Equal(t, livekit.ConnectionID("CO_1"), connID)
 
 		err = reqSink.WriteMessage(reqMessageIn)
 		require.NoError(t, err)

@@ -189,6 +189,8 @@ func CreateRouter(
 // ------------------------------------------------
 
 type ParticipantInit struct {
+	// shared by all tries to start the session, the signal client generates one if empty
+	ConnectionID            livekit.ConnectionID
 	Identity                livekit.ParticipantIdentity
 	Name                    livekit.ParticipantName
 	Reconnect               bool
@@ -308,6 +310,7 @@ func ParticipantInitFromStartSession(ss *livekit.StartSession, region string) (*
 	}
 
 	pi := &ParticipantInit{
+		ConnectionID:            livekit.ConnectionID(ss.ConnectionId),
 		Identity:                livekit.ParticipantIdentity(ss.Identity),
 		Name:                    livekit.ParticipantName(ss.Name),
 		Reconnect:               ss.Reconnect,

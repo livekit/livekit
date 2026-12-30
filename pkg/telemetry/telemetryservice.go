@@ -49,6 +49,7 @@ type JoinAttempt struct {
 	ConnectAttempts int
 	StartedAt       time.Time
 	EndedAt         time.Time
+	ConnectionID    livekit.ConnectionID
 
 	// empty when the attempt did not get far enough to know them
 	RoomName      livekit.RoomName

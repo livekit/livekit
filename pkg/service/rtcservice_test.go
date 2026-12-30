@@ -193,10 +193,15 @@ func TestReportJoinAttempt(t *testing.T) {
 		},
 	}
 
+	// the ID passed on each try to start the session
+	var startedConnIDs []livekit.ConnectionID
+
 	// connects to a server that answers with the given response or error, and returns the reported attempts
 	connect := func(t *testing.T, query, room string, response *livekit.SignalResponse, startErr error) []telemetry.JoinAttempt {
+		startedConnIDs = nil
 		router := &routingfakes.FakeRouter{}
-		router.StartParticipantSignalStub = func(context.Context, livekit.RoomName, routing.ParticipantInit) (routing.StartParticipantSignalResults, error) {
+		router.StartParticipantSignalStub = func(_ context.Context, _ livekit.RoomName, pi routing.ParticipantInit) (routing.StartParticipantSignalResults, error) {
+			startedConnIDs = append(startedConnIDs, pi.ConnectionID)
 			if startErr != nil {
 				return routing.StartParticipantSignalResults{}, startErr
 			}
@@ -265,6 +270,11 @@ func TestReportJoinAttempt(t *testing.T) {
 			require.Equal(t, tc.result, attempt.Result)
 			require.Equal(t, tc.statusCode, attempt.StatusCode)
 			require.Equal(t, tc.connectAttempts, attempt.ConnectAttempts)
+			require.NotEmpty(t, attempt.ConnectionID)
+			require.Len(t, startedConnIDs, tc.connectAttempts)
+			for _, connID := range startedConnIDs {
+				require.Equal(t, attempt.ConnectionID, connID)
+			}
 			require.Equal(t, livekit.RoomName(tc.room), attempt.RoomName)
 			require.Equal(t, tc.roomID, attempt.RoomID)
 			require.Equal(t, tc.participantID, attempt.ParticipantID)
