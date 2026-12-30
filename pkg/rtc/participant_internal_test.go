@@ -628,6 +628,14 @@ func TestServerAttributesNotSent(t *testing.T) {
 	require.Len(t, other.Attributes, 2)
 }
 
+func TestServerAttributesDoNotRequireBroadcast(t *testing.T) {
+	attrs := map[string]string{livekit.AttrRTCJoinRequestTime: "1"}
+	require.True(t, newParticipantForTestWithOpts("test", &participantOpts{attributes: attrs}).CanSkipBroadcast())
+
+	attrs["app"] = "a"
+	require.False(t, newParticipantForTestWithOpts("test", &participantOpts{attributes: attrs}).CanSkipBroadcast())
+}
+
 func TestRecentlyDisconnectedKeepsUpdateOrder(t *testing.T) {
 	p := newParticipantForTest("test")
 
@@ -1520,6 +1528,7 @@ type participantOpts struct {
 	publisher       bool
 	clientConf      *livekit.ClientConfiguration
 	clientInfo      *livekit.ClientInfo
+	attributes      map[string]string
 	migration       bool
 	oneShot         bool
 }
@@ -1541,7 +1550,8 @@ func newParticipantForTestWithOpts(identity livekit.ParticipantIdentity, opts *p
 	ff := buffer.NewFactoryOfBufferFactory(500, 200)
 	rtcConf.SetBufferFactory(ff.CreateBufferFactory())
 	grants := &auth.ClaimGrants{
-		Video: &auth.VideoGrant{},
+		Video:      &auth.VideoGrant{},
+		Attributes: opts.attributes,
 	}
 	if opts.permissions != nil {
 		grants.Video.SetCanPublish(opts.permissions.CanPublish)
