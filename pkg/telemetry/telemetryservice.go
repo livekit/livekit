@@ -70,7 +70,8 @@ type Discovery struct {
 	// when the message was written to the client
 	At           time.Time
 	Participants []livekit.ParticipantID
-	Tracks       []livekit.TrackID
+	// audio and video only, data tracks are not included
+	Tracks []livekit.TrackID
 }
 
 // DiscoveryReport holds the discoveries of a signal connection since its last report.
