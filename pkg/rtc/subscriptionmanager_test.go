@@ -429,7 +429,7 @@ func TestDataTrackResubscribeDuringClose(t *testing.T) {
 		Logger: logger.GetLogger(), ParticipantIdentity: "pub",
 		ParticipantID: func() livekit.ParticipantID { return "pubID" },
 	}, &livekit.DataTrackInfo{Sid: "track"})
-	t.Cleanup(track.Close)
+	t.Cleanup(func() { track.Close(false) })
 	changed, removed := utils.NewChangeNotifier(), utils.NewChangeNotifier()
 	sm.params.DataTrackResolver = func(types.LocalParticipant, livekit.TrackID) types.DataResolverResult {
 		return types.DataResolverResult{

@@ -557,7 +557,7 @@ func TestSetPermissionDataTrackSubscriptions(t *testing.T) {
 		},
 		&livekit.DataTrackInfo{PubHandle: 1, Sid: "DTR_test", Name: "test"},
 	)
-	defer dt.Close()
+	defer dt.Close(false)
 
 	helper := p.params.ParticipantHelper.(*typesfakes.FakeLocalParticipantHelper)
 	helper.ResolveDataTrackReturns(types.DataResolverResult{

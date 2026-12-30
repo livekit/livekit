@@ -405,7 +405,7 @@ type Participant interface {
 
 	GetPublishedDataTracks() []DataTrack
 	GetPublishedDataTrack(handle uint16) DataTrack
-	RemovePublishedDataTrack(track DataTrack)
+	RemovePublishedDataTrack(track DataTrack, isExpectedToResume bool)
 
 	GetAudioLevel() (smoothedLevel float64, active bool)
 
@@ -962,7 +962,7 @@ type DataTrack interface {
 
 	HandlePacket(data []byte, packet *datatrack.Packet, arrivalTime int64)
 
-	Close()
+	Close(isExpectedToResume bool)
 }
 
 //counterfeiter:generate . DataDownTrack

@@ -985,7 +985,7 @@ func (p *ParticipantImpl) SetPermission(permission *livekit.ParticipantPermissio
 
 	if !grants.Video.GetCanPublishData() {
 		for _, dt := range p.UpDataTrackManager.GetPublishedDataTracks() {
-			p.UpDataTrackManager.RemovePublishedDataTrack(dt)
+			p.UpDataTrackManager.RemovePublishedDataTrack(dt, false)
 		}
 	}
 
@@ -1616,7 +1616,9 @@ func (p *ParticipantImpl) SetMigrateInfo(
 			},
 			dti,
 		)
-		p.UpDataTrackManager.AddPublishedDataTrack(dt)
+		if reason := p.UpDataTrackManager.AddPublishedDataTrack(dt); reason == livekit.RequestResponse_OK {
+			p.reportDataTrackUnpublishedOnClose(dt)
+		}
 		dt.StartDemandUpdatesDeferred(dataTrackMigrationDemandWait)
 	}
 
@@ -1746,7 +1748,7 @@ func (p *ParticipantImpl) Close(sendLeave bool, reason types.ParticipantCloseRea
 	p.pendingTracksLock.Unlock()
 
 	p.UpTrackManager.Close(isExpectedToResume)
-	p.UpDataTrackManager.Close()
+	p.UpDataTrackManager.Close(isExpectedToResume)
 
 	p.rpcLock.Lock()
 	clear(p.rpcPendingAcks)
@@ -4931,6 +4933,9 @@ func (p *ParticipantImpl) LeaveSession(leave func()) {
 			true,
 		)
 	}
+	for _, dt := range p.GetPublishedDataTracks() {
+		p.GetTelemetryListener().OnTrackUnpublished(p.ID(), p.Identity(), dataTrackToTrackInfo(dt), true, true)
+	}
 
 	p.params.Reporter.ReportEndTime(time.Now())
 
@@ -4959,6 +4964,9 @@ func (p *ParticipantImpl) JoinSession(join func()) {
 		// no AddTrack on a re-report, so record a synthetic publish request to pair with the success
 		p.GetTelemetryListener().OnTrackPublishRequested(p.ID(), p.Identity(), ti, false)
 		p.GetTelemetryListener().OnTrackPublished(p.ID(), p.Identity(), ti, true)
+	}
+	for _, dt := range p.GetPublishedDataTracks() {
+		p.GetTelemetryListener().OnTrackPublished(p.ID(), p.Identity(), dataTrackToTrackInfo(dt), true)
 	}
 }
 

@@ -38,9 +38,10 @@ type FakeDataTrack struct {
 	clearSubscriberNodesMutex       sync.RWMutex
 	clearSubscriberNodesArgsForCall []struct {
 	}
-	CloseStub        func()
+	CloseStub        func(bool)
 	closeMutex       sync.RWMutex
 	closeArgsForCall []struct {
+		arg1 bool
 	}
 	DeleteDataDownTrackStub        func(livekit.ParticipantID)
 	deleteDataDownTrackMutex       sync.RWMutex
@@ -314,15 +315,16 @@ func (fake *FakeDataTrack) ClearSubscriberNodesCalls(stub func()) {
 	fake.ClearSubscriberNodesStub = stub
 }
 
-func (fake *FakeDataTrack) Close() {
+func (fake *FakeDataTrack) Close(arg1 bool) {
 	fake.closeMutex.Lock()
 	fake.closeArgsForCall = append(fake.closeArgsForCall, struct {
-	}{})
+		arg1 bool
+	}{arg1})
 	stub := fake.CloseStub
-	fake.recordInvocation("Close", []interface{}{})
+	fake.recordInvocation("Close", []interface{}{arg1})
 	fake.closeMutex.Unlock()
 	if stub != nil {
-		fake.CloseStub()
+		fake.CloseStub(arg1)
 	}
 }
 
@@ -332,10 +334,17 @@ func (fake *FakeDataTrack) CloseCallCount() int {
 	return len(fake.closeArgsForCall)
 }
 
-func (fake *FakeDataTrack) CloseCalls(stub func()) {
+func (fake *FakeDataTrack) CloseCalls(stub func(bool)) {
 	fake.closeMutex.Lock()
 	defer fake.closeMutex.Unlock()
 	fake.CloseStub = stub
+}
+
+func (fake *FakeDataTrack) CloseArgsForCall(i int) bool {
+	fake.closeMutex.RLock()
+	defer fake.closeMutex.RUnlock()
+	argsForCall := fake.closeArgsForCall[i]
+	return argsForCall.arg1
 }
 
 func (fake *FakeDataTrack) DeleteDataDownTrack(arg1 livekit.ParticipantID) {

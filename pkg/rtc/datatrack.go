@@ -70,6 +70,10 @@ type DataTrack struct {
 	stats *dataTrackStats
 
 	closed core.Fuse
+
+	// guarded by lock
+	onClose                func(isExpectedToResume bool)
+	closedExpectedToResume bool
 }
 
 func NewDataTrack(params DataTrackParams, dti *livekit.DataTrackInfo) *DataTrack {
@@ -89,16 +93,34 @@ func NewDataTrack(params DataTrackParams, dti *livekit.DataTrackInfo) *DataTrack
 	return d
 }
 
-func (d *DataTrack) Close() {
+func (d *DataTrack) Close(isExpectedToResume bool) {
 	d.logger.Infow("closing data track")
-	d.closed.Break()
 	d.lock.Lock()
+	d.closed.Break()
+	d.closedExpectedToResume = isExpectedToResume
 	d.stopDemandOffTimerLocked()
+	onClose := d.onClose
 	d.lock.Unlock()
 
 	d.stats.Close()
 	if d.params.BytesTrackStats != nil {
 		d.params.BytesTrackStats.Stop()
+	}
+
+	if onClose != nil {
+		onClose(isExpectedToResume)
+	}
+}
+
+// OnClose also delivers an earlier close synchronously.
+func (d *DataTrack) OnClose(f func(isExpectedToResume bool)) {
+	d.lock.Lock()
+	d.onClose = f
+	closed, isExpectedToResume := d.closed.IsBroken(), d.closedExpectedToResume
+	d.lock.Unlock()
+
+	if closed && f != nil {
+		f(isExpectedToResume)
 	}
 }
 

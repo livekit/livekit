@@ -66,7 +66,7 @@ func TestUpDataTrackManagerClose(t *testing.T) {
 		u.AddPublishedDataTrack(dt1)
 		u.AddPublishedDataTrack(dt2)
 
-		u.Close()
+		u.Close(false)
 
 		require.ElementsMatch(t, []types.DataTrack{dt1, dt2}, unpublishedDataTracks(listener, participant, t))
 		require.Equal(t, 1, dt1.CloseCallCount())
@@ -79,8 +79,8 @@ func TestUpDataTrackManagerClose(t *testing.T) {
 		dt := newFakeDataTrackForTest(1)
 		u.AddPublishedDataTrack(dt)
 
-		u.Close()
-		u.Close()
+		u.Close(false)
+		u.Close(false)
 
 		require.Equal(t, 1, listener.OnDataTrackUnpublishedCallCount())
 		require.Equal(t, 1, dt.CloseCallCount())
@@ -93,8 +93,8 @@ func TestUpDataTrackManagerClose(t *testing.T) {
 		u.AddPublishedDataTrack(dt1)
 		u.AddPublishedDataTrack(dt2)
 
-		u.RemovePublishedDataTrack(dt1)
-		u.Close()
+		u.RemovePublishedDataTrack(dt1, false)
+		u.Close(false)
 
 		require.Equal(t, []types.DataTrack{dt1, dt2}, unpublishedDataTracks(listener, participant, t))
 		require.Equal(t, 1, dt1.CloseCallCount())
@@ -104,7 +104,7 @@ func TestUpDataTrackManagerClose(t *testing.T) {
 	t.Run("no tracks reports nothing", func(t *testing.T) {
 		u, _, listener := newUpDataTrackManagerForTest()
 
-		u.Close()
+		u.Close(false)
 
 		require.Zero(t, listener.OnDataTrackUnpublishedCallCount())
 	})
@@ -163,5 +163,5 @@ func TestUpDataTrackManagerDemand(t *testing.T) {
 		return len(reported) == 2 && slices.Contains(reported, "1:true") && slices.Contains(reported, "2:false")
 	}, time.Second, 5*time.Millisecond)
 
-	u.Close()
+	u.Close(false)
 }

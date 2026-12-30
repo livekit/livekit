@@ -56,7 +56,7 @@ func TestDataTrackRevokeDisallowedSubscribers(t *testing.T) {
 			Name:      "test",
 		},
 	)
-	defer dt.Close()
+	defer dt.Close(false)
 
 	allowed := newTestDataTrackSubscriber("allowedID", "allowed", false)
 	disallowed := newTestDataTrackSubscriber("disallowedID", "disallowed", false)
@@ -127,13 +127,13 @@ func addTestDataTrackSubscribers(t *testing.T, dt *DataTrack, n int, includeReco
 func TestDataTrackRevokeDisallowedSubscribersLargeAllowlist(t *testing.T) {
 	t.Run("empty subscribers", func(t *testing.T) {
 		dt := newTestRevokeDataTrack("DTR_empty", "empty")
-		defer dt.Close()
+		defer dt.Close(false)
 		require.Empty(t, dt.RevokeDisallowedSubscribers([]livekit.ParticipantIdentity{"sub_0000"}))
 	})
 
 	t.Run("single subscriber with large allowlist", func(t *testing.T) {
 		dt := newTestRevokeDataTrack("DTR_single", "single")
-		defer dt.Close()
+		defer dt.Close(false)
 		addTestDataTrackSubscribers(t, dt, 1, false)
 
 		allowed := newTestDataTrackAllowedIdentities(15)
@@ -147,7 +147,7 @@ func TestDataTrackRevokeDisallowedSubscribersLargeAllowlist(t *testing.T) {
 
 	t.Run("non-nil empty allowlist revokes all non-exempt", func(t *testing.T) {
 		dt := newTestRevokeDataTrack("DTR_empty_allow", "empty_allow")
-		defer dt.Close()
+		defer dt.Close(false)
 		addTestDataTrackSubscribers(t, dt, 3, true)
 
 		revoked := dt.RevokeDisallowedSubscribers([]livekit.ParticipantIdentity{})
@@ -158,7 +158,7 @@ func TestDataTrackRevokeDisallowedSubscribersLargeAllowlist(t *testing.T) {
 
 	t.Run("threshold boundary and large allowlist", func(t *testing.T) {
 		dt := newTestRevokeDataTrack("DTR_test", "test")
-		defer dt.Close()
+		defer dt.Close(false)
 		addTestDataTrackSubscribers(t, dt, 20, true)
 
 		revoked := dt.RevokeDisallowedSubscribers(newTestDataTrackAllowedIdentities(15))
@@ -181,7 +181,7 @@ func TestDataTrackRevokeDisallowedSubscribersLargeAllowlist(t *testing.T) {
 
 func TestDataTrackRevokeDisallowedSubscribersConcurrent(t *testing.T) {
 	dt := newTestRevokeDataTrack("DTR_conc", "conc")
-	defer dt.Close()
+	defer dt.Close(false)
 
 	_, err := dt.AddSubscriber(newTestDataTrackSubscriber("PA_rec", "rec", true))
 	require.NoError(t, err)
@@ -227,7 +227,7 @@ func BenchmarkDataTrackRevokeDisallowedSubscribers(b *testing.B) {
 	for _, size := range []int{100, 500, 1000} {
 		b.Run(fmt.Sprintf("subscribers_%d", size), func(b *testing.B) {
 			dt := newTestRevokeDataTrack("DTR_bench", "bench")
-			defer dt.Close()
+			defer dt.Close(false)
 
 			for i := range size {
 				id := livekit.ParticipantID(fmt.Sprintf("PA_%04d", i))
@@ -253,7 +253,7 @@ func TestDataTrackHandleExhaustion(t *testing.T) {
 	require.Zero(t, p.GetNextSubscribedDataTrackHandle())
 	require.Zero(t, p.GetNextSubscribedDataTrackHandle())
 	dt := NewDataTrack(DataTrackParams{Logger: logger.GetLogger(), ParticipantID: func() livekit.ParticipantID { return "pub" }}, &livekit.DataTrackInfo{Sid: "DTR_test"})
-	defer dt.Close()
+	defer dt.Close(false)
 	sub := &typesfakes.FakeLocalParticipant{}
 	sub.IDReturns("sub")
 	_, err := dt.AddSubscriber(sub)
@@ -284,7 +284,7 @@ func TestDataTrackManagerAdmissionAndClose(t *testing.T) {
 	overflow := track(30, "overflow")
 	require.Equal(t, livekit.RequestResponse_LIMIT_EXCEEDED, manager.AddPublishedDataTrack(overflow))
 	require.Equal(t, 1, overflow.CloseCallCount())
-	manager.Close()
+	manager.Close(false)
 	require.Empty(t, manager.GetPublishedDataTracks())
 	late := track(31, "late")
 	require.Equal(t, livekit.RequestResponse_NOT_ALLOWED, manager.AddPublishedDataTrack(late))
@@ -296,7 +296,7 @@ func TestDataTrackManagerConcurrentDuplicate(t *testing.T) {
 	p := &typesfakes.FakeParticipant{}
 	p.GetParticipantListenerReturns(listener)
 	manager := NewUpDataTrackManager(UpDataTrackManagerParams{Participant: p})
-	defer manager.Close()
+	defer manager.Close(false)
 	var wg sync.WaitGroup
 	results := make(chan livekit.RequestResponse_Reason, 16)
 	for range 16 {
@@ -340,7 +340,7 @@ func TestDataTrackPublicationNotificationRacesClose(t *testing.T) {
 	dt.NameReturns("test")
 	go func() { defer close(done); manager.AddPublishedDataTrack(dt) }()
 	<-entered
-	manager.Close()
+	manager.Close(false)
 	close(release)
 	<-done
 	require.Empty(t, manager.GetPublishedDataTracks())
@@ -358,8 +358,8 @@ func TestDataTrackCloseNotifiesUnpublish(t *testing.T) {
 	dt.PubHandleReturns(1)
 	dt.NameReturns("track")
 	manager.AddPublishedDataTrack(dt)
-	manager.Close()
-	manager.Close()
+	manager.Close(false)
+	manager.Close(false)
 	require.Equal(t, 1, dt.CloseCallCount())
 	require.Equal(t, 1, listener.OnDataTrackUnpublishedCallCount())
 	require.Empty(t, manager.GetPublishedDataTracks())
@@ -394,7 +394,7 @@ func TestDataTrackDemand(t *testing.T) {
 			Name:      "test",
 		},
 	)
-	defer dt.Close()
+	defer dt.Close(false)
 
 	sub := newTestDataTrackSubscriber("subID", "sub", false)
 	_, err := dt.AddSubscriber(sub)
@@ -433,7 +433,7 @@ func TestDataTrackGetAllSubscribers(t *testing.T) {
 			Name:      "test",
 		},
 	)
-	defer dt.Close()
+	defer dt.Close(false)
 
 	require.Empty(t, dt.GetAllSubscribers())
 
@@ -468,7 +468,7 @@ func newDemandRecordingDataTrack(t *testing.T, offDelay time.Duration) (*DataTra
 		},
 		&livekit.DataTrackInfo{PubHandle: 1, Sid: "DTR_test", Name: "test"},
 	)
-	t.Cleanup(dt.Close)
+	t.Cleanup(func() { dt.Close(false) })
 	return dt, func() []bool {
 		lock.Lock()
 		defer lock.Unlock()
