@@ -487,7 +487,11 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 		resolveLogger(false)
 	}
 
-	signalStats := rtc.NewBytesSignalStats(r.Context(), s.telemetry)
+	// the participant can be on a different node, so the signal connection has its own group
+	reporters := types.NewStatsReporterGroup(rtc.BytesTrackStatsReportInterval)
+	defer reporters.Stop()
+
+	signalStats := rtc.NewBytesSignalStats(r.Context(), s.telemetry, reporters)
 	if join := initialResponse.GetJoin(); join != nil {
 		signalStats.ResolveRoom(join.GetRoom())
 		signalStats.ResolveParticipant(join.GetParticipant())
@@ -634,7 +638,6 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 
 		case *livekit.SignalResponse_RoomMoved:
 			resetLogger()
-			signalStats.Reset()
 
 			roomName = livekit.RoomName(m.RoomMoved.GetRoom().GetName())
 			moveRoomID := livekit.RoomID(m.RoomMoved.GetRoom().GetSid())
@@ -645,8 +648,7 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 			pID = livekit.ParticipantID(m.RoomMoved.GetParticipant().GetSid())
 			resolveLogger(false)
 
-			signalStats.ResolveRoom(m.RoomMoved.GetRoom())
-			signalStats.ResolveParticipant(m.RoomMoved.GetParticipant())
+			signalStats.Move(m.RoomMoved.GetRoom(), m.RoomMoved.GetParticipant())
 			pLogger.Debugw("sending room moved", "roomMoved", logger.Proto(res))
 
 		default:
