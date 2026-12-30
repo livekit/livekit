@@ -157,6 +157,8 @@ func (s *RTCService) validateInternal(
 	var params ValidateConnectRequestParams
 	useSinglePeerConnection := false
 	joinRequest := &livekit.JoinRequest{}
+	var clientInfo *livekit.ClientInfo
+	reconnect := false
 
 	wrappedJoinRequestBase64 := query.Get("join_request")
 	if wrappedJoinRequestBase64 == "" {
@@ -178,6 +180,9 @@ func (s *RTCService) validateInternal(
 			}
 			params.attributes = attrs
 		}
+
+		clientInfo = ParseClientInfo(r)
+		reconnect = boolValue(query.Get("reconnect"))
 	} else {
 		useSinglePeerConnection = true
 		if wrappedProtoBytes, err := base64.URLEncoding.DecodeString(wrappedJoinRequestBase64); err != nil {
@@ -216,6 +221,13 @@ func (s *RTCService) validateInternal(
 
 			params.metadata = joinRequest.Metadata
 			params.attributes = joinRequest.ParticipantAttributes
+
+			if joinRequest.ClientInfo == nil {
+				joinRequest.ClientInfo = &livekit.ClientInfo{}
+			}
+			AugmentClientInfo(joinRequest.ClientInfo, r)
+			clientInfo = joinRequest.ClientInfo
+			reconnect = joinRequest.Reconnect
 		}
 	}
 
@@ -228,10 +240,12 @@ func (s *RTCService) validateInternal(
 		s.roomAllocator,
 	)
 	if err != nil {
-		return res.roomName, routing.ParticipantInit{}, code, err
+		return res.roomName, routing.ParticipantInit{Client: clientInfo, Reconnect: reconnect}, code, err
 	}
 
 	pi := routing.ParticipantInit{
+		Client:                  clientInfo,
+		Reconnect:               reconnect,
 		Identity:                livekit.ParticipantIdentity(res.grants.Identity),
 		Name:                    livekit.ParticipantName(res.grants.Name),
 		Grants:                  res.grants,
@@ -243,9 +257,6 @@ func (s *RTCService) validateInternal(
 	}
 
 	if wrappedJoinRequestBase64 == "" {
-		pi.Reconnect = boolValue(query.Get("reconnect"))
-		pi.Client = ParseClientInfo(r)
-
 		pi.AutoSubscribe = true
 		if autoSubscribeParam := query.Get("auto_subscribe"); autoSubscribeParam != "" {
 			pi.AutoSubscribe = boolValue(autoSubscribeParam)
@@ -277,12 +288,6 @@ func (s *RTCService) validateInternal(
 	} else {
 		lgr.Debugw("processing join request", "joinRequest", logger.Proto(joinRequest))
 
-		if joinRequest.ClientInfo == nil {
-			joinRequest.ClientInfo = &livekit.ClientInfo{}
-		}
-		AugmentClientInfo(joinRequest.ClientInfo, r)
-		pi.Client = joinRequest.ClientInfo
-
 		pi.AutoSubscribe = joinRequest.GetConnectionSettings().GetAutoSubscribe()
 
 		autoSubscribeDataTrack := joinRequest.GetConnectionSettings().GetAutoSubscribeDataTrack()
@@ -302,7 +307,6 @@ func (s *RTCService) validateInternal(
 		pi.AddTrackRequests = joinRequest.AddTrackRequests
 		pi.PublisherOffer = joinRequest.PublisherOffer
 
-		pi.Reconnect = joinRequest.Reconnect
 		pi.ReconnectReason = joinRequest.ReconnectReason
 		pi.LastPongTimestamp = joinRequest.LastPongTimestamp
 		pi.ID = livekit.ParticipantID(joinRequest.ParticipantSid)
@@ -391,8 +395,38 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 		loggerResolved = false
 	}
 
+	connectAttempts := 0
+	reportJoinAttempt := func(result telemetry.JoinResult, statusCode int) {
+		if pi.Reconnect {
+			return
+		}
+
+		attempt := telemetry.JoinAttempt{
+			Result:          result,
+			StatusCode:      statusCode,
+			ConnectAttempts: connectAttempts,
+			StartedAt:       startedAt,
+			EndedAt:         time.Now(),
+			RoomID:          roomID,
+			ParticipantID:   pID,
+			ClientInfo:      pi.Client,
+		}
+		if grants := GetGrants(r.Context()); grants != nil {
+			attempt.Identity = livekit.ParticipantIdentity(grants.Identity)
+			attempt.Kind = grants.GetParticipantKind()
+			attempt.KindDetails = grants.GetKindDetails()
+		}
+		// the request context is canceled when the client goes away
+		if result != telemetry.JoinResultOK && r.Context().Err() != nil {
+			attempt.Result = telemetry.JoinResultCanceled
+			attempt.StatusCode = 0
+		}
+		s.telemetry.ParticipantJoinAttempted(r.Context(), attempt)
+	}
+
 	roomName, pi, code, err = s.validateInternal(pLogger, r, needsJoinRequest, false)
 	if err != nil {
+		reportJoinAttempt(telemetry.JoinResultValidationFailed, code)
 		if code >= http.StatusInternalServerError {
 			prometheus.IncrementParticipantJoinValidationServerFail(1)
 		} else {
@@ -416,6 +450,7 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 	var cr connectionResult
 	var initialResponse *livekit.SignalResponse
 	for attempt := 0; attempt < s.config.SignalRelay.ConnectAttempts; attempt++ {
+		connectAttempts++
 		connectionTimeout := time.Duration(3+attempt) * time.Second
 		ctx := utils.ContextWithAttempt(r.Context(), attempt)
 		cr, initialResponse, err = s.startConnection(ctx, roomName, pi, connectionTimeout)
@@ -431,6 +466,7 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 		if errors.As(err, &psrpcErr) {
 			status = psrpcErr.ToHttp()
 		}
+		reportJoinAttempt(telemetry.JoinResultStartFailed, status)
 		resolveLogger(true)
 		HandleError(w, r, status, err, getLoggerFields()...)
 		return
@@ -499,6 +535,7 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		prometheus.IncrementParticipantJoinUpgradeFail(1)
+		reportJoinAttempt(telemetry.JoinResultUpgradeFailed, 0)
 		resolveLogger(true)
 		HandleError(w, r, http.StatusInternalServerError, err, getLoggerFields()...)
 		return
@@ -527,6 +564,7 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 	count, err := sigConn.WriteResponse(initialResponse)
 	if err != nil {
 		prometheus.IncrementParticipantJoinWriteInitialResponseFail(1)
+		reportJoinAttempt(telemetry.JoinResultResponseFailed, 0)
 		resolveLogger(true)
 		pLogger.Warnw("could not write initial response", err)
 		return
@@ -534,6 +572,11 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 	signalStats.AddBytes(uint64(count), true)
 
 	prometheus.IncrementParticipantJoin(1)
+	if initialResponse.GetJoin() != nil {
+		reportJoinAttempt(telemetry.JoinResultOK, 0)
+	} else {
+		reportJoinAttempt(telemetry.JoinResultRejected, 0)
+	}
 	joinDuration = time.Since(startedAt)
 	prometheus.RecordSessionJoinLatency(types.ProtocolVersion(pi.Client.GetProtocol()).MetricLabel(), joinDuration)
 

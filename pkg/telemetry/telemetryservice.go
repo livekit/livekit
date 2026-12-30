@@ -26,6 +26,40 @@ import (
 	"github.com/livekit/protocol/webhook"
 )
 
+type JoinResult string
+
+const (
+	JoinResultOK               JoinResult = "ok"
+	JoinResultValidationFailed JoinResult = "validation_failed"
+	JoinResultStartFailed      JoinResult = "start_failed"
+	JoinResultUpgradeFailed    JoinResult = "upgrade_failed"
+	JoinResultResponseFailed   JoinResult = "response_failed"
+	// the first response was not a join, the participant was turned away
+	JoinResultRejected JoinResult = "rejected"
+	// the client went away before the join finished
+	JoinResultCanceled JoinResult = "canceled"
+)
+
+// JoinAttempt describes a finished request to join a room.
+type JoinAttempt struct {
+	Result JoinResult
+	// HTTP status, set when validation or session start failed
+	StatusCode int
+	// number of tries to start the session, 0 when validation failed
+	ConnectAttempts int
+	StartedAt       time.Time
+	EndedAt         time.Time
+
+	// empty when the attempt did not get far enough to know them
+	RoomID        livekit.RoomID
+	ParticipantID livekit.ParticipantID
+
+	Identity    livekit.ParticipantIdentity
+	Kind        livekit.ParticipantInfo_Kind
+	KindDetails []livekit.ParticipantInfo_KindDetail
+	ClientInfo  *livekit.ClientInfo
+}
+
 //go:generate go run github.com/maxbrunsfeld/counterfeiter/v6 -generate
 
 //counterfeiter:generate . TelemetryService
@@ -37,6 +71,8 @@ type TelemetryService interface {
 	RoomStarted(ctx context.Context, room *livekit.Room)
 	RoomEnded(ctx context.Context, room *livekit.Room, reason livekit.RoomEndReason)
 
+	// ParticipantJoinAttempted - a request to join a room has finished, successfully or not. Not called for reconnects
+	ParticipantJoinAttempted(ctx context.Context, attempt JoinAttempt)
 	// ParticipantJoined - a participant establishes signal connection to a room
 	ParticipantJoined(ctx context.Context, room *livekit.Room, participant *livekit.ParticipantInfo, clientInfo *livekit.ClientInfo, clientMeta *livekit.AnalyticsClientMeta, shouldSendEvent bool, guard *ReferenceGuard)
 	// ParticipantActive - a participant establishes media connection
@@ -109,6 +145,7 @@ func (n NullTelemetryService) TrackStats(roomID livekit.RoomID, roomName livekit
 func (n NullTelemetryService) RoomStarted(ctx context.Context, room *livekit.Room) {}
 func (n NullTelemetryService) RoomEnded(ctx context.Context, room *livekit.Room, reason livekit.RoomEndReason) {
 }
+func (n NullTelemetryService) ParticipantJoinAttempted(ctx context.Context, attempt JoinAttempt) {}
 func (n NullTelemetryService) ParticipantJoined(ctx context.Context, room *livekit.Room, participant *livekit.ParticipantInfo, clientInfo *livekit.ClientInfo, clientMeta *livekit.AnalyticsClientMeta, shouldSendEvent bool, guard *ReferenceGuard) {
 }
 func (n NullTelemetryService) ParticipantActive(ctx context.Context, room *livekit.Room, participant *livekit.ParticipantInfo, clientMeta *livekit.AnalyticsClientMeta, isMigration bool, isWarp bool, guard *ReferenceGuard) {

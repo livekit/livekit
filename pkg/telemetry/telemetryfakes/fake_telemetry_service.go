@@ -94,6 +94,12 @@ type FakeTelemetryService struct {
 		arg6 bool
 		arg7 *telemetry.ReferenceGuard
 	}
+	ParticipantJoinAttemptedStub        func(context.Context, telemetry.JoinAttempt)
+	participantJoinAttemptedMutex       sync.RWMutex
+	participantJoinAttemptedArgsForCall []struct {
+		arg1 context.Context
+		arg2 telemetry.JoinAttempt
+	}
 	ParticipantJoinedStub        func(context.Context, *livekit.Room, *livekit.ParticipantInfo, *livekit.ClientInfo, *livekit.AnalyticsClientMeta, bool, *telemetry.ReferenceGuard)
 	participantJoinedMutex       sync.RWMutex
 	participantJoinedArgsForCall []struct {
@@ -740,6 +746,39 @@ func (fake *FakeTelemetryService) ParticipantActiveArgsForCall(i int) (context.C
 	defer fake.participantActiveMutex.RUnlock()
 	argsForCall := fake.participantActiveArgsForCall[i]
 	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4, argsForCall.arg5, argsForCall.arg6, argsForCall.arg7
+}
+
+func (fake *FakeTelemetryService) ParticipantJoinAttempted(arg1 context.Context, arg2 telemetry.JoinAttempt) {
+	fake.participantJoinAttemptedMutex.Lock()
+	fake.participantJoinAttemptedArgsForCall = append(fake.participantJoinAttemptedArgsForCall, struct {
+		arg1 context.Context
+		arg2 telemetry.JoinAttempt
+	}{arg1, arg2})
+	stub := fake.ParticipantJoinAttemptedStub
+	fake.recordInvocation("ParticipantJoinAttempted", []interface{}{arg1, arg2})
+	fake.participantJoinAttemptedMutex.Unlock()
+	if stub != nil {
+		fake.ParticipantJoinAttemptedStub(arg1, arg2)
+	}
+}
+
+func (fake *FakeTelemetryService) ParticipantJoinAttemptedCallCount() int {
+	fake.participantJoinAttemptedMutex.RLock()
+	defer fake.participantJoinAttemptedMutex.RUnlock()
+	return len(fake.participantJoinAttemptedArgsForCall)
+}
+
+func (fake *FakeTelemetryService) ParticipantJoinAttemptedCalls(stub func(context.Context, telemetry.JoinAttempt)) {
+	fake.participantJoinAttemptedMutex.Lock()
+	defer fake.participantJoinAttemptedMutex.Unlock()
+	fake.ParticipantJoinAttemptedStub = stub
+}
+
+func (fake *FakeTelemetryService) ParticipantJoinAttemptedArgsForCall(i int) (context.Context, telemetry.JoinAttempt) {
+	fake.participantJoinAttemptedMutex.RLock()
+	defer fake.participantJoinAttemptedMutex.RUnlock()
+	argsForCall := fake.participantJoinAttemptedArgsForCall[i]
+	return argsForCall.arg1, argsForCall.arg2
 }
 
 func (fake *FakeTelemetryService) ParticipantJoined(arg1 context.Context, arg2 *livekit.Room, arg3 *livekit.ParticipantInfo, arg4 *livekit.ClientInfo, arg5 *livekit.AnalyticsClientMeta, arg6 bool, arg7 *telemetry.ReferenceGuard) {
