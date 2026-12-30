@@ -34,15 +34,18 @@ const (
 	JoinResultStartFailed      JoinResult = "start_failed"
 	JoinResultUpgradeFailed    JoinResult = "upgrade_failed"
 	JoinResultResponseFailed   JoinResult = "response_failed"
-	// the first response was not a join, the participant was turned away
+	// the participant was turned away, the first response was not a join, or was a leave on a reconnect
 	JoinResultRejected JoinResult = "rejected"
 	// the client went away before the join finished
 	JoinResultCanceled JoinResult = "canceled"
 )
 
-// JoinAttempt describes a finished request to join a room.
+// JoinAttempt describes a finished request to join a room, or to reconnect to it.
 type JoinAttempt struct {
-	Result JoinResult
+	Reconnect bool
+	// given by the client, unknown when validation failed
+	ReconnectReason livekit.ReconnectReason
+	Result          JoinResult
 	// HTTP status, set when validation or session start failed
 	StatusCode int
 	// number of tries to start the session, 0 when validation failed
@@ -73,7 +76,7 @@ type TelemetryService interface {
 	RoomStarted(ctx context.Context, room *livekit.Room)
 	RoomEnded(ctx context.Context, room *livekit.Room, reason livekit.RoomEndReason)
 
-	// ParticipantJoinAttempted - a request to join a room has finished, successfully or not. Not called for reconnects
+	// ParticipantJoinAttempted - a request to join a room, or to reconnect to it, has finished, successfully or not
 	ParticipantJoinAttempted(ctx context.Context, attempt JoinAttempt)
 	// ParticipantJoined - a participant establishes signal connection to a room
 	ParticipantJoined(ctx context.Context, room *livekit.Room, participant *livekit.ParticipantInfo, clientInfo *livekit.ClientInfo, clientMeta *livekit.AnalyticsClientMeta, shouldSendEvent bool, guard *ReferenceGuard)

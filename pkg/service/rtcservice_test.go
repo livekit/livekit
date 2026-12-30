@@ -246,12 +246,17 @@ func TestReportJoinAttempt(t *testing.T) {
 		return attempts
 	}
 
-	for _, tc := range []struct {
-		name     string
-		room     string
-		response *livekit.SignalResponse
-		startErr error
+	reconnectResponse := &livekit.SignalResponse{Message: &livekit.SignalResponse_Reconnect{Reconnect: &livekit.ReconnectResponse{}}}
+	updateResponse := &livekit.SignalResponse{Message: &livekit.SignalResponse_Update{Update: &livekit.ParticipantUpdate{}}}
 
+	for _, tc := range []struct {
+		name      string
+		reconnect bool
+		room      string
+		response  *livekit.SignalResponse
+		startErr  error
+
+		reconnectReason livekit.ReconnectReason
 		result          telemetry.JoinResult
 		statusCode      int
 		connectAttempts int
@@ -262,11 +267,21 @@ func TestReportJoinAttempt(t *testing.T) {
 		{name: "rejected", room: "room", response: leaveResponse(livekit.LeaveRequest_DISCONNECT), result: telemetry.JoinResultRejected, connectAttempts: 1},
 		{name: "validation failed", result: telemetry.JoinResultValidationFailed, statusCode: http.StatusBadRequest},
 		{name: "start failed", room: "room", startErr: psrpc.NewErrorf(psrpc.Unavailable, "no node"), result: telemetry.JoinResultStartFailed, statusCode: http.StatusServiceUnavailable, connectAttempts: 2},
+		{name: "reconnect ok", reconnect: true, room: "room", response: reconnectResponse, reconnectReason: livekit.ReconnectReason_RR_SIGNAL_DISCONNECTED, result: telemetry.JoinResultOK, connectAttempts: 1, participantID: "PA_1"},
+		{name: "reconnect ok without reconnect response", reconnect: true, room: "room", response: updateResponse, reconnectReason: livekit.ReconnectReason_RR_SIGNAL_DISCONNECTED, result: telemetry.JoinResultOK, connectAttempts: 1, participantID: "PA_1"},
+		{name: "reconnect rejected", reconnect: true, room: "room", response: leaveResponse(livekit.LeaveRequest_RECONNECT), reconnectReason: livekit.ReconnectReason_RR_SIGNAL_DISCONNECTED, result: telemetry.JoinResultRejected, connectAttempts: 1, participantID: "PA_1"},
+		{name: "reconnect validation failed", reconnect: true, result: telemetry.JoinResultValidationFailed, statusCode: http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			attempts := connect(t, "", tc.room, tc.response, tc.startErr)
+			query := ""
+			if tc.reconnect {
+				query = "&reconnect=1&sid=PA_1&reconnect_reason=1"
+			}
+			attempts := connect(t, query, tc.room, tc.response, tc.startErr)
 			require.Len(t, attempts, 1)
 			attempt := attempts[0]
+			require.Equal(t, tc.reconnect, attempt.Reconnect)
+			require.Equal(t, tc.reconnectReason, attempt.ReconnectReason)
 			require.Equal(t, tc.result, attempt.Result)
 			require.Equal(t, tc.statusCode, attempt.StatusCode)
 			require.Equal(t, tc.connectAttempts, attempt.ConnectAttempts)
@@ -285,11 +300,6 @@ func TestReportJoinAttempt(t *testing.T) {
 			require.False(t, attempt.EndedAt.Before(attempt.StartedAt))
 		})
 	}
-
-	t.Run("reconnects are not reported", func(t *testing.T) {
-		require.Empty(t, connect(t, "&reconnect=1&sid=PA_1", "room", leaveResponse(livekit.LeaveRequest_DISCONNECT), nil))
-		require.Empty(t, connect(t, "&reconnect=1&sid=PA_1", "", nil, nil))
-	})
 
 	t.Run("canceled by the client", func(t *testing.T) {
 		tel := &telemetryfakes.FakeTelemetryService{}

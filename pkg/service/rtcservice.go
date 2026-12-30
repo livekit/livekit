@@ -399,11 +399,9 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 
 	connectAttempts := 0
 	reportJoinAttempt := func(result telemetry.JoinResult, statusCode int) {
-		if pi.Reconnect {
-			return
-		}
-
 		attempt := telemetry.JoinAttempt{
+			Reconnect:       pi.Reconnect,
+			ReconnectReason: pi.ReconnectReason,
 			Result:          result,
 			StatusCode:      statusCode,
 			ConnectAttempts: connectAttempts,
@@ -576,10 +574,15 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 	signalStats.AddBytes(uint64(count), true)
 
 	prometheus.IncrementParticipantJoin(1)
-	if initialResponse.GetJoin() != nil {
-		reportJoinAttempt(telemetry.JoinResultOK, 0)
-	} else {
+	rejected := initialResponse.GetJoin() == nil
+	if pi.Reconnect {
+		// some clients get no reconnect response, their first response can be any other message
+		rejected = initialResponse.GetLeave() != nil
+	}
+	if rejected {
 		reportJoinAttempt(telemetry.JoinResultRejected, 0)
+	} else {
+		reportJoinAttempt(telemetry.JoinResultOK, 0)
 	}
 	joinDuration = time.Since(startedAt)
 	prometheus.RecordSessionJoinLatency(types.ProtocolVersion(pi.Client.GetProtocol()).MetricLabel(), joinDuration)
