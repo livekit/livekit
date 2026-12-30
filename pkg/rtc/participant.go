@@ -2709,7 +2709,7 @@ func (p *ParticipantImpl) startMigrationDataCacheTimer(cache *MigrationDataCache
 		p.reliableDataInfo.migrateInPubDataLock.Lock()
 		defer p.reliableDataInfo.migrateInPubDataLock.Unlock()
 
-		if p.IsDisconnected() {
+		if p.IsDisconnected() || p.reliableDataInfo.stopReliableByMigrateOut.Load() {
 			return
 		}
 		if !p.reliableDataInfo.migrateInPubDataCache.CompareAndSwap(cache, nil) {
@@ -5062,7 +5062,15 @@ func (p *ParticipantImpl) helper() types.LocalParticipantHelper {
 
 func (p *ParticipantImpl) GetLastReliableSequence(migrateOut bool) uint32 {
 	if migrateOut {
+		p.reliableDataInfo.migrateInPubDataLock.Lock()
+		defer p.reliableDataInfo.migrateInPubDataLock.Unlock()
+
 		p.reliableDataInfo.stopReliableByMigrateOut.Store(true)
+		p.clearMigrationDataCacheTimer()
+		if cache := p.reliableDataInfo.migrateInPubDataCache.Swap(nil); cache != nil {
+			cache.Expire()
+			cache.Drain()
+		}
 	}
 	return p.reliableDataInfo.lastPubReliableSeq.Load()
 }
