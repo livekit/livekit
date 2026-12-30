@@ -588,7 +588,6 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 
 		case *livekit.SignalResponse_RoomMoved:
 			resetLogger()
-			signalStats.Reset()
 
 			roomName = livekit.RoomName(m.RoomMoved.GetRoom().GetName())
 			moveRoomID := livekit.RoomID(m.RoomMoved.GetRoom().GetSid())
@@ -599,8 +598,7 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 			pID = livekit.ParticipantID(m.RoomMoved.GetParticipant().GetSid())
 			resolveLogger(false)
 
-			signalStats.ResolveRoom(m.RoomMoved.GetRoom())
-			signalStats.ResolveParticipant(m.RoomMoved.GetParticipant())
+			signalStats.Move(m.RoomMoved.GetRoom(), m.RoomMoved.GetParticipant())
 			pLogger.Debugw("sending room moved", "roomMoved", logger.Proto(res))
 
 		default:

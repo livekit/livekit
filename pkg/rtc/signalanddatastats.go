@@ -256,6 +256,10 @@ func NewBytesSignalStats(
 func (s *BytesSignalStats) ResolveRoom(ri *livekit.Room) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.resolveRoomLocked(ri)
+}
+
+func (s *BytesSignalStats) resolveRoomLocked(ri *livekit.Room) {
 	if s.ri == nil && ri.GetSid() != "" {
 		s.ri = &livekit.Room{
 			Sid:  ri.Sid,
@@ -268,6 +272,10 @@ func (s *BytesSignalStats) ResolveRoom(ri *livekit.Room) {
 func (s *BytesSignalStats) ResolveParticipant(pi *livekit.ParticipantInfo) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.resolveParticipantLocked(pi)
+}
+
+func (s *BytesSignalStats) resolveParticipantLocked(pi *livekit.ParticipantInfo) {
 	if s.pi == nil && pi != nil {
 		s.pi = &livekit.ParticipantInfo{
 			Sid:         pi.Sid,
@@ -281,7 +289,8 @@ func (s *BytesSignalStats) ResolveParticipant(pi *livekit.ParticipantInfo) {
 	}
 }
 
-func (s *BytesSignalStats) Reset() {
+// Move sends the final report for the current room, and starts reporting for the next one.
+func (s *BytesSignalStats) Move(ri *livekit.Room, pi *livekit.ParticipantInfo) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.group.Remove(s)
@@ -291,6 +300,9 @@ func (s *BytesSignalStats) Reset() {
 
 	s.participantResolver.Reset()
 	s.trackResolver.Reset()
+
+	s.resolveRoomLocked(ri)
+	s.resolveParticipantLocked(pi)
 }
 
 func (s *BytesSignalStats) maybeStart() {

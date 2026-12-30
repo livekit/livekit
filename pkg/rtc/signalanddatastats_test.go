@@ -201,21 +201,22 @@ func TestBytesSignalStatsRoomMove(t *testing.T) {
 	s.ResolveRoom(&livekit.Room{Sid: "RM_1"})
 	s.ResolveParticipant(&livekit.ParticipantInfo{Sid: "PA_1"})
 	s.AddBytes(100, true)
-	s.Reset()
 
-	// a report that was already running when the room was left
+	// the next room is not known yet, a report that was already running does nothing
+	s.Move(&livekit.Room{}, &livekit.ParticipantInfo{Sid: "PA_2"})
 	s.AddBytes(200, true)
 	s.Report()
-
 	s.ResolveRoom(&livekit.Room{Sid: "RM_2"})
-	s.ResolveParticipant(&livekit.ParticipantInfo{Sid: "PA_2"})
+
+	s.Move(&livekit.Room{Sid: "RM_3"}, &livekit.ParticipantInfo{Sid: "PA_3"})
+	s.AddBytes(300, true)
 	s.Stop()
 
-	require.Equal(t, 2, ts.TrackStatsCallCount())
+	require.Equal(t, 3, ts.TrackStatsCallCount())
 	for i, expected := range []struct {
 		roomID livekit.RoomID
 		bytes  uint64
-	}{{"RM_1", 100}, {"RM_2", 200}} {
+	}{{"RM_1", 100}, {"RM_2", 200}, {"RM_3", 300}} {
 		roomID, _, _, stat := ts.TrackStatsArgsForCall(i)
 		require.Equal(t, expected.roomID, roomID)
 		require.Equal(t, expected.bytes, stat.Streams[0].PrimaryBytes)
