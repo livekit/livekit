@@ -188,10 +188,14 @@ func TestReportJoinAttempt(t *testing.T) {
 		Message: &livekit.SignalResponse_Join{
 			Join: &livekit.JoinResponse{
 				Room:        &livekit.Room{Sid: "RM_1"},
-				Participant: &livekit.ParticipantInfo{Sid: "PA_1"},
+				Participant: &livekit.ParticipantInfo{Sid: "PA_1", Identity: "alice"},
+				OtherParticipants: []*livekit.ParticipantInfo{
+					{Sid: "PA_2", Identity: "bob", Tracks: []*livekit.TrackInfo{{Sid: "TR_1"}}},
+				},
 			},
 		},
 	}
+	var discoveryReports []telemetry.DiscoveryReport
 
 	// the ID passed on each try to start the session
 	var startedConnIDs []livekit.ConnectionID
@@ -207,8 +211,9 @@ func TestReportJoinAttempt(t *testing.T) {
 			}
 			source := routing.NewDefaultMessageChannel("CO_test")
 			require.NoError(t, source.WriteMessage(response))
+			require.NoError(t, source.WriteMessage(updateResponse(&livekit.ParticipantInfo{Sid: "PA_3", Identity: "carol"})))
 			source.Close()
-			return routing.StartParticipantSignalResults{RequestSink: &routingfakes.FakeMessageSink{}, ResponseSource: source}, nil
+			return routing.StartParticipantSignalResults{ConnectionID: "CO_test", RequestSink: &routingfakes.FakeMessageSink{}, ResponseSource: source}, nil
 		}
 		router.GetNodeForRoomReturns(nil, ErrRoomNotFound)
 
@@ -216,6 +221,8 @@ func TestReportJoinAttempt(t *testing.T) {
 		conf.SignalRelay.ConnectAttempts = 2
 		tel := &telemetryfakes.FakeTelemetryService{}
 		tel.RoomProjectReporterReturns(roomobs.NewNoopProjectReporter())
+		discoveryReports = nil
+		tel.DiscoveryListenerReturns(func(report telemetry.DiscoveryReport) { discoveryReports = append(discoveryReports, report) })
 		svc := NewRTCService(conf, testJoinRoomAllocator{}, router, tel)
 
 		grants := &auth.ClaimGrants{Identity: "alice", Video: &auth.VideoGrant{RoomJoin: true, Room: room}}
@@ -300,6 +307,32 @@ func TestReportJoinAttempt(t *testing.T) {
 			require.False(t, attempt.EndedAt.Before(attempt.StartedAt))
 		})
 	}
+
+	t.Run("discoveries are reported", func(t *testing.T) {
+		connect(t, "", "room", joinResponse, nil)
+		require.Len(t, discoveryReports, 1)
+		report := discoveryReports[0]
+		require.Equal(t, livekit.RoomID("RM_1"), report.RoomID)
+		require.Equal(t, livekit.ParticipantID("PA_1"), report.ParticipantID)
+		require.Equal(t, startedConnIDs[0], report.ConnectionID)
+		require.False(t, report.Reconnect)
+		require.True(t, report.LastPongAt.IsZero())
+		require.Len(t, report.Discoveries, 2)
+		require.Equal(t, []livekit.ParticipantID{"PA_2"}, report.Discoveries[0].Participants)
+		require.Equal(t, []livekit.TrackID{"TR_1"}, report.Discoveries[0].Tracks)
+		require.Equal(t, []livekit.ParticipantID{"PA_3"}, report.Discoveries[1].Participants)
+
+		reconnectResponse := &livekit.SignalResponse{Message: &livekit.SignalResponse_Reconnect{Reconnect: &livekit.ReconnectResponse{}}}
+		connect(t, "&reconnect=1&sid=PA_1&last_pong_timestamp=1700000000123", "room", reconnectResponse, nil)
+		require.Len(t, discoveryReports, 1)
+		require.True(t, discoveryReports[0].Reconnect)
+		require.Equal(t, int64(1700000000123), discoveryReports[0].LastPongAt.UnixMilli())
+
+		// not sent by the client
+		connect(t, "&reconnect=1&sid=PA_1", "room", reconnectResponse, nil)
+		require.Len(t, discoveryReports, 1)
+		require.True(t, discoveryReports[0].LastPongAt.IsZero())
+	})
 
 	t.Run("canceled by the client", func(t *testing.T) {
 		tel := &telemetryfakes.FakeTelemetryService{}

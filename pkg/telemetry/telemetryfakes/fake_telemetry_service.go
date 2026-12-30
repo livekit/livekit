@@ -18,6 +18,17 @@ type FakeTelemetryService struct {
 		arg1 context.Context
 		arg2 *livekit.APICallInfo
 	}
+	DiscoveryListenerStub        func(context.Context) func(telemetry.DiscoveryReport)
+	discoveryListenerMutex       sync.RWMutex
+	discoveryListenerArgsForCall []struct {
+		arg1 context.Context
+	}
+	discoveryListenerReturns struct {
+		result1 func(telemetry.DiscoveryReport)
+	}
+	discoveryListenerReturnsOnCall map[int]struct {
+		result1 func(telemetry.DiscoveryReport)
+	}
 	EgressEndedStub        func(context.Context, *livekit.EgressInfo)
 	egressEndedMutex       sync.RWMutex
 	egressEndedArgsForCall []struct {
@@ -353,6 +364,67 @@ func (fake *FakeTelemetryService) APICallArgsForCall(i int) (context.Context, *l
 	defer fake.aPICallMutex.RUnlock()
 	argsForCall := fake.aPICallArgsForCall[i]
 	return argsForCall.arg1, argsForCall.arg2
+}
+
+func (fake *FakeTelemetryService) DiscoveryListener(arg1 context.Context) func(telemetry.DiscoveryReport) {
+	fake.discoveryListenerMutex.Lock()
+	ret, specificReturn := fake.discoveryListenerReturnsOnCall[len(fake.discoveryListenerArgsForCall)]
+	fake.discoveryListenerArgsForCall = append(fake.discoveryListenerArgsForCall, struct {
+		arg1 context.Context
+	}{arg1})
+	stub := fake.DiscoveryListenerStub
+	fakeReturns := fake.discoveryListenerReturns
+	fake.recordInvocation("DiscoveryListener", []interface{}{arg1})
+	fake.discoveryListenerMutex.Unlock()
+	if stub != nil {
+		return stub(arg1)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *FakeTelemetryService) DiscoveryListenerCallCount() int {
+	fake.discoveryListenerMutex.RLock()
+	defer fake.discoveryListenerMutex.RUnlock()
+	return len(fake.discoveryListenerArgsForCall)
+}
+
+func (fake *FakeTelemetryService) DiscoveryListenerCalls(stub func(context.Context) func(telemetry.DiscoveryReport)) {
+	fake.discoveryListenerMutex.Lock()
+	defer fake.discoveryListenerMutex.Unlock()
+	fake.DiscoveryListenerStub = stub
+}
+
+func (fake *FakeTelemetryService) DiscoveryListenerArgsForCall(i int) context.Context {
+	fake.discoveryListenerMutex.RLock()
+	defer fake.discoveryListenerMutex.RUnlock()
+	argsForCall := fake.discoveryListenerArgsForCall[i]
+	return argsForCall.arg1
+}
+
+func (fake *FakeTelemetryService) DiscoveryListenerReturns(result1 func(telemetry.DiscoveryReport)) {
+	fake.discoveryListenerMutex.Lock()
+	defer fake.discoveryListenerMutex.Unlock()
+	fake.DiscoveryListenerStub = nil
+	fake.discoveryListenerReturns = struct {
+		result1 func(telemetry.DiscoveryReport)
+	}{result1}
+}
+
+func (fake *FakeTelemetryService) DiscoveryListenerReturnsOnCall(i int, result1 func(telemetry.DiscoveryReport)) {
+	fake.discoveryListenerMutex.Lock()
+	defer fake.discoveryListenerMutex.Unlock()
+	fake.DiscoveryListenerStub = nil
+	if fake.discoveryListenerReturnsOnCall == nil {
+		fake.discoveryListenerReturnsOnCall = make(map[int]struct {
+			result1 func(telemetry.DiscoveryReport)
+		})
+	}
+	fake.discoveryListenerReturnsOnCall[i] = struct {
+		result1 func(telemetry.DiscoveryReport)
+	}{result1}
 }
 
 func (fake *FakeTelemetryService) EgressEnded(arg1 context.Context, arg2 *livekit.EgressInfo) {
