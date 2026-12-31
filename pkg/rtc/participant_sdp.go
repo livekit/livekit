@@ -328,6 +328,24 @@ func (p *ParticipantImpl) configurePublisherAnswer(answer webrtc.SessionDescript
 	// payload type lookup scans the whole answer, resolve it once
 	opusPT, opusPTErr := parsedAnswer.GetPayloadTypeForCodec(sdp.Codec{Name: mime.MimeTypeCodecOpus.String()})
 	changed := false
+	// find track info and stream id of an answer section from the offer
+	offeredTrack := func(m *sdp.MediaDescription, trackType livekit.TrackType) (*livekit.TrackInfo, string) {
+		mid, ok := m.Attribute(sdp.AttrKeyMID)
+		if !ok {
+			return nil, ""
+		}
+		for _, om := range parsedOffer.MediaDescriptions {
+			if _, ok := om.Attribute(sdp.AttrKeyInactive); ok {
+				continue
+			}
+			if omid, ok := om.Attribute(sdp.AttrKeyMID); ok && omid == mid {
+				if streamID, ok := lksdp.ExtractStreamID(om); ok {
+					return p.getTrackInfoBySdpCid(streamID, trackType), streamID
+				}
+			}
+		}
+		return nil, ""
+	}
 	for _, m := range parsedAnswer.MediaDescriptions {
 		switch m.MediaName.Media {
 		case "audio":
@@ -335,28 +353,7 @@ func (p *ParticipantImpl) configurePublisherAnswer(answer webrtc.SessionDescript
 			if ok {
 				continue
 			}
-			mid, ok := m.Attribute(sdp.AttrKeyMID)
-			if !ok {
-				continue
-			}
-			// find track info from offer's stream id
-			var ti *livekit.TrackInfo
-			for _, om := range parsedOffer.MediaDescriptions {
-				_, ok := om.Attribute(sdp.AttrKeyInactive)
-				if ok {
-					continue
-				}
-				omid, ok := om.Attribute(sdp.AttrKeyMID)
-				if ok && omid == mid {
-					streamID, ok := lksdp.ExtractStreamID(om)
-					if !ok {
-						continue
-					}
-					ti = p.getTrackInfoBySdpCid(streamID, livekit.TrackType_AUDIO)
-					break
-				}
-			}
-
+			ti, _ := offeredTrack(m, livekit.TrackType_AUDIO)
 			if ti == nil {
 				// no need to configure
 				continue
@@ -385,6 +382,23 @@ func (p *ParticipantImpl) configurePublisherAnswer(answer webrtc.SessionDescript
 				attrs = append(attrs, attr)
 			}
 			m.Attributes = attrs
+
+		case "video":
+			if _, ok := m.Attribute("simulcast"); !ok || !p.params.ClientInfo.OffersSVCAsSimulcast() {
+				continue
+			}
+			ti, streamID := offeredTrack(m, livekit.TrackType_VIDEO)
+			if !slices.ContainsFunc(ti.GetCodecs(), func(c *livekit.SimulcastCodecInfo) bool {
+				return (c.Cid == streamID || c.SdpCid == streamID) &&
+					c.VideoLayerMode == livekit.VideoLayer_MULTIPLE_SPATIAL_LAYERS_PER_STREAM
+			}) {
+				continue
+			}
+			// a SVC track takes one stream, a browser keeps only its first encoding when the answer has no simulcast
+			m.Attributes = slices.DeleteFunc(m.Attributes, func(attr sdp.Attribute) bool {
+				return attr.Key == "simulcast" || attr.Key == "rid"
+			})
+			changed = true
 
 		default:
 			continue

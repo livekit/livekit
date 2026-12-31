@@ -134,6 +134,17 @@ func (c ClientInfo) SupportsTransceiverReuse() bool {
 	return !c.isWebKit()
 }
 
+// livekit-client publishes SVC to WebKit as several encodings with a scalabilityMode on the first one.
+// WebKit reads that as simulcast from 27.2.
+// shortcut: other browsers on iOS do not report the WebKit version and are not matched, extend if they need this
+func (c ClientInfo) OffersSVCAsSimulcast() bool {
+	if c.ClientInfo == nil || (c.ClientInfo.Sdk != livekit.ClientInfo_JS && c.ClientInfo.Sdk != livekit.ClientInfo_UNITY_WEB) {
+		return false
+	}
+	return (c.isSafari() || strings.EqualFold(c.ClientInfo.Browser, "mobile safari")) &&
+		compareVersions(c.ClientInfo.BrowserVersion, "27.2") >= 0
+}
+
 func (c ClientInfo) HasCapability(cap livekit.ClientInfo_Capability) bool {
 	if c.ClientInfo == nil {
 		return false
@@ -152,8 +163,12 @@ func (c ClientInfo) compareVersion(version string) int {
 	if c.ClientInfo == nil {
 		return -1
 	}
-	parts0 := strings.Split(c.ClientInfo.Version, ".")
-	parts1 := strings.Split(version, ".")
+	return compareVersions(c.ClientInfo.Version, version)
+}
+
+func compareVersions(version0, version1 string) int {
+	parts0 := strings.Split(version0, ".")
+	parts1 := strings.Split(version1, ".")
 	ints0 := make([]int, 3)
 	ints1 := make([]int, 3)
 	for i := range 3 {
