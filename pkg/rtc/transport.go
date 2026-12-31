@@ -2125,6 +2125,7 @@ func (t *PCTransport) HandleICERestartSDPFragment(sdpFragment string) (string, e
 	if len(crd.SDP)+len(sdpFragment) > limits.MaxRemoteSDPSize {
 		return "", ErrRemoteDescriptionLimit
 	}
+	prevUfrag, prevPwd, _ := lksdp.ExtractICECredential(parsedRemote)
 	if err := parsedFragment.PatchICECredentialAndCandidatesIntoSDP(parsedRemote); err != nil {
 		t.params.Logger.Warnw("could not patch SDP fragment into remote description", err, "offer", crd, "sdpFragment", sdpFragment)
 		return "", err
@@ -2144,6 +2145,10 @@ func (t *PCTransport) HandleICERestartSDPFragment(sdpFragment string) (string, e
 	sd := webrtc.SessionDescription{
 		SDP:  string(bytes),
 		Type: webrtc.SDPTypeOffer,
+	}
+	// ICE does not restart if the credentials are the same
+	if ufrag, pwd, err := lksdp.ExtractICECredential(parsedRemote); err == nil && (ufrag != prevUfrag || pwd != prevPwd) {
+		t.StartInterruption()
 	}
 	if err := t.pc.SetRemoteDescription(sd); err != nil {
 		t.params.Logger.Warnw("could not set remote description", err)

@@ -1636,6 +1636,60 @@ func TestConnectionInterruption(t *testing.T) {
 	require.Equal(t, 1, handlerB.OnRecoveredCallCount())
 }
 
+func TestOneShotICERestartInterruption(t *testing.T) {
+	codecs := []*livekit.Codec{{Mime: mime.MimeTypeVP8.String()}}
+	conf := &WebRTCConfig{BufferFactory: buffer.NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()}
+	var clientSettings webrtc.SettingEngine
+	for _, settings := range []*webrtc.SettingEngine{&conf.SettingEngine, &clientSettings} {
+		settings.SetIncludeLoopbackCandidate(true)
+		settings.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
+	}
+	tr, err := NewPCTransport(TransportParams{
+		Config:               conf,
+		EnabledPublishCodecs: codecs, UseOneShotSignallingMode: true, Handler: &transportfakes.FakeHandler{},
+	})
+	require.NoError(t, err)
+	defer tr.Close()
+	var me webrtc.MediaEngine
+	require.NoError(t, registerCodecs(&me, codecs, RTCPFeedbackConfig{}, false))
+	client, err := webrtc.NewAPI(webrtc.WithMediaEngine(&me), webrtc.WithSettingEngine(clientSettings)).NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	defer client.Close()
+	_, err = client.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
+	require.NoError(t, err)
+
+	offer, err := client.CreateOffer(nil)
+	require.NoError(t, err)
+	gathered := webrtc.GatheringCompletePromise(client)
+	require.NoError(t, client.SetLocalDescription(offer))
+	<-gathered
+	require.NoError(t, tr.HandleRemoteDescription(*client.LocalDescription(), 1))
+	answer, _, err := tr.GetAnswer()
+	require.NoError(t, err)
+	require.NoError(t, client.SetRemoteDescription(answer))
+	require.Eventually(t, tr.PeerConnectionHasEverConnected, testutils.ConnectTimeout, 10*time.Millisecond, "client did not connect")
+
+	restart := func(ufrag string, pwd string) {
+		_, err := tr.HandleICERestartSDPFragment(
+			"m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:" + client.GetTransceivers()[0].Mid() + "\r\na=ice-ufrag:" + ufrag + "\r\na=ice-pwd:" + pwd + "\r\n",
+		)
+		require.NoError(t, err)
+	}
+
+	parsed, err := client.LocalDescription().Unmarshal()
+	require.NoError(t, err)
+	ufrag, pwd, err := lksdp.ExtractICECredential(parsed)
+	require.NoError(t, err)
+	restart(ufrag, pwd)
+	_, ok := tr.EndInterruption()
+	require.False(t, ok, "same credentials do not restart ICE")
+
+	restart("restartUfrag", "restartPwd0123456789abcdef")
+	interruption, ok := tr.EndInterruption()
+	require.True(t, ok)
+	require.False(t, interruption.LastReceivedAt.IsZero())
+}
+
 func TestConcurrentOneShotICEFragments(t *testing.T) {
 	codecs := []*livekit.Codec{{Mime: mime.MimeTypeVP8.String()}}
 	tr, err := NewPCTransport(TransportParams{
