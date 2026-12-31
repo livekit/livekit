@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/auth/authfakes"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/rpc"
@@ -34,6 +35,7 @@ import (
 	"github.com/livekit/livekit-server/pkg/agent"
 	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
+	"github.com/livekit/livekit-server/pkg/rtc/types/typesfakes"
 	"github.com/livekit/livekit-server/pkg/sfu"
 	"github.com/livekit/livekit-server/pkg/telemetry"
 	"github.com/livekit/livekit-server/pkg/telemetry/telemetryfakes"
@@ -149,6 +151,290 @@ func TestAgentDispatchCapKeepsActiveDispatches(t *testing.T) {
 	require.Len(t, room.agentDispatches, maxDispatches)
 	require.NotContains(t, room.agentDispatches, "3")
 	require.Contains(t, room.agentDispatches, "2")
+}
+
+type agentTermination struct {
+	jobID  string
+	reason rpc.JobTerminateReason
+}
+
+type replacementAgentClient struct {
+	completingAgentClient
+	terminated chan agentTermination
+}
+
+func (c replacementAgentClient) TerminateJob(_ context.Context, jobID string, reason rpc.JobTerminateReason) (*livekit.JobState, error) {
+	c.terminated <- agentTermination{jobID, reason}
+	return &livekit.JobState{Status: livekit.JobStatus_JS_SUCCESS, ParticipantIdentity: "agent", StartedAt: 1}, nil
+}
+
+func (c replacementAgentClient) requireTermination(t *testing.T, reason rpc.JobTerminateReason) {
+	t.Helper()
+	select {
+	case call := <-c.terminated:
+		require.Equal(t, agentTermination{"job", reason}, call)
+	case <-time.After(time.Second):
+		t.Fatal("no TerminateJob call")
+	}
+}
+
+func (c replacementAgentClient) requireNoTermination(t *testing.T) {
+	t.Helper()
+	select {
+	case call := <-c.terminated:
+		t.Fatalf("unexpected TerminateJob call: %+v", call)
+	case <-time.After(20 * time.Millisecond):
+	}
+}
+
+func newAgentReplacementRoom(t *testing.T) (*Room, *agentJob, replacementAgentClient) {
+	t.Helper()
+	room := newRoomWithParticipants(t, testRoomOpts{})
+	client := replacementAgentClient{terminated: make(chan agentTermination, 4)}
+	room.agentClient = client
+	ad, err := room.createAgentDispatch(&livekit.AgentDispatch{Id: "dispatch"})
+	require.NoError(t, err)
+	job := newAgentJob(&livekit.Job{
+		Id:         "job",
+		DispatchId: ad.Id,
+		Type:       livekit.JobType_JT_ROOM,
+		State: &livekit.JobState{
+			Status:              livekit.JobStatus_JS_RUNNING,
+			ParticipantIdentity: "agent",
+			StartedAt:           1,
+		},
+	})
+	ad.State.Jobs = []*livekit.Job{job.Job}
+	room.agentParticpants["agent"] = job
+	return room, job, client
+}
+
+func agentAttemptGrants(jobID livekit.JobID, attempt int64) *auth.ClaimGrants {
+	grants := &auth.ClaimGrants{
+		Attributes: map[string]string{agent.JobAttemptAttributeKey: agent.FormatJobAttempt(jobID, attempt)},
+	}
+	grants.SetParticipantKind(livekit.ParticipantInfo_AGENT)
+	return grants
+}
+
+func joinAgentReplacementParticipant(t *testing.T, room *Room, grants *auth.ClaimGrants) *typesfakes.FakeLocalParticipant {
+	t.Helper()
+	p := NewMockParticipant("agent", types.CurrentProtocol, false, true, room.LocalParticipantListener())
+	p.IsDependentReturns(true)
+	p.ClaimGrantsReturns(grants)
+	require.NoError(t, room.Join(p, nil, &ParticipantOptions{}, iceServersForRoom))
+	return p
+}
+
+func TestAgentReplacementKeepsDispatchUntilNewSessionLeaves(t *testing.T) {
+	room, job, client := newAgentReplacementRoom(t)
+	for i := 1; i < config.DefaultConfig.Limit.MaxAgentDispatchesPerRoom; i++ {
+		_, err := room.createAgentDispatch(&livekit.AgentDispatch{Id: fmt.Sprint(i)})
+		require.NoError(t, err)
+	}
+	old := joinAgentReplacementParticipant(t, room, agentAttemptGrants("job", 1))
+	grants := &auth.ClaimGrants{
+		Video:      &auth.VideoGrant{Agent: true},
+		Attributes: map[string]string{agent.JobAttemptAttributeKey: agent.FormatJobAttempt("job", 1)},
+	}
+
+	jobID, attempt, preserved := room.RemoveParticipantForReplacement(old.Identity(), old.ID(), grants)
+	require.True(t, preserved)
+	require.Equal(t, livekit.JobID("job"), jobID)
+	require.EqualValues(t, 1, attempt)
+	require.Same(t, job, room.agentParticpants[old.Identity()])
+	require.NotNil(t, job.done)
+	_, err := room.createAgentDispatch(&livekit.AgentDispatch{Id: "new"})
+	require.Error(t, err)
+	require.Contains(t, room.agentDispatches, "dispatch")
+	client.requireNoTermination(t)
+
+	replacement := joinAgentReplacementParticipant(t, room, grants)
+	room.RemoveParticipant(old.Identity(), old.ID(), types.ParticipantCloseReasonClientRequestLeave)
+	require.Same(t, replacement, room.GetParticipant(old.Identity()))
+	require.Same(t, job, room.agentParticpants[old.Identity()])
+	client.requireNoTermination(t)
+
+	room.RemoveParticipant(replacement.Identity(), replacement.ID(), types.ParticipantCloseReasonClientRequestLeave)
+	require.NotContains(t, room.agentParticpants, old.Identity())
+	require.Nil(t, job.done)
+	client.requireTermination(t, rpc.JobTerminateReason_AGENT_LEFT_ROOM)
+	_, err = room.createAgentDispatch(&livekit.AgentDispatch{Id: "new"})
+	require.NoError(t, err)
+	require.NotContains(t, room.agentDispatches, "dispatch")
+	require.Contains(t, room.agentDispatches, "new")
+}
+
+func TestAgentReplacementTerminatesUnmatchedOrEndedJob(t *testing.T) {
+	nonAgent := agentAttemptGrants("job", 1)
+	nonAgent.SetParticipantKind(livekit.ParticipantInfo_STANDARD)
+	legacy := agentAttemptGrants("job", 1)
+	delete(legacy.Attributes, agent.JobAttemptAttributeKey)
+
+	for _, tc := range []struct {
+		name            string
+		grants          *auth.ClaimGrants
+		dispatchDeleted bool
+		status          livekit.JobStatus
+	}{
+		{name: "different job", grants: agentAttemptGrants("other-job", 1)},
+		{name: "different attempt", grants: agentAttemptGrants("job", 2)},
+		{name: "non-agent with matching attribute", grants: nonAgent},
+		{name: "legacy agent token", grants: legacy},
+		{name: "deleted dispatch", grants: agentAttemptGrants("job", 1), dispatchDeleted: true},
+		{name: "ended job", grants: agentAttemptGrants("job", 1), status: livekit.JobStatus_JS_FAILED},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			room, job, client := newAgentReplacementRoom(t)
+			if tc.dispatchDeleted {
+				delete(room.agentDispatches, job.DispatchId)
+			}
+			if agent.JobStatusIsEnded(tc.status) {
+				job.State.Status = tc.status
+			}
+			old := joinAgentReplacementParticipant(t, room, agentAttemptGrants("job", 1))
+
+			_, _, preserved := room.RemoveParticipantForReplacement(old.Identity(), old.ID(), tc.grants)
+			require.False(t, preserved)
+			require.NotContains(t, room.agentParticpants, old.Identity())
+			client.requireTermination(t, rpc.JobTerminateReason_AGENT_LEFT_ROOM)
+		})
+	}
+}
+
+func TestAgentDepartureKeepsNewJobForIdentity(t *testing.T) {
+	for _, grants := range []*auth.ClaimGrants{agentAttemptGrants("old-job", 1), agentAttemptGrants("job", 0)} {
+		t.Run(grants.Attributes[agent.JobAttemptAttributeKey], func(t *testing.T) {
+			room, job, client := newAgentReplacementRoom(t)
+			old := joinAgentReplacementParticipant(t, room, grants)
+
+			room.RemoveParticipant(old.Identity(), old.ID(), types.ParticipantCloseReasonClientRequestLeave)
+			require.Nil(t, room.GetParticipant(old.Identity()))
+			require.Same(t, job, room.agentParticpants[old.Identity()])
+			client.requireNoTermination(t)
+		})
+	}
+}
+
+func TestAgentReplacementPreservesNewJobForIdentity(t *testing.T) {
+	room, job, client := newAgentReplacementRoom(t)
+	old := joinAgentReplacementParticipant(t, room, agentAttemptGrants("old-job", 1))
+
+	jobID, attempt, preserved := room.RemoveParticipantForReplacement(old.Identity(), old.ID(), agentAttemptGrants("job", 1))
+	require.True(t, preserved)
+	require.Equal(t, livekit.JobID(job.Id), jobID)
+	require.Equal(t, agent.JobAttempt(job.State), attempt)
+	require.Same(t, job, room.agentParticpants[old.Identity()])
+	client.requireNoTermination(t)
+
+	room.CleanupPreservedAgentJob(old.Identity(), jobID, attempt)
+	require.NotContains(t, room.agentParticpants, old.Identity())
+	client.requireTermination(t, rpc.JobTerminateReason_AGENT_LEFT_ROOM)
+}
+
+func TestCleanupPreservedAgentJob(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		grants *auth.ClaimGrants
+		closed bool
+		kept   bool
+	}{
+		{name: "no replacement"},
+		{name: "same attempt", grants: agentAttemptGrants("job", 1), kept: true},
+		{name: "closed same attempt", grants: agentAttemptGrants("job", 1), closed: true},
+		{name: "different attempt", grants: agentAttemptGrants("job", 2)},
+		{name: "different job", grants: agentAttemptGrants("other-job", 1)},
+		{name: "non-agent", grants: &auth.ClaimGrants{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			room, job, client := newAgentReplacementRoom(t)
+			old := joinAgentReplacementParticipant(t, room, agentAttemptGrants("job", 1))
+			jobID, attempt, preserved := room.RemoveParticipantForReplacement(old.Identity(), old.ID(), old.ClaimGrants())
+			require.True(t, preserved)
+			if tc.grants != nil {
+				p := joinAgentReplacementParticipant(t, room, tc.grants)
+				p.IsClosedReturns(tc.closed)
+			}
+
+			room.CleanupPreservedAgentJob(old.Identity(), jobID, attempt+1)
+			require.Same(t, job, room.agentParticpants[old.Identity()])
+			room.CleanupPreservedAgentJob(old.Identity(), jobID, attempt)
+			room.CleanupPreservedAgentJob(old.Identity(), jobID, attempt)
+			if tc.kept {
+				require.Same(t, job, room.agentParticpants[old.Identity()])
+			} else {
+				require.NotContains(t, room.agentParticpants, old.Identity())
+				client.requireTermination(t, rpc.JobTerminateReason_AGENT_LEFT_ROOM)
+			}
+			client.requireNoTermination(t)
+		})
+	}
+}
+
+func TestDeleteAgentDispatchBetweenReplacementSessions(t *testing.T) {
+	room, job, client := newAgentReplacementRoom(t)
+	old := joinAgentReplacementParticipant(t, room, agentAttemptGrants("job", 1))
+	jobID, attempt, preserved := room.RemoveParticipantForReplacement(old.Identity(), old.ID(), old.ClaimGrants())
+	require.True(t, preserved)
+
+	_, err := room.DeleteAgentDispatch(job.DispatchId)
+	require.NoError(t, err)
+	client.requireTermination(t, rpc.JobTerminateReason_TERMINATION_REQUESTED)
+	require.Eventually(t, func() bool {
+		room.lock.RLock()
+		defer room.lock.RUnlock()
+		return room.agentParticpants[old.Identity()] == nil && agent.JobStatusIsEnded(job.State.GetStatus())
+	}, time.Second, time.Millisecond)
+	room.CleanupPreservedAgentJob(old.Identity(), jobID, attempt)
+	client.requireNoTermination(t)
+}
+
+func TestDeleteAgentDispatchKeepsReplacementParticipant(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		jobID    livekit.JobID
+		attempt  int64
+		trackJob bool
+	}{
+		{name: "identity assigned to new job", jobID: "new-job", attempt: 1, trackJob: true},
+		{name: "untracked new attempt", jobID: "job", attempt: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			room, oldJob, client := newAgentReplacementRoom(t)
+			p := joinAgentReplacementParticipant(t, room, agentAttemptGrants(tc.jobID, tc.attempt))
+			var newJob *agentJob
+			if tc.trackJob {
+				newJob = newAgentJob(&livekit.Job{
+					Id: string(tc.jobID),
+					State: &livekit.JobState{
+						Status:              livekit.JobStatus_JS_RUNNING,
+						ParticipantIdentity: string(p.Identity()),
+						StartedAt:           tc.attempt,
+					},
+				})
+				room.agentParticpants[p.Identity()] = newJob
+			} else {
+				delete(room.agentParticpants, p.Identity())
+			}
+
+			_, err := room.DeleteAgentDispatch(oldJob.DispatchId)
+			require.NoError(t, err)
+			client.requireTermination(t, rpc.JobTerminateReason_TERMINATION_REQUESTED)
+			require.Eventually(t, func() bool {
+				room.lock.RLock()
+				defer room.lock.RUnlock()
+				return oldJob.State.GetStatus() == livekit.JobStatus_JS_SUCCESS
+			}, time.Second, time.Millisecond)
+			require.Same(t, p, room.GetParticipant(p.Identity()))
+			require.Zero(t, p.CloseCallCount())
+			if tc.trackJob {
+				require.Same(t, newJob, room.agentParticpants[p.Identity()])
+			} else {
+				require.NotContains(t, room.agentParticpants, p.Identity())
+			}
+			client.requireNoTermination(t)
+		})
+	}
 }
 
 type failingDispatchStore struct {

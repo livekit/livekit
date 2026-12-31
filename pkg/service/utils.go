@@ -34,12 +34,13 @@ import (
 	"github.com/ua-parser/uap-go/uaparser"
 	"gopkg.in/yaml.v3"
 
+	"github.com/livekit/livekit-server/pkg/agent"
 	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/routing"
 	"github.com/livekit/livekit-server/pkg/routing/selector"
 	"github.com/livekit/livekit-server/pkg/rtc"
 	"github.com/livekit/livekit-server/pkg/utils"
-	"github.com/livekit/protocol/agent"
+	protoagent "github.com/livekit/protocol/agent"
 	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
@@ -421,8 +422,8 @@ func ValidateConnectRequest(
 			claims.Attributes = make(map[string]string, len(params.attributes))
 		}
 		for k, v := range params.attributes {
-			if v == "" {
-				continue // do not allow deleting existing attributes
+			if v == "" || k == agent.JobAttemptAttributeKey {
+				continue // preserve existing values and the token's job attempt
 			}
 			claims.Attributes[k] = v
 		}
@@ -518,10 +519,10 @@ func checkTokenRoomConfigLimits(limitConfig config.LimitConfig, roomConfig *live
 		if !limitConfig.CheckLKAttributesSize(ad.GetAttributes()) {
 			return fmt.Errorf("%w: lk. attributes max size %d", ErrAttributeExceedsLimits, limitConfig.MaxLKAttributesSize)
 		}
-		if err := agent.ValidateThreadID(ad.GetThreadId()); err != nil {
+		if err := protoagent.ValidateThreadID(ad.GetThreadId()); err != nil {
 			return fmt.Errorf("%w: %w", ErrInvalidAgentThreadID, err)
 		}
-		if err := agent.ValidateThreadSessionChannel(ad.GetThreadSessionChannel()); err != nil {
+		if err := protoagent.ValidateThreadSessionChannel(ad.GetThreadSessionChannel()); err != nil {
 			return fmt.Errorf("%w: %w", ErrInvalidThreadSessionChannel, err)
 		}
 	}
