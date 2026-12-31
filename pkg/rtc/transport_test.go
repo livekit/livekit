@@ -1600,45 +1600,39 @@ func TestConnectionInterruption(t *testing.T) {
 	require.NoError(t, err)
 	defer transportB.Close()
 
-	// a resume before the first connection does not interrupt anything
-	transportB.markInterruption(time.Now())
 	handleICEExchange(t, transportA, transportB, handlerA, handlerB)
 	connectTransports(t, transportA, transportB, handlerA, handlerB, false, 1, 1)
+	require.Zero(t, handlerA.OnRecoveredCallCount())
 	require.Zero(t, handlerB.OnRecoveredCallCount())
 
-	// recovered by an ICE restart
+	// a resume that does not restart ICE
 	resumedAt := time.Now()
-	transportB.markInterruption(resumedAt)
-	require.NoError(t, transportA.ICERestart())
-	require.Eventually(t, func() bool {
-		return handlerB.OnRecoveredCallCount() == 1
-	}, testutils.ConnectTimeout, 10*time.Millisecond, "recovery not reported")
-	interruption := handlerB.OnRecoveredArgsForCall(0)
-	require.Equal(t, livekit.SignalTarget_SUBSCRIBER, interruption.Transport)
-	require.False(t, interruption.LastReceivedAt.IsZero())
-	require.False(t, interruption.LastReceivedAt.After(resumedAt))
-	require.Equal(t, resumedAt, interruption.ResumedAt)
-	require.True(t, interruption.ConnectedAt.After(resumedAt))
-
-	// still connected when the participant closes, after a resume that did not restart ICE
-	transportB.markInterruption(time.Now())
-	_, ok := transportB.takeUnrecoveredInterruption(false)
+	transportA.SetResumedAt(resumedAt)
+	transportB.SetResumedAt(resumedAt)
+	_, ok := transportB.EndInterruption()
 	require.False(t, ok)
 
-	// still connected when the participant has moved
-	interruption, ok = transportB.takeUnrecoveredInterruption(true)
-	require.True(t, ok)
-	require.False(t, interruption.LastReceivedAt.IsZero())
-	require.True(t, interruption.ConnectedAt.IsZero())
+	// recovered by an ICE restart, both on the side that offers it and on the side that answers it
+	transportB.SetResumedAt(resumedAt)
+	require.NoError(t, transportA.ICERestart())
+	for _, handler := range []*transportfakes.FakeHandler{handlerA, handlerB} {
+		require.Eventually(t, func() bool {
+			return handler.OnRecoveredCallCount() == 1
+		}, testutils.ConnectTimeout, 10*time.Millisecond, "recovery not reported")
+		interruption := handler.OnRecoveredArgsForCall(0)
+		require.False(t, interruption.LastReceivedAt.IsZero())
+		require.True(t, interruption.ConnectedAt.After(interruption.LastReceivedAt))
+		require.Equal(t, resumedAt, interruption.ResumedAt)
+	}
+	require.Equal(t, livekit.SignalTarget_SUBSCRIBER, handlerB.OnRecoveredArgsForCall(0).Transport)
 
 	// never connected again
 	transportB.ShutdownICE()
-	require.Eventually(t, func() bool {
-		return !iceConnected(transportB.pc)
-	}, 5*time.Second, 10*time.Millisecond, "ICE not shut down")
-	interruption, ok = transportB.takeUnrecoveredInterruption(false)
+	interruption, ok := transportB.EndInterruption()
 	require.True(t, ok)
 	require.False(t, interruption.LastReceivedAt.IsZero())
+	require.True(t, interruption.ResumedAt.IsZero())
+	require.True(t, interruption.ConnectedAt.IsZero())
 	require.Equal(t, 1, handlerB.OnRecoveredCallCount())
 }
 

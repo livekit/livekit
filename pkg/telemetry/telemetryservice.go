@@ -133,7 +133,7 @@ type ConnectionInterruption struct {
 	Transport livekit.SignalTarget
 	// the last media, RTCP or data packet, an idle client can have sent it long before the interruption
 	LastReceivedAt time.Time
-	// the client asked to resume, zero when it did not
+	// the client asked to resume, zero when it did not. Packets can still come in after it, until ICE restarts.
 	ResumedAt time.Time
 	// ICE connected again, zero when the participant closed first
 	ConnectedAt time.Time

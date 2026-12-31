@@ -954,63 +954,62 @@ func (t *PCTransport) onICEConnectionStateChange(state webrtc.ICEConnectionState
 	case webrtc.ICEConnectionStateConnected:
 		now := time.Now()
 		t.setICEConnectedAt(now)
-		if interruption, ok := t.takeInterruption(); ok {
+		if interruption, ok := t.EndInterruption(); ok {
 			interruption.ConnectedAt = now
 			t.params.Handler.OnRecovered(interruption)
 		}
 
 	case webrtc.ICEConnectionStateDisconnected:
-		t.markInterruption(time.Time{})
+		t.StartInterruption()
 
 	case webrtc.ICEConnectionStateChecking:
 		t.setICEStartedAt(time.Now())
 	}
 }
 
-// markInterruption keeps the time of the last packet, which an ICE restart, failure or shutdown clears.
-func (t *PCTransport) markInterruption(resumedAt time.Time) {
+// StartInterruption should be called before an ICE restart or shutdown, as they clear the time of the last packet.
+// An interruption that has already started continues.
+func (t *PCTransport) StartInterruption() {
+	// nothing to interrupt before the first connection, and pion can still be starting ICE
+	if !t.PeerConnectionHasEverConnected() {
+		return
+	}
+
 	stats, ok := t.iceTransport.GetSelectedCandidatePairStats()
 
 	t.lock.Lock()
 	defer t.lock.Unlock()
 
-	if ok {
-		t.interruption.ResumedAt = time.Time{}
-		// a pair that received nothing leaves the time from the pair before it
-		if stats.PacketsReceived != 0 {
-			t.interruption.LastReceivedAt = stats.LastPacketReceivedTimestamp.Time()
-		}
-	}
-	if t.interruption.ResumedAt.IsZero() {
-		t.interruption.ResumedAt = resumedAt
+	// a pair that received nothing leaves the time from the pair before it
+	if ok && stats.PacketsReceived != 0 {
+		t.interruption.LastReceivedAt = stats.LastPacketReceivedTimestamp.Time()
 	}
 	t.isInterrupted = true
 }
 
-func (t *PCTransport) takeInterruption() (telemetry.ConnectionInterruption, bool) {
+// SetResumedAt does not start an interruption, as ICE restarts later or not at all.
+func (t *PCTransport) SetResumedAt(at time.Time) {
+	t.lock.Lock()
+	defer t.lock.Unlock()
+
+	// the first resume of an interruption counts, an older one did not restart ICE
+	if !t.isInterrupted || t.interruption.ResumedAt.Before(t.interruption.LastReceivedAt) {
+		t.interruption.ResumedAt = at
+	}
+}
+
+// EndInterruption returns the interruption that has ended, false if there was none.
+func (t *PCTransport) EndInterruption() (telemetry.ConnectionInterruption, bool) {
 	t.lock.Lock()
 	defer t.lock.Unlock()
 
 	interruption := t.interruption
 	interruption.Transport = t.params.Transport
-	// nothing was received before the first connection, so that is not an interruption
 	ok := t.isInterrupted && !interruption.LastReceivedAt.IsZero()
 
 	t.interruption = telemetry.ConnectionInterruption{LastReceivedAt: interruption.LastReceivedAt}
 	t.isInterrupted = false
 	return interruption, ok
-}
-
-// takeUnrecoveredInterruption is for a participant that is closing.
-func (t *PCTransport) takeUnrecoveredInterruption(isMigrated bool) (telemetry.ConnectionInterruption, bool) {
-	if isMigrated {
-		// ICE can still be connected here when the client has moved
-		t.markInterruption(time.Time{})
-	} else if t.pc.ICEConnectionState() == webrtc.ICEConnectionStateConnected {
-		// a resume does not always restart ICE
-		return telemetry.ConnectionInterruption{}, false
-	}
-	return t.takeInterruption()
 }
 
 func (t *PCTransport) onPeerConnectionStateChange(state webrtc.PeerConnectionState) {
@@ -2301,7 +2300,7 @@ func (t *PCTransport) ICERestart() error {
 }
 
 func (t *PCTransport) ShutdownICE() {
-	t.markInterruption(time.Time{})
+	t.StartInterruption()
 	t.iceShutdown.Store(true)
 	t.postEvent(event{
 		signal: signalShutdownICE,
@@ -2948,6 +2947,7 @@ func (t *PCTransport) createAndSendOffer(options *webrtc.OfferOptions) error {
 	}
 
 	if options != nil && options.ICERestart {
+		t.StartInterruption()
 		t.clearLocalDescriptionSent()
 	}
 
@@ -3230,6 +3230,7 @@ func (t *PCTransport) handleRemoteOfferReceived(sd *webrtc.SessionDescription, p
 	}
 
 	if offerRestartICE {
+		t.StartInterruption()
 		t.clearLocalDescriptionSent()
 	}
 

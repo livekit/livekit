@@ -1793,7 +1793,7 @@ func (p *ParticipantImpl) Close(sendLeave bool, reason types.ParticipantCloseRea
 	// Close will block.
 	go func() {
 		isMigrated := reason == types.ParticipantCloseReasonMigrationComplete
-		for _, interruption := range p.TransportManager.TakeUnrecoveredInterruptions(isMigrated) {
+		for _, interruption := range p.TransportManager.EndInterruptions(isMigrated) {
 			interruption.CloseReason = reason.String()
 			interruption.Migrated = isMigrated
 			p.GetTelemetryListener().OnConnectionInterrupted(p.ID(), interruption)

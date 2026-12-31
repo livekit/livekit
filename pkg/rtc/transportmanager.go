@@ -245,7 +245,7 @@ func (t *TransportManager) Close() {
 }
 
 func (t *TransportManager) SubscriberClose() {
-	t.subscriber.markInterruption(time.Time{})
+	t.subscriber.StartInterruption()
 	t.subscriber.Close()
 }
 
@@ -713,7 +713,7 @@ func (t *TransportManager) ICERestart(iceConfig *livekit.ICEConfig) error {
 	now := time.Now()
 	for _, pcTransport := range []*PCTransport{t.publisher, t.subscriber} {
 		if pcTransport != nil {
-			pcTransport.markInterruption(now)
+			pcTransport.SetResumedAt(now)
 		}
 	}
 
@@ -731,14 +731,18 @@ func (t *TransportManager) ICERestart(iceConfig *livekit.ICEConfig) error {
 	return nil
 }
 
-// TakeUnrecoveredInterruptions returns the interruptions that are still open when the participant closes.
-func (t *TransportManager) TakeUnrecoveredInterruptions(isMigrated bool) []telemetry.ConnectionInterruption {
+// EndInterruptions ends what did not recover before the participant closed.
+func (t *TransportManager) EndInterruptions(isMigrated bool) []telemetry.ConnectionInterruption {
 	var interruptions []telemetry.ConnectionInterruption
 	for _, pcTransport := range []*PCTransport{t.publisher, t.subscriber} {
 		if pcTransport == nil {
 			continue
 		}
-		if interruption, ok := pcTransport.takeUnrecoveredInterruption(isMigrated); ok {
+		if isMigrated {
+			// ICE can still be connected here when the client has moved
+			pcTransport.StartInterruption()
+		}
+		if interruption, ok := pcTransport.EndInterruption(); ok {
 			interruptions = append(interruptions, interruption)
 		}
 	}
