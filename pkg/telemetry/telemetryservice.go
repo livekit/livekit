@@ -119,10 +119,9 @@ type CanceledSubscribe struct {
 	Reason    string
 	StartedAt time.Time
 	EndedAt   time.Time
-	// failed tries in a row, 0 once the track was added
+	// number of failed tries in this attempt, and the error of the last one
 	FailedTries int
-	// error of the last failed try of this attempt
-	LastError error
+	LastError   error
 	// the track was added, and the client had not answered yet
 	WaitingForAnswer bool
 	// the server started this attempt after an earlier one ended, the client did not ask again

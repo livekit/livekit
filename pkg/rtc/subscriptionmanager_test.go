@@ -1024,7 +1024,15 @@ func TestSubscribeRequestsHaveOneOutcome(t *testing.T) {
 		cancelLabels := map[string]string{"state": "cancel"}
 		cancels := promSum(t, "livekit_track_subscribe_counter", cancelLabels)
 
+		// the track is not there for the first tries
+		resolver := newTestResolver(true, true, "pub", "pubID")
+		resolver.SetPause(true)
+		sm.params.TrackResolver = resolver.Resolve
 		sm.SubscribeToTrack("track", false)
+		require.Eventually(t, func() bool {
+			return sm.subscriptions["track"].getNumAttempts() > 0
+		}, subSettleTimeout, subCheckInterval, "subscribe was not tried")
+		resolver.SetPause(false)
 		first := waitForTrack()
 		sm.UnsubscribeFromTrack("track")
 		require.Equal(t, 1, tl.OnTrackSubscribeCanceledCallCount())
@@ -1032,6 +1040,8 @@ func TestSubscribeRequestsHaveOneOutcome(t *testing.T) {
 		require.Equal(t, "UNSUBSCRIBED", canceled.Reason)
 		require.Equal(t, "pubID", canceled.Publisher.Sid)
 		require.True(t, canceled.WaitingForAnswer)
+		require.Positive(t, canceled.FailedTries)
+		require.ErrorIs(t, canceled.LastError, ErrTrackNotFound)
 		require.False(t, canceled.IsResubscribe)
 		require.Equal(t, cancels+1, promSum(t, "livekit_track_subscribe_counter", cancelLabels))
 

@@ -333,6 +333,7 @@ func (m *SubscriptionManager) FailTrackBind(trackID livekit.TrackID, err error) 
 }
 
 func (m *SubscriptionManager) recordSubscribeRequested(s *mediaTrackSubscription) {
+	s.numFailedTries.Store(0)
 	s.lastError.Store(nil)
 	s.numRequests.Inc()
 	m.params.Participant.GetTelemetryListener().OnTrackSubscribeRequested(
@@ -363,7 +364,7 @@ func (m *SubscriptionManager) maybeRecordCancel(s *mediaTrackSubscription, reaso
 		Reason:        reason,
 		StartedAt:     *s.subscribeAt.Load(),
 		EndedAt:       time.Now(),
-		FailedTries:   int(s.getNumAttempts()),
+		FailedTries:   int(s.numFailedTries.Load()),
 		LastError:     s.lastError.Load(),
 		IsResubscribe: s.isResubscribe(),
 	}
@@ -649,6 +650,7 @@ func (m *SubscriptionManager) reconcileSubscription(s *mediaTrackSubscription) {
 		}
 		if err := m.subscribe(s); err != nil {
 			s.recordAttempt(false)
+			s.numFailedTries.Inc()
 			s.lastError.Store(err)
 
 			switch err {
@@ -1448,7 +1450,9 @@ type trackSubscription struct {
 	numAttempts atomic.Int32
 	// number of subscribe requests recorded since the client asked for the track
 	numRequests atomic.Int32
-	lastError   atomic.Error
+	// failed tries of the current request and the last error, numAttempts restarts when a try works
+	numFailedTries atomic.Int32
+	lastError      atomic.Error
 
 	// the later of when subscription was requested OR when the first failure was encountered OR when permission is granted
 	// this timestamp determines when failures are reported
