@@ -128,6 +128,21 @@ type CanceledSubscribe struct {
 	IsResubscribe bool
 }
 
+// ConnectionInterruption describes a time without packets from the client on one of its transports.
+type ConnectionInterruption struct {
+	Transport livekit.SignalTarget
+	// the last media, RTCP or data packet, an idle client can have sent it long before the interruption
+	LastReceivedAt time.Time
+	// the client asked to resume, zero when it did not. Packets can still come in after it, until ICE restarts.
+	ResumedAt time.Time
+	// ICE connected again, zero when the participant closed first
+	ConnectedAt time.Time
+	// why the participant closed, empty when ICE connected again
+	CloseReason string
+	// the participant continues on another node
+	Migrated bool
+}
+
 //go:generate go run github.com/maxbrunsfeld/counterfeiter/v6 -generate
 
 //counterfeiter:generate . TelemetryService
@@ -150,6 +165,8 @@ type TelemetryService interface {
 	ParticipantActive(ctx context.Context, room *livekit.Room, participant *livekit.ParticipantInfo, clientMeta *livekit.AnalyticsClientMeta, isMigration bool, isWarp bool, guard *ReferenceGuard)
 	// ParticipantResumed - there has been an ICE restart or connection resume attempt, and we've received their signal connection
 	ParticipantResumed(ctx context.Context, room *livekit.Room, participant *livekit.ParticipantInfo, nodeID livekit.NodeID, reason livekit.ReconnectReason)
+	// ConnectionInterrupted - an interruption of a participant's transport has ended, with or without a recovery
+	ConnectionInterrupted(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, interruption ConnectionInterruption)
 	// ParticipantLeft - the participant leaves the room, only sent if ParticipantActive has been called before
 	ParticipantLeft(ctx context.Context, room *livekit.Room, participant *livekit.ParticipantInfo, shouldSendEvent bool, guard *ReferenceGuard)
 	// TrackPublishRequested - a publication attempt has been received
@@ -229,6 +246,8 @@ func (n NullTelemetryService) ParticipantJoined(ctx context.Context, room *livek
 func (n NullTelemetryService) ParticipantActive(ctx context.Context, room *livekit.Room, participant *livekit.ParticipantInfo, clientMeta *livekit.AnalyticsClientMeta, isMigration bool, isWarp bool, guard *ReferenceGuard) {
 }
 func (n NullTelemetryService) ParticipantResumed(ctx context.Context, room *livekit.Room, participant *livekit.ParticipantInfo, nodeID livekit.NodeID, reason livekit.ReconnectReason) {
+}
+func (n NullTelemetryService) ConnectionInterrupted(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, interruption ConnectionInterruption) {
 }
 func (n NullTelemetryService) ParticipantLeft(ctx context.Context, room *livekit.Room, participant *livekit.ParticipantInfo, shouldSendEvent bool, guard *ReferenceGuard) {
 }

@@ -18,6 +18,14 @@ type FakeTelemetryService struct {
 		arg1 context.Context
 		arg2 *livekit.APICallInfo
 	}
+	ConnectionInterruptedStub        func(context.Context, *livekit.Room, livekit.ParticipantID, telemetry.ConnectionInterruption)
+	connectionInterruptedMutex       sync.RWMutex
+	connectionInterruptedArgsForCall []struct {
+		arg1 context.Context
+		arg2 *livekit.Room
+		arg3 livekit.ParticipantID
+		arg4 telemetry.ConnectionInterruption
+	}
 	DiscoveryListenerStub        func(context.Context) func(telemetry.DiscoveryReport)
 	discoveryListenerMutex       sync.RWMutex
 	discoveryListenerArgsForCall []struct {
@@ -384,6 +392,41 @@ func (fake *FakeTelemetryService) APICallArgsForCall(i int) (context.Context, *l
 	defer fake.aPICallMutex.RUnlock()
 	argsForCall := fake.aPICallArgsForCall[i]
 	return argsForCall.arg1, argsForCall.arg2
+}
+
+func (fake *FakeTelemetryService) ConnectionInterrupted(arg1 context.Context, arg2 *livekit.Room, arg3 livekit.ParticipantID, arg4 telemetry.ConnectionInterruption) {
+	fake.connectionInterruptedMutex.Lock()
+	fake.connectionInterruptedArgsForCall = append(fake.connectionInterruptedArgsForCall, struct {
+		arg1 context.Context
+		arg2 *livekit.Room
+		arg3 livekit.ParticipantID
+		arg4 telemetry.ConnectionInterruption
+	}{arg1, arg2, arg3, arg4})
+	stub := fake.ConnectionInterruptedStub
+	fake.recordInvocation("ConnectionInterrupted", []interface{}{arg1, arg2, arg3, arg4})
+	fake.connectionInterruptedMutex.Unlock()
+	if stub != nil {
+		fake.ConnectionInterruptedStub(arg1, arg2, arg3, arg4)
+	}
+}
+
+func (fake *FakeTelemetryService) ConnectionInterruptedCallCount() int {
+	fake.connectionInterruptedMutex.RLock()
+	defer fake.connectionInterruptedMutex.RUnlock()
+	return len(fake.connectionInterruptedArgsForCall)
+}
+
+func (fake *FakeTelemetryService) ConnectionInterruptedCalls(stub func(context.Context, *livekit.Room, livekit.ParticipantID, telemetry.ConnectionInterruption)) {
+	fake.connectionInterruptedMutex.Lock()
+	defer fake.connectionInterruptedMutex.Unlock()
+	fake.ConnectionInterruptedStub = stub
+}
+
+func (fake *FakeTelemetryService) ConnectionInterruptedArgsForCall(i int) (context.Context, *livekit.Room, livekit.ParticipantID, telemetry.ConnectionInterruption) {
+	fake.connectionInterruptedMutex.RLock()
+	defer fake.connectionInterruptedMutex.RUnlock()
+	argsForCall := fake.connectionInterruptedArgsForCall[i]
+	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
 }
 
 func (fake *FakeTelemetryService) DiscoveryListener(arg1 context.Context) func(telemetry.DiscoveryReport) {

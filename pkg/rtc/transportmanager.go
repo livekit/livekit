@@ -41,6 +41,7 @@ import (
 	"github.com/livekit/livekit-server/pkg/sfu/datachannel"
 	"github.com/livekit/livekit-server/pkg/sfu/interceptor"
 	"github.com/livekit/livekit-server/pkg/sfu/pacer"
+	"github.com/livekit/livekit-server/pkg/telemetry"
 )
 
 const (
@@ -244,6 +245,7 @@ func (t *TransportManager) Close() {
 }
 
 func (t *TransportManager) SubscriberClose() {
+	t.subscriber.StartInterruption(false)
 	t.subscriber.Close()
 }
 
@@ -708,6 +710,13 @@ func (t *TransportManager) HandleClientReconnect(reason livekit.ReconnectReason)
 }
 
 func (t *TransportManager) ICERestart(iceConfig *livekit.ICEConfig) error {
+	now := time.Now()
+	for _, pcTransport := range []*PCTransport{t.publisher, t.subscriber} {
+		if pcTransport != nil {
+			pcTransport.SetResumedAt(now)
+		}
+	}
+
 	t.SetICEConfig(iceConfig)
 
 	// A resume back onto this node after ICE shutdown can't recover, the client needs a full reconnect.
@@ -720,6 +729,24 @@ func (t *TransportManager) ICERestart(iceConfig *livekit.ICEConfig) error {
 	}
 
 	return nil
+}
+
+// EndInterruptions ends what did not recover before the participant closed.
+func (t *TransportManager) EndInterruptions(isMigrated bool) []telemetry.ConnectionInterruption {
+	var interruptions []telemetry.ConnectionInterruption
+	for _, pcTransport := range []*PCTransport{t.publisher, t.subscriber} {
+		if pcTransport == nil {
+			continue
+		}
+		if isMigrated {
+			// ICE can still be connected here when the client has moved
+			pcTransport.StartInterruption(false)
+		}
+		if interruption, ok := pcTransport.EndInterruption(); ok {
+			interruptions = append(interruptions, interruption)
+		}
+	}
+	return interruptions
 }
 
 // OnICEConfigChanged reports each change, learned is true for a fallback the transport chose after a failure.

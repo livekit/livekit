@@ -12,6 +12,12 @@ import (
 )
 
 type FakeParticipantTelemetryListener struct {
+	OnConnectionInterruptedStub        func(livekit.ParticipantID, telemetry.ConnectionInterruption)
+	onConnectionInterruptedMutex       sync.RWMutex
+	onConnectionInterruptedArgsForCall []struct {
+		arg1 livekit.ParticipantID
+		arg2 telemetry.ConnectionInterruption
+	}
 	OnTrackMaxSubscribedVideoQualityStub        func(livekit.ParticipantID, *livekit.TrackInfo, mime.MimeType, livekit.VideoQuality)
 	onTrackMaxSubscribedVideoQualityMutex       sync.RWMutex
 	onTrackMaxSubscribedVideoQualityArgsForCall []struct {
@@ -140,6 +146,39 @@ type FakeParticipantTelemetryListener struct {
 	}
 	invocations      map[string][][]interface{}
 	invocationsMutex sync.RWMutex
+}
+
+func (fake *FakeParticipantTelemetryListener) OnConnectionInterrupted(arg1 livekit.ParticipantID, arg2 telemetry.ConnectionInterruption) {
+	fake.onConnectionInterruptedMutex.Lock()
+	fake.onConnectionInterruptedArgsForCall = append(fake.onConnectionInterruptedArgsForCall, struct {
+		arg1 livekit.ParticipantID
+		arg2 telemetry.ConnectionInterruption
+	}{arg1, arg2})
+	stub := fake.OnConnectionInterruptedStub
+	fake.recordInvocation("OnConnectionInterrupted", []interface{}{arg1, arg2})
+	fake.onConnectionInterruptedMutex.Unlock()
+	if stub != nil {
+		fake.OnConnectionInterruptedStub(arg1, arg2)
+	}
+}
+
+func (fake *FakeParticipantTelemetryListener) OnConnectionInterruptedCallCount() int {
+	fake.onConnectionInterruptedMutex.RLock()
+	defer fake.onConnectionInterruptedMutex.RUnlock()
+	return len(fake.onConnectionInterruptedArgsForCall)
+}
+
+func (fake *FakeParticipantTelemetryListener) OnConnectionInterruptedCalls(stub func(livekit.ParticipantID, telemetry.ConnectionInterruption)) {
+	fake.onConnectionInterruptedMutex.Lock()
+	defer fake.onConnectionInterruptedMutex.Unlock()
+	fake.OnConnectionInterruptedStub = stub
+}
+
+func (fake *FakeParticipantTelemetryListener) OnConnectionInterruptedArgsForCall(i int) (livekit.ParticipantID, telemetry.ConnectionInterruption) {
+	fake.onConnectionInterruptedMutex.RLock()
+	defer fake.onConnectionInterruptedMutex.RUnlock()
+	argsForCall := fake.onConnectionInterruptedArgsForCall[i]
+	return argsForCall.arg1, argsForCall.arg2
 }
 
 func (fake *FakeParticipantTelemetryListener) OnTrackMaxSubscribedVideoQuality(arg1 livekit.ParticipantID, arg2 *livekit.TrackInfo, arg3 mime.MimeType, arg4 livekit.VideoQuality) {

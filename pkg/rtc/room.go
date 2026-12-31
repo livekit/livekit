@@ -2265,6 +2265,10 @@ func (l participantTelemetryListener) eventRoom() *livekit.Room {
 	}
 }
 
+func (l participantTelemetryListener) OnConnectionInterrupted(pID livekit.ParticipantID, interruption telemetry.ConnectionInterruption) {
+	l.room.telemetry.ConnectionInterrupted(context.Background(), l.eventRoom(), pID, interruption)
+}
+
 func (l participantTelemetryListener) OnTrackPublishRequested(pID livekit.ParticipantID, identity livekit.ParticipantIdentity, ti *livekit.TrackInfo, shouldSendEvent bool) {
 	l.room.telemetry.TrackPublishRequested(context.Background(), l.eventRoom(), pID, identity, ti, shouldSendEvent)
 }

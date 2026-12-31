@@ -57,6 +57,7 @@ import (
 	pd "github.com/livekit/livekit-server/pkg/sfu/rtpextension/playoutdelay"
 	"github.com/livekit/livekit-server/pkg/sfu/streamallocator"
 	sfuutils "github.com/livekit/livekit-server/pkg/sfu/utils"
+	"github.com/livekit/livekit-server/pkg/telemetry"
 	"github.com/livekit/livekit-server/pkg/telemetry/prometheus"
 	"github.com/livekit/livekit-server/pkg/utils"
 	lkinterceptor "github.com/livekit/mediatransportutil/pkg/interceptor"
@@ -241,6 +242,8 @@ type PCTransport struct {
 	iceFirstConnectedAt            time.Time
 	peerConnectionFirstConnectedAt time.Time
 	peerConnectionLastconnectedAt  time.Time
+	interruption                   telemetry.ConnectionInterruption
+	isInterrupted                  bool
 	tcpICETimer                    *time.Timer
 	connectAfterICETimer           *time.Timer // timer to wait for pc to connect after ice connected
 	resetShortConnOnICERestart     atomic.Bool
@@ -949,11 +952,68 @@ func (t *PCTransport) onICEConnectionStateChange(state webrtc.ICEConnectionState
 	t.params.Logger.Debugw("ice connection state change", "state", state.String())
 	switch state {
 	case webrtc.ICEConnectionStateConnected:
-		t.setICEConnectedAt(time.Now())
+		now := time.Now()
+		t.setICEConnectedAt(now)
+		if interruption, ok := t.EndInterruption(); ok {
+			interruption.ConnectedAt = now
+			t.params.Handler.OnRecovered(interruption)
+		}
+
+	case webrtc.ICEConnectionStateDisconnected:
+		t.StartInterruption(false)
 
 	case webrtc.ICEConnectionStateChecking:
 		t.setICEStartedAt(time.Now())
 	}
+}
+
+// StartInterruption should be called before an ICE restart or shutdown, as they clear the time of the last packet.
+// An interruption that has already started continues.
+func (t *PCTransport) StartInterruption(isICERestart bool) {
+	// nothing to interrupt before the first connection, and pion can still be starting ICE
+	if !t.PeerConnectionHasEverConnected() {
+		return
+	}
+
+	stats, ok := t.iceTransport.GetSelectedCandidatePairStats()
+
+	t.lock.Lock()
+	defer t.lock.Unlock()
+
+	// a pair that received nothing leaves the time from the pair before it
+	if ok && stats.PacketsReceived != 0 {
+		t.interruption.LastReceivedAt = stats.LastPacketReceivedTimestamp.Time()
+	}
+	// packets came in after that resume and it did not restart ICE, so it is not part of this interruption
+	if !isICERestart && !t.isInterrupted && t.interruption.ResumedAt.Before(t.interruption.LastReceivedAt) {
+		t.interruption.ResumedAt = time.Time{}
+	}
+	t.isInterrupted = true
+}
+
+// SetResumedAt does not start an interruption, as ICE restarts later or not at all.
+func (t *PCTransport) SetResumedAt(at time.Time) {
+	t.lock.Lock()
+	defer t.lock.Unlock()
+
+	// the first resume of an interruption counts
+	if !t.isInterrupted || t.interruption.ResumedAt.IsZero() {
+		t.interruption.ResumedAt = at
+	}
+}
+
+// EndInterruption returns the interruption that has ended, false if there was none.
+func (t *PCTransport) EndInterruption() (telemetry.ConnectionInterruption, bool) {
+	t.lock.Lock()
+	defer t.lock.Unlock()
+
+	interruption := t.interruption
+	interruption.Transport = t.params.Transport
+	ok := t.isInterrupted && !interruption.LastReceivedAt.IsZero()
+
+	t.interruption = telemetry.ConnectionInterruption{LastReceivedAt: interruption.LastReceivedAt}
+	t.isInterrupted = false
+	return interruption, ok
 }
 
 func (t *PCTransport) onPeerConnectionStateChange(state webrtc.PeerConnectionState) {
@@ -2069,6 +2129,7 @@ func (t *PCTransport) HandleICERestartSDPFragment(sdpFragment string) (string, e
 	if len(crd.SDP)+len(sdpFragment) > limits.MaxRemoteSDPSize {
 		return "", ErrRemoteDescriptionLimit
 	}
+	prevUfrag, prevPwd, _ := lksdp.ExtractICECredential(parsedRemote)
 	if err := parsedFragment.PatchICECredentialAndCandidatesIntoSDP(parsedRemote); err != nil {
 		t.params.Logger.Warnw("could not patch SDP fragment into remote description", err, "offer", crd, "sdpFragment", sdpFragment)
 		return "", err
@@ -2088,6 +2149,10 @@ func (t *PCTransport) HandleICERestartSDPFragment(sdpFragment string) (string, e
 	sd := webrtc.SessionDescription{
 		SDP:  string(bytes),
 		Type: webrtc.SDPTypeOffer,
+	}
+	// ICE does not restart if the credentials are the same
+	if ufrag, pwd, err := lksdp.ExtractICECredential(parsedRemote); err == nil && (ufrag != prevUfrag || pwd != prevPwd) {
+		t.StartInterruption(true)
 	}
 	if err := t.pc.SetRemoteDescription(sd); err != nil {
 		t.params.Logger.Warnw("could not set remote description", err)
@@ -2244,6 +2309,7 @@ func (t *PCTransport) ICERestart() error {
 }
 
 func (t *PCTransport) ShutdownICE() {
+	t.StartInterruption(false)
 	t.iceShutdown.Store(true)
 	t.postEvent(event{
 		signal: signalShutdownICE,
@@ -2890,6 +2956,7 @@ func (t *PCTransport) createAndSendOffer(options *webrtc.OfferOptions) error {
 	}
 
 	if options != nil && options.ICERestart {
+		t.StartInterruption(true)
 		t.clearLocalDescriptionSent()
 	}
 
@@ -3172,6 +3239,7 @@ func (t *PCTransport) handleRemoteOfferReceived(sd *webrtc.SessionDescription, p
 	}
 
 	if offerRestartICE {
+		t.StartInterruption(true)
 		t.clearLocalDescriptionSent()
 	}
 
