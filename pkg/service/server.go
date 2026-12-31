@@ -50,6 +50,18 @@ import (
 
 var shutdownPollInterval = 5 * time.Second
 
+// usesSingleUDPPort returns whether all UDP media goes through one port on a node with several CPUs.
+// Writes to one socket are serialized, so packets queue up under load while CPUs are idle.
+// Development mode is exempt, it uses a single port by default.
+func usesSingleUDPPort(conf *config.Config, numCPU int) bool {
+	rtcConf := &conf.RTC
+	usesICEPortRange := rtcConf.ICEPortRangeStart != 0 && rtcConf.ICEPortRangeEnd != 0
+	if conf.Development || rtcConf.ForceTCP || usesICEPortRange || !rtcConf.UDPPort.Valid() {
+		return false
+	}
+	return numCPU > 1 && len(rtcConf.UDPPort.ToSlice()) == 1
+}
+
 type LivekitServer struct {
 	config             *config.Config
 	ioService          *IOInfoService
@@ -317,6 +329,14 @@ func (s *LivekitServer) Start() error {
 	logger.Infow("starting LiveKit server", values...)
 	if runtime.GOOS == "windows" {
 		logger.Infow("Windows detected, capacity management is unavailable")
+	}
+	if usesSingleUDPPort(s.config, runtime.NumCPU()) {
+		logger.Warnw(
+			"rtc.udp_port is a single port, which adds latency under load. Use a port range at least as large as the number of CPUs",
+			nil,
+			"rtc.portUDP", s.config.RTC.UDPPort,
+			"numCPU", runtime.NumCPU(),
+		)
 	}
 
 	for _, promLn := range promListeners {
