@@ -777,6 +777,167 @@ func TestDownTrackCapsRetransmissions(t *testing.T) {
 	})
 }
 
+func TestDownTrackNACKExhaustion(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		video  bool
+		capped bool
+	}{
+		{name: "video", video: true},
+		{name: "audio"},
+		{name: "video with RTX budget", video: true, capped: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := vnettest.NewHosts(t)
+			factory := buffer.NewFactoryOfBufferFactory(500, 500).CreateBufferFactory()
+			cp := &capturingPacer{inner: pacer.NewPassThrough(logger.GetLogger(), newNullBWE())}
+			t.Cleanup(cp.Stop)
+
+			codecParams := opusCodecParams
+			if tc.video {
+				codecParams = vp8CodecParams
+			}
+			var sourcePackets sync.Map
+			dh := newBoundDownTrack(t, h, factory, codecParams, cp, vnettest.MediaEngineConfig{Video: tc.video}, func(r *sfufakes.FakeTrackReceiver) {
+				r.ReadRTPCalls(func(buf []byte, _ uint8, sn uint64, _ uint64) (int, error) {
+					raw, ok := sourcePackets.Load(sn)
+					if !ok {
+						return 0, io.ErrUnexpectedEOF
+					}
+					return copy(buf, raw.([]byte)), nil
+				})
+			})
+			if tc.capped {
+				// Two 800-byte retransmissions exhaust the 1500-byte burst.
+				dh.dt.SetRTXBudgetForTest(RTXBudgetLimit{MaxRatio: 0.5, BurstBytes: 1500})
+			}
+
+			writeMedia := func(sn uint16, keyFrame bool) {
+				t.Helper()
+				params := &testutils.TestExtPacketParams{
+					SequenceNumber: sn,
+					Timestamp:      180000 + uint32(sn-5000)*3000,
+					SSRC:           0x33333333,
+					PayloadType:    uint8(codecParams.PayloadType),
+					PayloadSize:    800,
+					Marker:         true,
+					ArrivalTime:    time.Now(),
+				}
+				var ep *buffer.ExtPacket
+				var err error
+				if tc.video {
+					ep, err = testutils.GetTestExtPacketVP8(params, &codec.VP8{
+						FirstByte:  0x10,
+						S:          true,
+						PictureID:  sn - 5000,
+						HeaderSize: 1,
+						IsKeyFrame: keyFrame,
+					})
+				} else {
+					ep, err = testutils.GetTestExtPacket(params)
+				}
+				require.NoError(t, err)
+				if tc.video {
+					ep.Packet.Payload[0] = 0x10
+					if !keyFrame {
+						ep.Packet.Payload[1] = 1
+					}
+				}
+				raw, err := ep.Packet.Marshal()
+				require.NoError(t, err)
+				sourcePackets.Store(ep.ExtSequenceNumber, raw)
+				require.EqualValues(t, 1, dh.dt.WriteRTP(ep, 0))
+				require.Eventually(t, func() bool {
+					for _, pkt := range dh.capture.all() {
+						if pkt.SequenceNumber == sn {
+							return true
+						}
+					}
+					return false
+				}, 10*time.Second, 20*time.Millisecond, "expected forwarded packet %d", sn)
+			}
+
+			if tc.video {
+				var brs Bitrates
+				brs[0][0] = 100_000
+				dh.receiver.GetLayeredBitrateReturns([]int32{0}, brs)
+				dh.dt.UpTrackMaxPublishedLayerChange(0)
+				dh.dt.SetMaxSpatialLayer(0)
+				alloc := dh.dt.AllocateOptimal(false, false)
+				require.EqualValues(t, 0, alloc.TargetLayer.Spatial)
+				require.Eventually(t, func() bool {
+					return dh.receiver.SendPLICallCount() > 0
+				}, 5*time.Second, 20*time.Millisecond, "expected initial layer-lock PLI")
+				writeMedia(5000, true)
+				// Let the already armed key-frame requester observe the layer lock.
+				time.Sleep(2 * KeyFrameIntervalMaxForTest)
+			} else {
+				writeMedia(5000, false)
+			}
+			const lostSN = uint16(5001)
+			writeMedia(lostSN, false)
+			before := dh.receiver.SendPLICallCount()
+
+			// Drive the NACK batch synchronously so even an ignored NACK has a
+			// completion point. The RTX packets still traverse the real pacer and vnet.
+			nack := func(sns ...uint16) {
+				time.Sleep(NACKIgnoreWindowForTest + 20*time.Millisecond)
+				dh.dt.RetransmitPacketsForTest(sns)
+			}
+			checkRTX := func(want int) {
+				t.Helper()
+				repairs := cp.rtxPackets()
+				require.Len(t, repairs, want)
+				require.Equal(t, want, dh.receiver.ReadRTPCallCount())
+				for _, repair := range repairs {
+					if tc.video {
+						require.Equal(t, lostSN, binary.BigEndian.Uint16(repair.payload[:2]))
+					} else {
+						require.Equal(t, lostSN, repair.hdr.SequenceNumber)
+					}
+				}
+			}
+
+			for i := 1; i <= 2; i++ {
+				nack(lostSN)
+				checkRTX(i)
+				require.Equal(t, before, dh.receiver.SendPLICallCount())
+			}
+			if tc.capped {
+				for i := uint64(1); i <= 5; i++ {
+					nack(lostSN)
+					require.Equal(t, i, dh.dt.RTXCappedForTest())
+					checkRTX(2)
+					require.Equal(t, before, dh.receiver.SendPLICallCount())
+				}
+				return
+			}
+
+			// The third NACK is eligible. The fourth is in the same batch, hence
+			// within the duplicate window regardless of scheduling or measured RTT.
+			nack(lostSN, lostSN)
+			checkRTX(3)
+			require.Equal(t, before, dh.receiver.SendPLICallCount())
+
+			nack(lostSN)
+			checkRTX(3)
+			if !tc.video {
+				require.Zero(t, dh.receiver.SendPLICallCount())
+				return
+			}
+			require.Equal(t, before+1, dh.receiver.SendPLICallCount())
+			layer, force := dh.receiver.SendPLIArgsForCall(before)
+			require.EqualValues(t, 0, layer)
+			require.False(t, force)
+
+			writeMedia(5002, true)
+			nack(lostSN)
+			checkRTX(3)
+			require.Equal(t, before+1, dh.receiver.SendPLICallCount(), "new key frame supersedes the lost packet")
+		})
+	}
+}
+
 // TestDownTrackRetransmitsPacketsViaRTX exercises the retransmit path when an RTX
 // stream is negotiated. Each retransmitted packet must be emitted on the RTX SSRC
 // with the RTX payload type, carry the original media sequence number as the OSN

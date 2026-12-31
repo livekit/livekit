@@ -1219,6 +1219,7 @@ func (d *DownTrack) WriteRTP(extPkt *buffer.ExtPacket, layer int32) int32 {
 			actBytes,
 			trailerStripped,
 			extPkt.StreamGeneration,
+			extPkt.IsKeyFrame,
 		)
 	}
 
@@ -2521,7 +2522,8 @@ func (d *DownTrack) retransmitPackets(nacks []uint16) {
 	nackMisses := uint32(0)
 	numRepeatedNACKs := uint32(0)
 	var capped []extPacketMeta
-	epms := d.sequencer.getExtPacketMetas(filtered)
+	epms, exhaustedLayers := d.sequencer.getExtPacketMetas(filtered)
+	receiverClosed := false
 	if d.rtxBudget != nil {
 		// newest first: when the budget runs short, the oldest packets are the least likely
 		// to still arrive in time for the receiver's jitter buffer. A batch can hold several
@@ -2548,6 +2550,7 @@ func (d *DownTrack) retransmitPackets(nacks []uint16) {
 		n, err := receiver.ReadRTP(pktBuff, uint8(epm.layer), epm.sourceSeqNo, epm.sourceStreamGeneration)
 		if err != nil {
 			if err == io.EOF {
+				receiverClosed = true
 				break
 			}
 			nackMisses++
@@ -2567,6 +2570,20 @@ func (d *DownTrack) retransmitPackets(nacks []uint16) {
 		d.sequencer.unmarkNacked(capped)
 		d.rtxBudget.numCapped.Add(uint64(len(capped)))
 		prometheus.RecordRTXCapped(d.kind.String(), uint32(len(capped)))
+	}
+
+	if !receiverClosed && d.kind == webrtc.RTPCodecTypeVideo && d.writable.Load() {
+		for i, exhausted := range exhaustedLayers {
+			if exhausted && !disallowedLayers[i] {
+				_, layer := d.forwarder.CheckSync()
+				if layer != buffer.InvalidLayerSpatial {
+					d.params.Logger.Debugw("sending PLI after NACK exhaustion", "layer", layer)
+					receiver.SendPLI(layer, false)
+					d.rtpStats.UpdatePliTime()
+				}
+				break
+			}
+		}
 	}
 
 	d.totalRepeatedNACKs.Add(numRepeatedNACKs)
