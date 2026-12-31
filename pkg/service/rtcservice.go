@@ -417,6 +417,10 @@ func (s *RTCService) serve(w http.ResponseWriter, r *http.Request, needsJoinRequ
 			attempt.Identity = livekit.ParticipantIdentity(grants.Identity)
 			attempt.Kind = grants.GetParticipantKind()
 			attempt.KindDetails = grants.GetKindDetails()
+			// validation can fail before it returns the room name
+			if attempt.RoomName == "" && grants.Video != nil {
+				attempt.RoomName = livekit.RoomName(grants.Video.Room)
+			}
 		}
 		// the request context is canceled when the client goes away
 		if result != telemetry.JoinResultOK && r.Context().Err() != nil {
