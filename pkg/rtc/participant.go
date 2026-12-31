@@ -3704,9 +3704,10 @@ func (p *ParticipantImpl) addPendingTrack(req *livekit.AddTrackRequest) *livekit
 			p.supervisor.AddPublication(livekit.TrackID(ti.Sid))
 			p.supervisor.SetPublicationMute(livekit.TrackID(ti.Sid), ti.Muted)
 		}
+		tiClone := proto.CloneOf(ti)
 		p.pendingTracksLock.Unlock()
 
-		p.GetTelemetryListener().OnTrackPublishRequested(p.ID(), p.Identity(), proto.CloneOf(ti), true)
+		p.GetTelemetryListener().OnTrackPublishRequested(p.ID(), p.Identity(), tiClone, true)
 		return nil
 	}
 
@@ -3729,10 +3730,11 @@ func (p *ParticipantImpl) addPendingTrack(req *livekit.AddTrackRequest) *livekit
 		p.supervisor.AddPublication(livekit.TrackID(ti.Sid))
 		p.supervisor.SetPublicationMute(livekit.TrackID(ti.Sid), ti.Muted)
 	}
+	tiClone := proto.CloneOf(ti)
 	p.pendingTracksLock.Unlock()
 
-	p.GetTelemetryListener().OnTrackPublishRequested(p.ID(), p.Identity(), proto.CloneOf(ti), true)
-	return ti
+	p.GetTelemetryListener().OnTrackPublishRequested(p.ID(), p.Identity(), proto.CloneOf(tiClone), true)
+	return tiClone
 }
 
 func (p *ParticipantImpl) GetPendingTrack(trackID livekit.TrackID) *livekit.TrackInfo {
@@ -4195,7 +4197,7 @@ func (p *ParticipantImpl) addMediaTrack(signalCid string, ti *livekit.TrackInfo)
 		for cid, pti := range p.pendingTracks {
 			if pti.queued && (cid == signalCid || mt.HasSdpCid(cid)) &&
 				p.getPublishedTrackBySignalCid(cid) == nil && p.getPublishedTrackBySdpCid(cid) == nil {
-				p.sendTrackPublished(cid, pti.trackInfos[0])
+				p.sendTrackPublished(cid, proto.CloneOf(pti.trackInfos[0]))
 				pti.queued = false
 			}
 		}
