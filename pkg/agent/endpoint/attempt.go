@@ -52,6 +52,8 @@ type attempt struct {
 	committed bool
 	// on a 101 the stream becomes a tunnel
 	webSocket bool
+	// FrontParams.NoBrowserContent
+	noBrowserContent bool
 }
 
 // replayable reports whether the request body can be sent again from the start.
@@ -121,6 +123,9 @@ func (a *attempt) requestHeader() http.Header {
 	// x-lk-completion could tell the worker a body it cut short was whole
 	wire.StripReservedHeaders(h)
 	h.Del("Expect") // the front owns 100-continue semantics client-side
+	if a.noBrowserContent {
+		h.Del("Cookie")
+	}
 
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		if prior := strings.Join(h.Values("X-Forwarded-For"), ", "); prior != "" {
@@ -231,6 +236,9 @@ func (a *attempt) readResponse(
 			if !a.webSocket || !strings.EqualFold(resp.Header.Get("Upgrade"), "websocket") {
 				return nil, errProtocolSwitch
 			}
+		}
+		if a.noBrowserContent {
+			stripBrowserContent(resp.Header, resp.StatusCode)
 		}
 		if resp.StatusCode >= 200 || resp.StatusCode == http.StatusSwitchingProtocols {
 			lim.release()
