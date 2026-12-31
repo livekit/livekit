@@ -252,6 +252,12 @@ rtc:
 keys:
   key1: secret1
   key2: secret2
+
+# To load API keys from a file instead, put the same pairs at the top level
+# of the YAML file without the "keys:" wrapper. The file replaces inline keys
+# and must grant no permissions to others (for example, chmod 600).
+# key_file: /etc/livekit/keys.yaml
+
 # Logging config
 # logging:
 #   # log level, valid values: debug, info, warn, error
