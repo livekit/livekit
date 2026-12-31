@@ -73,6 +73,9 @@ func (r *StandardRoomAllocator) CreateRoom(ctx context.Context, req *livekit.Cre
 	var created bool
 	rm, internal, err := r.roomStore.LoadRoom(ctx, livekit.RoomName(req.Name), true)
 	if errors.Is(err, ErrRoomNotFound) {
+		if !isExplicit && !r.config.Room.AutoCreate {
+			return nil, nil, nil, false, err
+		}
 		created = true
 		now := time.Now()
 		rm = &livekit.Room{
@@ -147,6 +150,20 @@ func (r *StandardRoomAllocator) CreateRoom(ctx context.Context, req *livekit.Cre
 }
 
 func (r *StandardRoomAllocator) SelectRoomNode(ctx context.Context, roomName livekit.RoomName, nodeID livekit.NodeID) error {
+	// A join-only request can arrive here after its initial validation raced a
+	// completed deletion. Check existence and publish any replacement route
+	// under the same store lock used by teardown.
+	if !r.config.Room.AutoCreate && EnsureCreatePermission(ctx) != nil {
+		unlock, err := lockRoomStore(ctx, r.roomStore, roomName)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		if _, _, err = r.roomStore.LoadRoom(ctx, roomName, false); err != nil {
+			return err
+		}
+	}
+
 	// check if room already assigned
 	existing, err := r.router.GetNodeForRoom(ctx, roomName)
 	if !errors.Is(err, routing.ErrNotFound) && err != nil {
@@ -264,4 +281,14 @@ func (r *StandardRoomAllocator) applyNamedRoomConfiguration(req *livekit.CreateR
 	}
 
 	return clone, nil
+}
+
+// lockRoomStore coordinates room-store state with routing changes for joins
+// that cannot create a room. It uses the existing allocator lock.
+func lockRoomStore(ctx context.Context, store ObjectStore, roomName livekit.RoomName) (func(), error) {
+	token, err := store.LockRoom(ctx, roomName, 5*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	return func() { _ = store.UnlockRoom(ctx, roomName, token) }, nil
 }

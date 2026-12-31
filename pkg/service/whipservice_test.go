@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -74,6 +75,61 @@ func TestWHIPCreateWithAutoCreateDisabled(t *testing.T) {
 		_, router := post(t, &auth.VideoGrant{RoomJoin: true, RoomCreate: true, Room: "new-room"})
 		require.NotZero(t, router.GetNodeForRoomCallCount())
 	})
+}
+
+type failingWHIPCreate struct {
+	err error
+}
+
+func (s failingWHIPCreate) Create(context.Context, *rpc.WHIPCreateRequest) (*rpc.WHIPCreateResponse, error) {
+	return nil, s.err
+}
+
+func TestWHIPCreateRPCStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		status int
+	}{
+		{"room no longer exists", service.ErrRoomNotFound, http.StatusNotFound},
+		{"node unavailable", psrpc.NewErrorf(psrpc.Unavailable, "node unavailable"), http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf, err := config.NewConfig("rtc:\n  node_ip: 127.0.0.1\n  use_external_ip: false\n", true, nil, nil)
+			require.NoError(t, err)
+			conf.Room.AutoCreate = false
+			node := &livekit.Node{
+				Id: "ND_test", State: livekit.NodeState_SERVING,
+				Stats: &livekit.NodeStats{UpdatedAt: time.Now().Unix()},
+			}
+			router := &routingfakes.FakeRouter{}
+			router.GetNodeForRoomReturns(node, nil)
+			store := &servicefakes.FakeObjectStore{}
+			store.LoadRoomReturns(&livekit.Room{Name: "room-a"}, &livekit.RoomInternal{}, nil)
+			ra, err := service.NewRoomAllocator(conf, router, store)
+			require.NoError(t, err)
+
+			bus := psrpc.NewLocalMessageBus()
+			server, err := rpc.NewWHIPServer[livekit.NodeID](failingWHIPCreate{err: tc.err}, bus)
+			require.NoError(t, err)
+			t.Cleanup(server.Kill)
+			require.NoError(t, server.RegisterCreateTopic(livekit.NodeID(node.Id)))
+
+			s, err := service.NewWHIPService(conf, router, ra, rpc.ClientParams{Bus: bus}, nil, nil)
+			require.NoError(t, err)
+			mux := http.NewServeMux()
+			s.SetupRoutes(mux)
+
+			r := httptest.NewRequest(http.MethodPost, "/whip/v1", strings.NewReader("v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"))
+			r.Header.Set("Content-type", "application/sdp")
+			r = r.WithContext(service.WithGrants(r.Context(), &auth.ClaimGrants{
+				Identity: "publisher", Video: &auth.VideoGrant{RoomJoin: true, Room: "room-a"},
+			}, ""))
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, r)
+			require.Equal(t, tc.status, w.Code)
+		})
+	}
 }
 
 func TestWHIPPatchStatus(t *testing.T) {

@@ -251,10 +251,25 @@ func (r *RoomManager) deleteRoom(ctx context.Context, room *rtc.Room, roomName l
 		room.MarkCleaned(err)
 	}()
 
+	return r.deleteRoomState(ctx, roomName)
+}
+
+// deleteRoomState removes the stored room and route together with respect to
+// join-only route publication when automatic room creation is disabled.
+func (r *RoomManager) deleteRoomState(ctx context.Context, roomName livekit.RoomName) (err error) {
 	// The shared store entry goes first, and the room-to-node entry after it. While the node entry is
 	// there, a create of this name is routed to this node and waits for this teardown. If the node
 	// entry went first, or at the same time, a create could be routed to another node, find the
 	// stored room that is about to be deleted, reuse it, and lose it to this delete.
+	// A join-only gateway may be selecting a node while teardown removes
+	// the stored room. Serialize that route publication against both deletes.
+	if !r.config.Room.AutoCreate {
+		storeUnlock, lockErr := lockRoomStore(ctx, r.roomStore, roomName)
+		if lockErr != nil {
+			return lockErr
+		}
+		defer storeUnlock()
+	}
 	err = r.roomStore.DeleteRoom(ctx, roomName)
 	if routeErr := r.router.ClearRoomState(ctx, roomName); err == nil {
 		err = routeErr
@@ -276,6 +291,23 @@ func (r *RoomManager) claimRoomNode(ctx context.Context, roomName livekit.RoomNa
 		return routing.ErrRoomOnOtherNode
 	}
 	return nil
+}
+
+// A join that was routed before deletion must not recreate a routing entry
+// before the allocator's existence check. The gateway and teardown use the
+// same room-store lock for this transition.
+func (r *RoomManager) claimRoomNodeForCreate(ctx context.Context, roomName livekit.RoomName, canCreate bool) error {
+	if !canCreate && !r.config.Room.AutoCreate {
+		unlock, err := lockRoomStore(ctx, r.roomStore, roomName)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		if _, _, err = r.roomStore.LoadRoom(ctx, roomName, false); err != nil {
+			return err
+		}
+	}
+	return r.claimRoomNode(ctx, roomName)
 }
 
 func (r *RoomManager) CloseIdleRooms() {
@@ -324,7 +356,7 @@ func (r *RoomManager) Stop() {
 }
 
 func (r *RoomManager) CreateRoom(ctx context.Context, req *livekit.CreateRoomRequest) (*livekit.Room, error) {
-	room, err := r.getOrCreateRoom(ctx, req)
+	room, err := r.getOrCreateRoom(ctx, req, true)
 	if err != nil {
 		return nil, err
 	}
@@ -350,7 +382,9 @@ func (r *RoomManager) StartSession(
 	}
 
 	createRoom := pi.CreateRoom
-	room, err := r.getOrCreateRoom(ctx, createRoom)
+	// A creation grant is independent of the default auto-create setting.
+	canCreate := pi.Identity == "" || (pi.Grants != nil && pi.Grants.Video != nil && pi.Grants.Video.RoomCreate)
+	room, err := r.getOrCreateRoom(ctx, createRoom, canCreate)
 	if err != nil {
 		if pi.Identity != "" {
 			prometheus.IncrementParticipantRtcCanceled(1, false, pi.Client.GetSdk())
@@ -703,7 +737,7 @@ func (r *RoomManager) currentRoom(roomName livekit.RoomName) *rtc.Room {
 }
 
 // create the actual room object, to be used on RTC node
-func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.CreateRoomRequest) (*rtc.Room, error) {
+func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.CreateRoomRequest, canCreate bool) (*rtc.Room, error) {
 	roomName := livekit.RoomName(createRoom.Name)
 
 	waitCtx, cancel := context.WithTimeout(ctx, closingRoomWait)
@@ -717,6 +751,9 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 		if room := r.currentRoom(roomName); room != nil {
 			if room.Hold() {
 				return room, nil
+			}
+			if !canCreate && !r.config.Room.AutoCreate {
+				return nil, ErrRoomNotFound
 			}
 			select {
 			case <-room.Cleaned():
@@ -760,14 +797,14 @@ func (r *RoomManager) getOrCreateRoom(ctx context.Context, createRoom *livekit.C
 	// node entry, so the entry is gone now. Without it, a later join of this room would pick a node
 	// again, and could pick another one. This comes before the room is stored, so that a failure
 	// leaves nothing behind that a retry would take for an existing room.
-	if err := r.claimRoomNode(ctx, roomName); err != nil {
+	if err := r.claimRoomNodeForCreate(ctx, roomName, canCreate); err != nil {
 		return nil, err
 	}
 
 	// create new room, get details first
 	// createRoom is reassigned to the request with the room preset applied, so that a room
 	// composite egress from the preset, which RoomInternal has no field for, is started
-	ri, internal, createRoom, created, err := r.roomAllocator.CreateRoom(ctx, createRoom, true)
+	ri, internal, createRoom, created, err := r.roomAllocator.CreateRoom(ctx, createRoom, canCreate)
 	if err != nil {
 		return nil, err
 	}

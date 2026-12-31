@@ -219,6 +219,9 @@ func (s *WHIPService) validateCreate(w http.ResponseWriter, r *http.Request) (*c
 func (s *WHIPService) createSession(ctx context.Context, req *createRequest) (*rpc.WHIPCreateResponse, livekit.ConnectionID, int, error) {
 	for attempt := 1; ; attempt++ {
 		if err := s.roomAllocator.SelectRoomNode(ctx, req.RoomName, ""); err != nil {
+			if errors.Is(err, ErrRoomNotFound) {
+				return nil, "", http.StatusNotFound, err
+			}
 			return nil, "", http.StatusInternalServerError, err
 		}
 
@@ -248,6 +251,10 @@ func (s *WHIPService) createSession(ctx context.Context, req *createRequest) (*r
 		})
 		if err == nil {
 			return res, connID, http.StatusOK, nil
+		}
+		var pe psrpc.Error
+		if errors.As(err, &pe) && pe.Code() == psrpc.NotFound {
+			return nil, "", http.StatusNotFound, err
 		}
 		if !errors.Is(err, routing.ErrRoomClaimed) || attempt >= routing.CreateRoomNodeAttempts {
 			return nil, "", http.StatusServiceUnavailable, err
