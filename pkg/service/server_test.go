@@ -21,6 +21,8 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 
+	"github.com/livekit/mediatransportutil/pkg/rtcconfig"
+
 	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/routing/routingfakes"
 )
@@ -120,6 +122,32 @@ func TestStopDoesNotWaitForSignalingConnections(t *testing.T) {
 				t.Fatal("Stop waited for a signaling connection")
 			}
 			require.Equal(t, 1, router.DrainCallCount())
+		})
+	}
+}
+
+func TestUsesSingleUDPPort(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		numCPU int
+		update func(conf *config.Config)
+		want   bool
+	}{
+		{"single port", 4, func(conf *config.Config) {}, true},
+		{"single port, one CPU", 1, func(conf *config.Config) {}, false},
+		{"port range", 4, func(conf *config.Config) { conf.RTC.UDPPort.End = 7883 }, false},
+		{"development", 4, func(conf *config.Config) { conf.Development = true }, false},
+		{"force TCP", 4, func(conf *config.Config) { conf.RTC.ForceTCP = true }, false},
+		{"no UDP port", 4, func(conf *config.Config) { conf.RTC.UDPPort = rtcconfig.PortRange{} }, false},
+		{"ICE port range", 4, func(conf *config.Config) {
+			conf.RTC.ICEPortRangeStart, conf.RTC.ICEPortRangeEnd = 50000, 60000
+		}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			conf := &config.Config{}
+			conf.RTC.UDPPort = rtcconfig.PortRange{Start: 7882}
+			c.update(conf)
+			require.Equal(t, c.want, usesSingleUDPPort(conf, c.numCPU))
 		})
 	}
 }
