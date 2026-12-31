@@ -25,7 +25,10 @@ import (
 
 	"github.com/livekit/livekit-server/pkg/routing/routingfakes"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
+	"github.com/livekit/livekit-server/pkg/rtc/types/typesfakes"
 	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/logger/zaputil"
+	"github.com/livekit/protocol/observability/roomobs"
 )
 
 func TestUnpublishDataTrackRejectsInvalidHandle(t *testing.T) {
@@ -197,4 +200,39 @@ func TestDataTrackDemandResentOnResume(t *testing.T) {
 		updates := dataTrackDemandUpdates(resumed)
 		return len(updates) == 1 && updates[0].PubHandle == 1 && updates[0].HasSubscribers
 	}, time.Second, 10*time.Millisecond)
+}
+
+func TestDataTrackTelemetry(t *testing.T) {
+	for _, isExpectedToResume := range []bool{false, true} {
+		t.Run(fmt.Sprintf("isExpectedToResume=%t", isExpectedToResume), func(t *testing.T) {
+			p := newParticipantForTest("test")
+			p.params.EnableDataTracks = true
+			p.params.LoggerResolver = zaputil.NoOpDeferrer{}
+			_, p.params.ReporterResolver = roomobs.DeferredParticipantReporter(roomobs.NewNoopProjectReporter())
+			tl := p.GetTelemetryListener().(*typesfakes.FakeParticipantTelemetryListener)
+
+			p.HandlePublishDataTrackRequest(&livekit.PublishDataTrackRequest{PubHandle: 1, Name: "track1"})
+			p.HandlePublishDataTrackRequest(&livekit.PublishDataTrackRequest{PubHandle: 2, Name: "track2"})
+			require.Equal(t, 2, tl.OnTrackPublishedCallCount())
+			dt := p.GetPublishedDataTrack(1)
+			_, _, ti, _ := tl.OnTrackPublishedArgsForCall(0)
+			require.Equal(t, livekit.TrackType_DATA, ti.Type)
+			require.Equal(t, string(dt.ID()), ti.Sid)
+			require.Equal(t, "track1", ti.Name)
+
+			p.LeaveSession(nil)
+			require.Equal(t, 2, tl.OnTrackUnpublishedCallCount())
+			p.JoinSession(nil)
+			require.Equal(t, 4, tl.OnTrackPublishedCallCount())
+
+			// no event is sent for a data track that resumes on another node
+			p.RemovePublishedDataTrack(dt, isExpectedToResume)
+			_ = p.Close(false, types.ParticipantCloseReasonMigrationComplete, isExpectedToResume)
+			require.Equal(t, 4, tl.OnTrackUnpublishedCallCount())
+			for i := 2; i < 4; i++ {
+				_, _, _, _, shouldSendEvent := tl.OnTrackUnpublishedArgsForCall(i)
+				require.Equal(t, !isExpectedToResume, shouldSendEvent)
+			}
+		})
+	}
 }

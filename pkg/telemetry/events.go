@@ -259,9 +259,13 @@ func (t *telemetryService) TrackPublished(
 	shouldSendEvent bool,
 ) {
 	t.enqueue(func() {
-		prometheus.AddPublishedTrack(track.Type.String())
-		prometheus.AddPacketTrailerTrack(track)
-		prometheus.RecordTrackPublishSuccess(track.Type.String())
+		// webhooks and published track metrics cover audio and video only
+		isDataTrack := track.Type == livekit.TrackType_DATA
+		if !isDataTrack {
+			prometheus.AddPublishedTrack(track.Type.String())
+			prometheus.AddPacketTrailerTrack(track)
+			prometheus.RecordTrackPublishSuccess(track.Type.String())
+		}
 		if !shouldSendEvent {
 			return
 		}
@@ -270,12 +274,14 @@ func (t *telemetryService) TrackPublished(
 			Sid:      string(participantID),
 			Identity: string(identity),
 		}
-		t.NotifyEvent(ctx, &livekit.WebhookEvent{
-			Event:       webhook.EventTrackPublished,
-			Room:        room,
-			Participant: participant,
-			Track:       track,
-		})
+		if !isDataTrack {
+			t.NotifyEvent(ctx, &livekit.WebhookEvent{
+				Event:       webhook.EventTrackPublished,
+				Room:        room,
+				Participant: participant,
+				Track:       track,
+			})
+		}
 
 		ev := newTrackEvent(livekit.AnalyticsEventType_TRACK_PUBLISHED, room, participantID, track)
 		ev.Participant = participant
@@ -399,7 +405,9 @@ func (t *telemetryService) TrackUnpublished(
 	shouldSendEvent bool,
 ) {
 	t.enqueue(func() {
-		if wasPublishedLocally {
+		// webhooks and published track metrics cover audio and video only
+		isDataTrack := track.Type == livekit.TrackType_DATA
+		if wasPublishedLocally && !isDataTrack {
 			prometheus.SubPublishedTrack(track.Type.String())
 			prometheus.SubPacketTrailerTrack(track)
 		}
@@ -411,12 +419,14 @@ func (t *telemetryService) TrackUnpublished(
 			Sid:      string(participantID),
 			Identity: string(identity),
 		}
-		t.NotifyEvent(ctx, &livekit.WebhookEvent{
-			Event:       webhook.EventTrackUnpublished,
-			Room:        room,
-			Participant: participant,
-			Track:       track,
-		})
+		if !isDataTrack {
+			t.NotifyEvent(ctx, &livekit.WebhookEvent{
+				Event:       webhook.EventTrackUnpublished,
+				Room:        room,
+				Participant: participant,
+				Track:       track,
+			})
+		}
 
 		t.SendEvent(ctx, newTrackEvent(livekit.AnalyticsEventType_TRACK_UNPUBLISHED, room, participantID, track))
 	})

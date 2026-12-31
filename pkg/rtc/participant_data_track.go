@@ -166,11 +166,31 @@ func (p *ParticipantImpl) HandlePublishDataTrackRequest(req *livekit.PublishData
 		return
 	}
 
+	p.GetTelemetryListener().OnTrackPublished(p.ID(), p.Identity(), dataTrackToTrackInfo(dt), true)
+	p.reportDataTrackUnpublishedOnClose(dt)
+
 	p.sendPublishDataTrackResponse(dti)
 	dt.StartDemandUpdates()
 
 	p.setIsPublisher(true)
 	p.dirty.Store(true)
+}
+
+func (p *ParticipantImpl) reportDataTrackUnpublishedOnClose(dt *DataTrack) {
+	dt.OnClose(func(isExpectedToResume bool) {
+		p.GetTelemetryListener().OnTrackUnpublished(p.ID(), p.Identity(), dataTrackToTrackInfo(dt), true, !isExpectedToResume)
+	})
+}
+
+// dataTrackToTrackInfo describes a data track as a track, to report it to telemetry like the other tracks
+func dataTrackToTrackInfo(dt types.DataTrack) *livekit.TrackInfo {
+	dti := dt.ToProto()
+	return &livekit.TrackInfo{
+		Sid:        dti.Sid,
+		Type:       livekit.TrackType_DATA,
+		Name:       dti.Name,
+		Encryption: dti.Encryption,
+	}
 }
 
 func (p *ParticipantImpl) HandleUnpublishDataTrackRequest(req *livekit.UnpublishDataTrackRequest) {
@@ -198,7 +218,7 @@ func (p *ParticipantImpl) HandleUnpublishDataTrackRequest(req *livekit.Unpublish
 		return
 	}
 
-	p.UpDataTrackManager.RemovePublishedDataTrack(dt)
+	p.UpDataTrackManager.RemovePublishedDataTrack(dt, false)
 
 	p.sendUnpublishDataTrackResponse(dt.ToProto())
 

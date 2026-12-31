@@ -16,6 +16,7 @@ package telemetry_test
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -292,4 +293,27 @@ func Test_Stop_SendsWebhookEventsOfDrainedWebhooks(t *testing.T) {
 	_, event := analytics.SendEventArgsForCall(0)
 	require.Equal(t, livekit.AnalyticsEventType_WEBHOOK, event.Type)
 	require.Equal(t, "room_finished", event.Webhook.Event)
+}
+
+type countingNotifier struct {
+	drainingNotifier
+	queued atomic.Int32
+}
+
+func (n *countingNotifier) QueueNotify(context.Context, *livekit.WebhookEvent, ...webhook.NotifyOption) error {
+	n.queued.Add(1)
+	return nil
+}
+
+func Test_OnDataTrackPublishedAndUnpublished_NoWebhookIsSent(t *testing.T) {
+	analytics := &telemetryfakes.FakeAnalyticsService{}
+	notifier := &countingNotifier{}
+	sut := telemetry.NewTelemetryService(notifier, analytics)
+
+	track := &livekit.TrackInfo{Sid: "DTR_1", Type: livekit.TrackType_DATA}
+	sut.TrackPublished(context.Background(), &livekit.Room{}, "part1", "robot", track, true)
+	sut.TrackUnpublished(context.Background(), &livekit.Room{}, "part1", "robot", track, true, true)
+
+	require.Eventually(t, func() bool { return analytics.SendEventCallCount() == 2 }, time.Second, 10*time.Millisecond)
+	require.Zero(t, notifier.queued.Load())
 }

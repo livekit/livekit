@@ -56,7 +56,7 @@ func NewUpDataTrackManager(params UpDataTrackManagerParams) *UpDataTrackManager 
 	}
 }
 
-func (u *UpDataTrackManager) Close() {
+func (u *UpDataTrackManager) Close(isExpectedToResume bool) {
 	u.lock.Lock()
 	if u.closed {
 		u.lock.Unlock()
@@ -70,7 +70,7 @@ func (u *UpDataTrackManager) Close() {
 	u.lock.Unlock()
 
 	for _, t := range dataTracks {
-		t.Close()
+		t.Close(isExpectedToResume)
 
 		u.params.Participant.GetParticipantListener().OnDataTrackUnpublished(u.params.Participant, t)
 	}
@@ -97,7 +97,7 @@ func (u *UpDataTrackManager) AddPublishedDataTrack(dt types.DataTrack) livekit.R
 	}
 	if reason != livekit.RequestResponse_OK {
 		u.lock.Unlock()
-		dt.Close()
+		dt.Close(false)
 		return reason
 	}
 	u.dataTracks[dt.PubHandle()] = dt
@@ -116,7 +116,7 @@ func (u *UpDataTrackManager) AddPublishedDataTrack(dt types.DataTrack) livekit.R
 	return livekit.RequestResponse_OK
 }
 
-func (u *UpDataTrackManager) RemovePublishedDataTrack(dt types.DataTrack) {
+func (u *UpDataTrackManager) RemovePublishedDataTrack(dt types.DataTrack, isExpectedToResume bool) {
 	var found bool
 	pubHandle := dt.PubHandle()
 	u.lock.Lock()
@@ -127,7 +127,7 @@ func (u *UpDataTrackManager) RemovePublishedDataTrack(dt types.DataTrack) {
 	u.lock.Unlock()
 
 	if found {
-		dt.Close()
+		dt.Close(isExpectedToResume)
 
 		u.params.Participant.GetParticipantListener().OnDataTrackUnpublished(u.params.Participant, dt)
 	}

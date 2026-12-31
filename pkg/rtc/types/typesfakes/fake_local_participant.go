@@ -1166,10 +1166,11 @@ type FakeLocalParticipant struct {
 	protocolVersionReturnsOnCall map[int]struct {
 		result1 types.ProtocolVersion
 	}
-	RemovePublishedDataTrackStub        func(types.DataTrack)
+	RemovePublishedDataTrackStub        func(types.DataTrack, bool)
 	removePublishedDataTrackMutex       sync.RWMutex
 	removePublishedDataTrackArgsForCall []struct {
 		arg1 types.DataTrack
+		arg2 bool
 	}
 	RemovePublishedTrackStub        func(types.MediaTrack, bool)
 	removePublishedTrackMutex       sync.RWMutex
@@ -7848,16 +7849,17 @@ func (fake *FakeLocalParticipant) ProtocolVersionReturnsOnCall(i int, result1 ty
 	}{result1}
 }
 
-func (fake *FakeLocalParticipant) RemovePublishedDataTrack(arg1 types.DataTrack) {
+func (fake *FakeLocalParticipant) RemovePublishedDataTrack(arg1 types.DataTrack, arg2 bool) {
 	fake.removePublishedDataTrackMutex.Lock()
 	fake.removePublishedDataTrackArgsForCall = append(fake.removePublishedDataTrackArgsForCall, struct {
 		arg1 types.DataTrack
-	}{arg1})
+		arg2 bool
+	}{arg1, arg2})
 	stub := fake.RemovePublishedDataTrackStub
-	fake.recordInvocation("RemovePublishedDataTrack", []interface{}{arg1})
+	fake.recordInvocation("RemovePublishedDataTrack", []interface{}{arg1, arg2})
 	fake.removePublishedDataTrackMutex.Unlock()
 	if stub != nil {
-		fake.RemovePublishedDataTrackStub(arg1)
+		fake.RemovePublishedDataTrackStub(arg1, arg2)
 	}
 }
 
@@ -7867,17 +7869,17 @@ func (fake *FakeLocalParticipant) RemovePublishedDataTrackCallCount() int {
 	return len(fake.removePublishedDataTrackArgsForCall)
 }
 
-func (fake *FakeLocalParticipant) RemovePublishedDataTrackCalls(stub func(types.DataTrack)) {
+func (fake *FakeLocalParticipant) RemovePublishedDataTrackCalls(stub func(types.DataTrack, bool)) {
 	fake.removePublishedDataTrackMutex.Lock()
 	defer fake.removePublishedDataTrackMutex.Unlock()
 	fake.RemovePublishedDataTrackStub = stub
 }
 
-func (fake *FakeLocalParticipant) RemovePublishedDataTrackArgsForCall(i int) types.DataTrack {
+func (fake *FakeLocalParticipant) RemovePublishedDataTrackArgsForCall(i int) (types.DataTrack, bool) {
 	fake.removePublishedDataTrackMutex.RLock()
 	defer fake.removePublishedDataTrackMutex.RUnlock()
 	argsForCall := fake.removePublishedDataTrackArgsForCall[i]
-	return argsForCall.arg1
+	return argsForCall.arg1, argsForCall.arg2
 }
 
 func (fake *FakeLocalParticipant) RemovePublishedTrack(arg1 types.MediaTrack, arg2 bool) {

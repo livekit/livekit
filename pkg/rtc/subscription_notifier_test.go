@@ -126,7 +126,7 @@ func testResubscribeNotifications(t *testing.T, data bool) {
 				var reconcile, subscribe, unsubscribe, publish, unpublish, closeDownTrack func()
 				if data {
 					track := NewDataTrack(DataTrackParams{Logger: logger.GetLogger(), ParticipantID: pub.ID, ParticipantIdentity: pub.Identity()}, &livekit.DataTrackInfo{Sid: string(trackID), PubHandle: 1})
-					t.Cleanup(track.Close)
+					t.Cleanup(func() { track.Close(false) })
 					sm.params.DataTrackResolver = func(p types.LocalParticipant, id livekit.TrackID) types.DataResolverResult {
 						res := room.ResolveDataTrackForSubscriber(p, id)
 						if res.TrackChangedNotifier == changed && kind == "changed" {
