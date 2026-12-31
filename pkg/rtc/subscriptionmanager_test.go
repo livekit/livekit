@@ -236,6 +236,7 @@ func TestUnsubscribe(t *testing.T) {
 		},
 		bound: true,
 	}
+	s.outcomeRecorded.Store(true)
 	// a bunch of unfortunate manual wiring
 	res := resolver.Resolve(nil, s.trackID)
 	res.TrackChangedNotifier.AddObserver(string(sm.params.Participant.ID()), func() {})
@@ -936,10 +937,11 @@ func TestFailTrackBind(t *testing.T) {
 
 	tl := sm.params.Participant.GetTelemetryListener().(*typesfakes.FakeParticipantTelemetryListener)
 	require.Equal(t, 1, tl.OnTrackSubscribeFailedCallCount())
-	_, trackID, err, isUserError := tl.OnTrackSubscribeFailedArgsForCall(0)
+	_, trackID, err, isUserError, isResubscribe := tl.OnTrackSubscribeFailedArgsForCall(0)
 	require.Equal(t, livekit.TrackID("track"), trackID)
 	require.ErrorIs(t, err, webrtc.ErrUnsupportedCodec)
 	require.True(t, isUserError)
+	require.False(t, isResubscribe)
 	require.ErrorIs(t, subErr.Load(), webrtc.ErrUnsupportedCodec)
 	require.False(t, s.isDesired())
 
@@ -984,10 +986,120 @@ func TestSubscribeFailureAfterResubscribe(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return tl.OnTrackSubscribeFailedCallCount() == 1
 	}, subSettleTimeout, subCheckInterval, "failure of the second attempt was not recorded")
-	_, trackID, err, isUserError := tl.OnTrackSubscribeFailedArgsForCall(0)
+	_, trackID, err, isUserError, isResubscribe := tl.OnTrackSubscribeFailedArgsForCall(0)
 	require.Equal(t, livekit.TrackID("track"), trackID)
 	require.ErrorIs(t, err, ErrTrackNotBound)
 	require.False(t, isUserError)
+	require.True(t, isResubscribe)
+}
+
+func TestSubscribeRequestsHaveOneOutcome(t *testing.T) {
+	setup := func(t *testing.T, hasTrack bool) (*SubscriptionManager, *typesfakes.FakeParticipantTelemetryListener, func() types.SubscribedTrack) {
+		sm := newTestSubscriptionManager()
+		t.Cleanup(func() { sm.Close(false) })
+		sm.params.TrackResolver = newTestResolver(true, hasTrack, "pub", "pubID").Resolve
+		var last types.SubscribedTrack
+		waitForTrack := func() types.SubscribedTrack {
+			require.Eventually(t, func() bool {
+				sm.lock.RLock()
+				s := sm.subscriptions["track"]
+				sm.lock.RUnlock()
+				if s == nil {
+					return false
+				}
+				st := s.getSubscribedTrack()
+				if st == nil || st == last {
+					return false
+				}
+				last = st
+				return true
+			}, subSettleTimeout, subCheckInterval, "track was not subscribed")
+			return last
+		}
+		return sm, sm.params.Participant.GetTelemetryListener().(*typesfakes.FakeParticipantTelemetryListener), waitForTrack
+	}
+
+	t.Run("client unsubscribes before the bind and subscribes again", func(t *testing.T) {
+		sm, tl, waitForTrack := setup(t, true)
+		cancelLabels := map[string]string{"state": "cancel"}
+		cancels := promSum(t, "livekit_track_subscribe_counter", cancelLabels)
+
+		sm.SubscribeToTrack("track", false)
+		first := waitForTrack()
+		sm.UnsubscribeFromTrack("track")
+		require.Equal(t, 1, tl.OnTrackSubscribeCanceledCallCount())
+		_, canceled := tl.OnTrackSubscribeCanceledArgsForCall(0)
+		require.Equal(t, "UNSUBSCRIBED", canceled.Reason)
+		require.Equal(t, "pubID", canceled.Publisher.Sid)
+		require.True(t, canceled.WaitingForAnswer)
+		require.False(t, canceled.IsResubscribe)
+		require.Equal(t, cancels+1, promSum(t, "livekit_track_subscribe_counter", cancelLabels))
+
+		// the first track is still there when the client asks again, so the second request uses it
+		sm.SubscribeToTrack("track", false)
+		require.Eventually(t, func() bool {
+			return tl.OnTrackSubscribeRequestedCallCount() == 2
+		}, subSettleTimeout, subCheckInterval, "second request was not recorded")
+		setTestSubscribedTrackBound(t, first)
+		_, _, isResubscribe := tl.OnTrackSubscribeRequestedArgsForCall(1)
+		require.False(t, isResubscribe)
+		require.Equal(t, 1, tl.OnTrackSubscribedCallCount())
+		_, _, _, shouldSendEvent, isResubscribe := tl.OnTrackSubscribedArgsForCall(0)
+		require.True(t, shouldSendEvent)
+		require.False(t, isResubscribe)
+	})
+
+	t.Run("server subscribes again", func(t *testing.T) {
+		sm, tl, waitForTrack := setup(t, true)
+
+		// a track that closes before it is bound does not add a request
+		sm.SubscribeToTrack("track", false)
+		setTestSubscribedTrackClosed(t, waitForTrack(), false)
+		setTestSubscribedTrackBound(t, waitForTrack())
+		require.Equal(t, 1, tl.OnTrackSubscribeRequestedCallCount())
+
+		// a bound one does, and its success is sent too
+		setTestSubscribedTrackClosed(t, sm.subscriptions["track"].getSubscribedTrack(), false)
+		setTestSubscribedTrackBound(t, waitForTrack())
+		require.Equal(t, 2, tl.OnTrackSubscribeRequestedCallCount())
+		require.Equal(t, 2, tl.OnTrackSubscribedCallCount())
+		for i, resubscribe := range []bool{false, true} {
+			_, _, isResubscribe := tl.OnTrackSubscribeRequestedArgsForCall(i)
+			require.Equal(t, resubscribe, isResubscribe)
+			_, _, _, shouldSendEvent, isResubscribe := tl.OnTrackSubscribedArgsForCall(i)
+			require.True(t, shouldSendEvent)
+			require.Equal(t, resubscribe, isResubscribe)
+		}
+		require.Zero(t, tl.OnTrackSubscribeCanceledCallCount())
+	})
+
+	t.Run("participant closes before the track is found", func(t *testing.T) {
+		sm, tl, _ := setup(t, false)
+		sm.params.Participant.(*typesfakes.FakeLocalParticipant).CloseReasonReturns(types.ParticipantCloseReasonClientRequestLeave)
+
+		// neither an entry that only holds settings nor one without a recorded request is canceled
+		sm.pendingUnsubscribes.Inc()
+		sm.SubscribeToTrack("waiting", false)
+		sm.UnsubscribeFromTrack("waiting")
+		sm.pendingUnsubscribes.Dec()
+		sm.UpdateSubscribedTrackSettings("settings", &livekit.UpdateTrackSettings{Disabled: true})
+
+		sm.SubscribeToTrack("track", false)
+		require.Eventually(t, func() bool {
+			sm.lock.RLock()
+			defer sm.lock.RUnlock()
+			return sm.subscriptions["track"].getNumAttempts() > 0
+		}, subSettleTimeout, subCheckInterval, "subscribe was not tried")
+		sm.Close(false)
+
+		require.Equal(t, 1, tl.OnTrackSubscribeCanceledCallCount())
+		_, canceled := tl.OnTrackSubscribeCanceledArgsForCall(0)
+		require.Equal(t, "track", canceled.Track.Sid)
+		require.Equal(t, types.ParticipantCloseReasonClientRequestLeave.String(), canceled.Reason)
+		require.ErrorIs(t, canceled.LastError, ErrTrackNotFound)
+		require.Positive(t, canceled.FailedTries)
+		require.False(t, canceled.WaitingForAnswer)
+	})
 }
 
 func TestSubscribeAfterUserErrorStartsNewAttempt(t *testing.T) {
@@ -1022,7 +1134,7 @@ func TestSubscribeAfterUserErrorStartsNewAttempt(t *testing.T) {
 			require.Eventually(t, func() bool {
 				return tl.OnTrackSubscribeFailedCallCount() == 1
 			}, subSettleTimeout, subCheckInterval, "limit failure was not recorded")
-			_, _, err, isUserError := tl.OnTrackSubscribeFailedArgsForCall(0)
+			_, _, err, isUserError, _ := tl.OnTrackSubscribeFailedArgsForCall(0)
 			require.ErrorIs(t, err, ErrSubscriptionLimitExceeded)
 			require.True(t, isUserError)
 			require.Equal(t, 2, tl.OnTrackSubscribeRequestedCallCount())
@@ -1060,7 +1172,7 @@ func TestSubscribeAfterUserErrorStartsNewAttempt(t *testing.T) {
 			require.Eventually(t, func() bool {
 				return tl.OnTrackSubscribeFailedCallCount() == 2
 			}, subSettleTimeout, subCheckInterval, "bind failure of the new attempt was not recorded")
-			_, _, err, isUserError = tl.OnTrackSubscribeFailedArgsForCall(1)
+			_, _, err, isUserError, _ = tl.OnTrackSubscribeFailedArgsForCall(1)
 			require.ErrorIs(t, err, ErrTrackNotBound)
 			require.False(t, isUserError)
 		})

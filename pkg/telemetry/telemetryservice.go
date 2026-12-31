@@ -94,6 +94,41 @@ type DiscoveryReport struct {
 	Final bool
 }
 
+// UnfinishedPublish describes a request to publish a track that ended before its media was published.
+type UnfinishedPublish struct {
+	Track *livekit.TrackInfo
+	// the participant left before the publish could be expected to finish, otherwise the publish failed
+	Canceled bool
+	Reason   string
+	// zero for a request that is behind another pending request for the same track
+	StartedAt time.Time
+	EndedAt   time.Time
+	// zero when the publisher never connected
+	PublisherConnectedAt time.Time
+	Migrated             bool
+	// waiting for an earlier publish of the same track to close
+	Queued bool
+}
+
+// CanceledSubscribe describes a subscribe attempt that was given up before it succeeded or failed.
+type CanceledSubscribe struct {
+	// has only the track ID when the track was not found
+	Track *livekit.TrackInfo
+	// nil when the track was not found
+	Publisher *livekit.ParticipantInfo
+	Reason    string
+	StartedAt time.Time
+	EndedAt   time.Time
+	// failed tries in a row, 0 once the track was added
+	FailedTries int
+	// error of the last failed try of this attempt
+	LastError error
+	// the track was added, and the client had not answered yet
+	WaitingForAnswer bool
+	// the server started this attempt after an earlier one ended, the client did not ask again
+	IsResubscribe bool
+}
+
 //go:generate go run github.com/maxbrunsfeld/counterfeiter/v6 -generate
 
 //counterfeiter:generate . TelemetryService
@@ -122,16 +157,20 @@ type TelemetryService interface {
 	TrackPublishRequested(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, identity livekit.ParticipantIdentity, track *livekit.TrackInfo, shouldSendEvent bool)
 	// TrackPublished - a publication attempt has been successful
 	TrackPublished(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, identity livekit.ParticipantIdentity, track *livekit.TrackInfo, shouldSendEvent bool)
+	// TrackPublishUnfinished - a publication attempt has failed or was canceled
+	TrackPublishUnfinished(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, identity livekit.ParticipantIdentity, publish UnfinishedPublish)
 	// TrackUnpublished - a participant unpublished a track
 	TrackUnpublished(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, identity livekit.ParticipantIdentity, track *livekit.TrackInfo, wasPublishedLocally bool, shouldSendEvent bool)
-	// TrackSubscribeRequested - a participant requested to subscribe to a track
-	TrackSubscribeRequested(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, track *livekit.TrackInfo)
+	// TrackSubscribeRequested - a participant requested to subscribe to a track, or the server subscribes it again
+	TrackSubscribeRequested(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, track *livekit.TrackInfo, isResubscribe bool)
 	// TrackSubscribed - a participant subscribed to a track successfully
-	TrackSubscribed(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, track *livekit.TrackInfo, publisher *livekit.ParticipantInfo, shouldSendEvent bool)
+	TrackSubscribed(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, track *livekit.TrackInfo, publisher *livekit.ParticipantInfo, shouldSendEvent bool, isResubscribe bool)
 	// TrackUnsubscribed - a participant unsubscribed from a track successfully
 	TrackUnsubscribed(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, track *livekit.TrackInfo, shouldSendEvent bool)
 	// TrackSubscribeFailed - failure to subscribe to a track
-	TrackSubscribeFailed(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, trackID livekit.TrackID, err error, isUserError bool)
+	TrackSubscribeFailed(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, trackID livekit.TrackID, err error, isUserError bool, isResubscribe bool)
+	// TrackSubscribeCanceled - a subscribe attempt was given up before it succeeded or failed
+	TrackSubscribeCanceled(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, subscribe CanceledSubscribe)
 	// TrackMuted - the publisher has muted the Track
 	TrackMuted(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, track *livekit.TrackInfo)
 	// TrackUnmuted - the publisher has muted the Track
@@ -198,15 +237,19 @@ func (n NullTelemetryService) TrackPublishRequested(ctx context.Context, room *l
 }
 func (n NullTelemetryService) TrackPublished(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, identity livekit.ParticipantIdentity, track *livekit.TrackInfo, shouldSendEvent bool) {
 }
+func (n NullTelemetryService) TrackPublishUnfinished(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, identity livekit.ParticipantIdentity, publish UnfinishedPublish) {
+}
 func (n NullTelemetryService) TrackUnpublished(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, identity livekit.ParticipantIdentity, track *livekit.TrackInfo, wasPublishedLocally bool, shouldSendEvent bool) {
 }
-func (n NullTelemetryService) TrackSubscribeRequested(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, track *livekit.TrackInfo) {
+func (n NullTelemetryService) TrackSubscribeRequested(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, track *livekit.TrackInfo, isResubscribe bool) {
 }
-func (n NullTelemetryService) TrackSubscribed(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, track *livekit.TrackInfo, publisher *livekit.ParticipantInfo, shouldSendEvent bool) {
+func (n NullTelemetryService) TrackSubscribed(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, track *livekit.TrackInfo, publisher *livekit.ParticipantInfo, shouldSendEvent bool, isResubscribe bool) {
 }
 func (n NullTelemetryService) TrackUnsubscribed(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, track *livekit.TrackInfo, shouldSendEvent bool) {
 }
-func (n NullTelemetryService) TrackSubscribeFailed(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, trackID livekit.TrackID, err error, isUserError bool) {
+func (n NullTelemetryService) TrackSubscribeFailed(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, trackID livekit.TrackID, err error, isUserError bool, isResubscribe bool) {
+}
+func (n NullTelemetryService) TrackSubscribeCanceled(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, subscribe CanceledSubscribe) {
 }
 func (n NullTelemetryService) TrackMuted(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, track *livekit.TrackInfo) {
 }

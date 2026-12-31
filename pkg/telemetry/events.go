@@ -280,6 +280,9 @@ func (t *telemetryService) TrackPublished(
 	})
 }
 
+func (t *telemetryService) TrackPublishUnfinished(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, identity livekit.ParticipantIdentity, publish UnfinishedPublish) {
+}
+
 func (t *telemetryService) TrackPublishedUpdate(
 	ctx context.Context,
 	room *livekit.Room,
@@ -312,6 +315,7 @@ func (t *telemetryService) TrackSubscribeRequested(
 	room *livekit.Room,
 	participantID livekit.ParticipantID,
 	track *livekit.TrackInfo,
+	isResubscribe bool,
 ) {
 	t.enqueue(func() {
 		prometheus.RecordTrackSubscribeAttempt()
@@ -328,6 +332,7 @@ func (t *telemetryService) TrackSubscribed(
 	track *livekit.TrackInfo,
 	publisher *livekit.ParticipantInfo,
 	shouldSendEvent bool,
+	isResubscribe bool,
 ) {
 	t.enqueue(func() {
 		prometheus.RecordTrackSubscribeSuccess(track.Type.String())
@@ -349,6 +354,7 @@ func (t *telemetryService) TrackSubscribeFailed(
 	trackID livekit.TrackID,
 	err error,
 	isUserError bool,
+	isResubscribe bool,
 ) {
 	t.enqueue(func() {
 		prometheus.RecordTrackSubscribeFailure(err, isUserError)
@@ -359,6 +365,9 @@ func (t *telemetryService) TrackSubscribeFailed(
 		ev.Error = err.Error()
 		t.SendEvent(ctx, ev)
 	})
+}
+
+func (t *telemetryService) TrackSubscribeCanceled(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, subscribe CanceledSubscribe) {
 }
 
 func (t *telemetryService) TrackUnsubscribed(

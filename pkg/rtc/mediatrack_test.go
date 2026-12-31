@@ -551,6 +551,12 @@ func TestFailedMediaBindDoesNotAnnounceTrack(t *testing.T) {
 	require.Zero(t, p.params.ParticipantListener.(*typesfakes.FakeLocalParticipantListener).OnTrackPublishedCallCount())
 	require.Empty(t, p.GetPublishedTracks())
 	require.Empty(t, p.pendingPublishingTracks)
+	tl := p.GetTelemetryListener().(*typesfakes.FakeParticipantTelemetryListener)
+	require.Equal(t, 1, tl.OnTrackPublishUnfinishedCallCount())
+	_, _, publish := tl.OnTrackPublishUnfinishedArgsForCall(0)
+	require.Equal(t, sid, publish.Track.Sid)
+	require.Equal(t, "RECEIVER_NOT_BOUND", publish.Reason)
+	require.False(t, publish.StartedAt.IsZero())
 
 	// the publisher was told the track was published, so it must be told that it is removed
 	sink := p.params.Sink.(*routingfakes.FakeMessageSink)

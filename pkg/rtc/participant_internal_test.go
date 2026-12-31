@@ -2770,6 +2770,37 @@ func TestCloseRecordsUnfinishedPublishesAndSessionStart(t *testing.T) {
 	require.Equal(t, failureSamples+3, promSum(t, "livekit_pubsub_outcome_ms", sampleLabels))
 	require.Equal(t, startSamples+1, promSum(t, "livekit_session_start_time_ms", nil))
 	require.Equal(t, legacySamples+3, promSum(t, "livekit_pubsubtime_ms", legacyLabels))
+
+	// and is reported once
+	tl := p.GetTelemetryListener().(*typesfakes.FakeParticipantTelemetryListener)
+	require.Equal(t, 3, tl.OnTrackPublishUnfinishedCallCount())
+	var migrated, queued int
+	for i := range 3 {
+		_, _, publish := tl.OnTrackPublishUnfinishedArgsForCall(i)
+		require.False(t, publish.Canceled)
+		require.Equal(t, types.ParticipantCloseReasonJoinTimeout.String(), publish.Reason)
+		require.Equal(t, publish.Queued, publish.StartedAt.IsZero())
+		require.True(t, publish.PublisherConnectedAt.IsZero())
+		if publish.Migrated {
+			require.Equal(t, "TR_migrated", publish.Track.Sid)
+			migrated++
+		}
+		if publish.Queued {
+			queued++
+		}
+	}
+	require.Equal(t, 1, migrated)
+	require.Equal(t, 1, queued)
+
+	// a client that leaves cancels its publish
+	p = newParticipantForTest("close-canceled")
+	require.NotNil(t, p.addPendingTrack(&livekit.AddTrackRequest{Cid: "mic", Type: livekit.TrackType_AUDIO, Muted: true}))
+	require.NoError(t, p.Close(false, types.ParticipantCloseReasonClientRequestLeave, false))
+	tl = p.GetTelemetryListener().(*typesfakes.FakeParticipantTelemetryListener)
+	require.Equal(t, 1, tl.OnTrackPublishUnfinishedCallCount())
+	_, _, publish := tl.OnTrackPublishUnfinishedArgsForCall(0)
+	require.True(t, publish.Canceled)
+	require.True(t, publish.Track.Muted)
 }
 
 // promSum adds the values of the counters, or the sample counts of the histograms, named name

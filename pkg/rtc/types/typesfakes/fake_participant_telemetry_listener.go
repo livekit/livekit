@@ -43,6 +43,13 @@ type FakeParticipantTelemetryListener struct {
 		arg3 *livekit.TrackInfo
 		arg4 bool
 	}
+	OnTrackPublishUnfinishedStub        func(livekit.ParticipantID, livekit.ParticipantIdentity, telemetry.UnfinishedPublish)
+	onTrackPublishUnfinishedMutex       sync.RWMutex
+	onTrackPublishUnfinishedArgsForCall []struct {
+		arg1 livekit.ParticipantID
+		arg2 livekit.ParticipantIdentity
+		arg3 telemetry.UnfinishedPublish
+	}
 	OnTrackPublishedStub        func(livekit.ParticipantID, livekit.ParticipantIdentity, *livekit.TrackInfo, bool)
 	onTrackPublishedMutex       sync.RWMutex
 	onTrackPublishedArgsForCall []struct {
@@ -63,13 +70,20 @@ type FakeParticipantTelemetryListener struct {
 		arg1 telemetry.StatsKey
 		arg2 *livekit.AnalyticsStat
 	}
-	OnTrackSubscribeFailedStub        func(livekit.ParticipantID, livekit.TrackID, error, bool)
+	OnTrackSubscribeCanceledStub        func(livekit.ParticipantID, telemetry.CanceledSubscribe)
+	onTrackSubscribeCanceledMutex       sync.RWMutex
+	onTrackSubscribeCanceledArgsForCall []struct {
+		arg1 livekit.ParticipantID
+		arg2 telemetry.CanceledSubscribe
+	}
+	OnTrackSubscribeFailedStub        func(livekit.ParticipantID, livekit.TrackID, error, bool, bool)
 	onTrackSubscribeFailedMutex       sync.RWMutex
 	onTrackSubscribeFailedArgsForCall []struct {
 		arg1 livekit.ParticipantID
 		arg2 livekit.TrackID
 		arg3 error
 		arg4 bool
+		arg5 bool
 	}
 	OnTrackSubscribeRTPStatsStub        func(livekit.ParticipantID, livekit.TrackID, mime.MimeType, *livekit.RTPStats)
 	onTrackSubscribeRTPStatsMutex       sync.RWMutex
@@ -79,11 +93,12 @@ type FakeParticipantTelemetryListener struct {
 		arg3 mime.MimeType
 		arg4 *livekit.RTPStats
 	}
-	OnTrackSubscribeRequestedStub        func(livekit.ParticipantID, *livekit.TrackInfo)
+	OnTrackSubscribeRequestedStub        func(livekit.ParticipantID, *livekit.TrackInfo, bool)
 	onTrackSubscribeRequestedMutex       sync.RWMutex
 	onTrackSubscribeRequestedArgsForCall []struct {
 		arg1 livekit.ParticipantID
 		arg2 *livekit.TrackInfo
+		arg3 bool
 	}
 	OnTrackSubscribeStreamStartedStub        func(livekit.ParticipantID, *livekit.TrackInfo, time.Duration)
 	onTrackSubscribeStreamStartedMutex       sync.RWMutex
@@ -92,13 +107,14 @@ type FakeParticipantTelemetryListener struct {
 		arg2 *livekit.TrackInfo
 		arg3 time.Duration
 	}
-	OnTrackSubscribedStub        func(livekit.ParticipantID, *livekit.TrackInfo, *livekit.ParticipantInfo, bool)
+	OnTrackSubscribedStub        func(livekit.ParticipantID, *livekit.TrackInfo, *livekit.ParticipantInfo, bool, bool)
 	onTrackSubscribedMutex       sync.RWMutex
 	onTrackSubscribedArgsForCall []struct {
 		arg1 livekit.ParticipantID
 		arg2 *livekit.TrackInfo
 		arg3 *livekit.ParticipantInfo
 		arg4 bool
+		arg5 bool
 	}
 	OnTrackUnmutedStub        func(livekit.ParticipantID, *livekit.TrackInfo)
 	onTrackUnmutedMutex       sync.RWMutex
@@ -265,6 +281,40 @@ func (fake *FakeParticipantTelemetryListener) OnTrackPublishRequestedArgsForCall
 	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
 }
 
+func (fake *FakeParticipantTelemetryListener) OnTrackPublishUnfinished(arg1 livekit.ParticipantID, arg2 livekit.ParticipantIdentity, arg3 telemetry.UnfinishedPublish) {
+	fake.onTrackPublishUnfinishedMutex.Lock()
+	fake.onTrackPublishUnfinishedArgsForCall = append(fake.onTrackPublishUnfinishedArgsForCall, struct {
+		arg1 livekit.ParticipantID
+		arg2 livekit.ParticipantIdentity
+		arg3 telemetry.UnfinishedPublish
+	}{arg1, arg2, arg3})
+	stub := fake.OnTrackPublishUnfinishedStub
+	fake.recordInvocation("OnTrackPublishUnfinished", []interface{}{arg1, arg2, arg3})
+	fake.onTrackPublishUnfinishedMutex.Unlock()
+	if stub != nil {
+		fake.OnTrackPublishUnfinishedStub(arg1, arg2, arg3)
+	}
+}
+
+func (fake *FakeParticipantTelemetryListener) OnTrackPublishUnfinishedCallCount() int {
+	fake.onTrackPublishUnfinishedMutex.RLock()
+	defer fake.onTrackPublishUnfinishedMutex.RUnlock()
+	return len(fake.onTrackPublishUnfinishedArgsForCall)
+}
+
+func (fake *FakeParticipantTelemetryListener) OnTrackPublishUnfinishedCalls(stub func(livekit.ParticipantID, livekit.ParticipantIdentity, telemetry.UnfinishedPublish)) {
+	fake.onTrackPublishUnfinishedMutex.Lock()
+	defer fake.onTrackPublishUnfinishedMutex.Unlock()
+	fake.OnTrackPublishUnfinishedStub = stub
+}
+
+func (fake *FakeParticipantTelemetryListener) OnTrackPublishUnfinishedArgsForCall(i int) (livekit.ParticipantID, livekit.ParticipantIdentity, telemetry.UnfinishedPublish) {
+	fake.onTrackPublishUnfinishedMutex.RLock()
+	defer fake.onTrackPublishUnfinishedMutex.RUnlock()
+	argsForCall := fake.onTrackPublishUnfinishedArgsForCall[i]
+	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+}
+
 func (fake *FakeParticipantTelemetryListener) OnTrackPublished(arg1 livekit.ParticipantID, arg2 livekit.ParticipantIdentity, arg3 *livekit.TrackInfo, arg4 bool) {
 	fake.onTrackPublishedMutex.Lock()
 	fake.onTrackPublishedArgsForCall = append(fake.onTrackPublishedArgsForCall, struct {
@@ -366,19 +416,53 @@ func (fake *FakeParticipantTelemetryListener) OnTrackStatsArgsForCall(i int) (te
 	return argsForCall.arg1, argsForCall.arg2
 }
 
-func (fake *FakeParticipantTelemetryListener) OnTrackSubscribeFailed(arg1 livekit.ParticipantID, arg2 livekit.TrackID, arg3 error, arg4 bool) {
+func (fake *FakeParticipantTelemetryListener) OnTrackSubscribeCanceled(arg1 livekit.ParticipantID, arg2 telemetry.CanceledSubscribe) {
+	fake.onTrackSubscribeCanceledMutex.Lock()
+	fake.onTrackSubscribeCanceledArgsForCall = append(fake.onTrackSubscribeCanceledArgsForCall, struct {
+		arg1 livekit.ParticipantID
+		arg2 telemetry.CanceledSubscribe
+	}{arg1, arg2})
+	stub := fake.OnTrackSubscribeCanceledStub
+	fake.recordInvocation("OnTrackSubscribeCanceled", []interface{}{arg1, arg2})
+	fake.onTrackSubscribeCanceledMutex.Unlock()
+	if stub != nil {
+		fake.OnTrackSubscribeCanceledStub(arg1, arg2)
+	}
+}
+
+func (fake *FakeParticipantTelemetryListener) OnTrackSubscribeCanceledCallCount() int {
+	fake.onTrackSubscribeCanceledMutex.RLock()
+	defer fake.onTrackSubscribeCanceledMutex.RUnlock()
+	return len(fake.onTrackSubscribeCanceledArgsForCall)
+}
+
+func (fake *FakeParticipantTelemetryListener) OnTrackSubscribeCanceledCalls(stub func(livekit.ParticipantID, telemetry.CanceledSubscribe)) {
+	fake.onTrackSubscribeCanceledMutex.Lock()
+	defer fake.onTrackSubscribeCanceledMutex.Unlock()
+	fake.OnTrackSubscribeCanceledStub = stub
+}
+
+func (fake *FakeParticipantTelemetryListener) OnTrackSubscribeCanceledArgsForCall(i int) (livekit.ParticipantID, telemetry.CanceledSubscribe) {
+	fake.onTrackSubscribeCanceledMutex.RLock()
+	defer fake.onTrackSubscribeCanceledMutex.RUnlock()
+	argsForCall := fake.onTrackSubscribeCanceledArgsForCall[i]
+	return argsForCall.arg1, argsForCall.arg2
+}
+
+func (fake *FakeParticipantTelemetryListener) OnTrackSubscribeFailed(arg1 livekit.ParticipantID, arg2 livekit.TrackID, arg3 error, arg4 bool, arg5 bool) {
 	fake.onTrackSubscribeFailedMutex.Lock()
 	fake.onTrackSubscribeFailedArgsForCall = append(fake.onTrackSubscribeFailedArgsForCall, struct {
 		arg1 livekit.ParticipantID
 		arg2 livekit.TrackID
 		arg3 error
 		arg4 bool
-	}{arg1, arg2, arg3, arg4})
+		arg5 bool
+	}{arg1, arg2, arg3, arg4, arg5})
 	stub := fake.OnTrackSubscribeFailedStub
-	fake.recordInvocation("OnTrackSubscribeFailed", []interface{}{arg1, arg2, arg3, arg4})
+	fake.recordInvocation("OnTrackSubscribeFailed", []interface{}{arg1, arg2, arg3, arg4, arg5})
 	fake.onTrackSubscribeFailedMutex.Unlock()
 	if stub != nil {
-		fake.OnTrackSubscribeFailedStub(arg1, arg2, arg3, arg4)
+		fake.OnTrackSubscribeFailedStub(arg1, arg2, arg3, arg4, arg5)
 	}
 }
 
@@ -388,17 +472,17 @@ func (fake *FakeParticipantTelemetryListener) OnTrackSubscribeFailedCallCount() 
 	return len(fake.onTrackSubscribeFailedArgsForCall)
 }
 
-func (fake *FakeParticipantTelemetryListener) OnTrackSubscribeFailedCalls(stub func(livekit.ParticipantID, livekit.TrackID, error, bool)) {
+func (fake *FakeParticipantTelemetryListener) OnTrackSubscribeFailedCalls(stub func(livekit.ParticipantID, livekit.TrackID, error, bool, bool)) {
 	fake.onTrackSubscribeFailedMutex.Lock()
 	defer fake.onTrackSubscribeFailedMutex.Unlock()
 	fake.OnTrackSubscribeFailedStub = stub
 }
 
-func (fake *FakeParticipantTelemetryListener) OnTrackSubscribeFailedArgsForCall(i int) (livekit.ParticipantID, livekit.TrackID, error, bool) {
+func (fake *FakeParticipantTelemetryListener) OnTrackSubscribeFailedArgsForCall(i int) (livekit.ParticipantID, livekit.TrackID, error, bool, bool) {
 	fake.onTrackSubscribeFailedMutex.RLock()
 	defer fake.onTrackSubscribeFailedMutex.RUnlock()
 	argsForCall := fake.onTrackSubscribeFailedArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4, argsForCall.arg5
 }
 
 func (fake *FakeParticipantTelemetryListener) OnTrackSubscribeRTPStats(arg1 livekit.ParticipantID, arg2 livekit.TrackID, arg3 mime.MimeType, arg4 *livekit.RTPStats) {
@@ -436,17 +520,18 @@ func (fake *FakeParticipantTelemetryListener) OnTrackSubscribeRTPStatsArgsForCal
 	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
 }
 
-func (fake *FakeParticipantTelemetryListener) OnTrackSubscribeRequested(arg1 livekit.ParticipantID, arg2 *livekit.TrackInfo) {
+func (fake *FakeParticipantTelemetryListener) OnTrackSubscribeRequested(arg1 livekit.ParticipantID, arg2 *livekit.TrackInfo, arg3 bool) {
 	fake.onTrackSubscribeRequestedMutex.Lock()
 	fake.onTrackSubscribeRequestedArgsForCall = append(fake.onTrackSubscribeRequestedArgsForCall, struct {
 		arg1 livekit.ParticipantID
 		arg2 *livekit.TrackInfo
-	}{arg1, arg2})
+		arg3 bool
+	}{arg1, arg2, arg3})
 	stub := fake.OnTrackSubscribeRequestedStub
-	fake.recordInvocation("OnTrackSubscribeRequested", []interface{}{arg1, arg2})
+	fake.recordInvocation("OnTrackSubscribeRequested", []interface{}{arg1, arg2, arg3})
 	fake.onTrackSubscribeRequestedMutex.Unlock()
 	if stub != nil {
-		fake.OnTrackSubscribeRequestedStub(arg1, arg2)
+		fake.OnTrackSubscribeRequestedStub(arg1, arg2, arg3)
 	}
 }
 
@@ -456,17 +541,17 @@ func (fake *FakeParticipantTelemetryListener) OnTrackSubscribeRequestedCallCount
 	return len(fake.onTrackSubscribeRequestedArgsForCall)
 }
 
-func (fake *FakeParticipantTelemetryListener) OnTrackSubscribeRequestedCalls(stub func(livekit.ParticipantID, *livekit.TrackInfo)) {
+func (fake *FakeParticipantTelemetryListener) OnTrackSubscribeRequestedCalls(stub func(livekit.ParticipantID, *livekit.TrackInfo, bool)) {
 	fake.onTrackSubscribeRequestedMutex.Lock()
 	defer fake.onTrackSubscribeRequestedMutex.Unlock()
 	fake.OnTrackSubscribeRequestedStub = stub
 }
 
-func (fake *FakeParticipantTelemetryListener) OnTrackSubscribeRequestedArgsForCall(i int) (livekit.ParticipantID, *livekit.TrackInfo) {
+func (fake *FakeParticipantTelemetryListener) OnTrackSubscribeRequestedArgsForCall(i int) (livekit.ParticipantID, *livekit.TrackInfo, bool) {
 	fake.onTrackSubscribeRequestedMutex.RLock()
 	defer fake.onTrackSubscribeRequestedMutex.RUnlock()
 	argsForCall := fake.onTrackSubscribeRequestedArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
 }
 
 func (fake *FakeParticipantTelemetryListener) OnTrackSubscribeStreamStarted(arg1 livekit.ParticipantID, arg2 *livekit.TrackInfo, arg3 time.Duration) {
@@ -503,19 +588,20 @@ func (fake *FakeParticipantTelemetryListener) OnTrackSubscribeStreamStartedArgsF
 	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
 }
 
-func (fake *FakeParticipantTelemetryListener) OnTrackSubscribed(arg1 livekit.ParticipantID, arg2 *livekit.TrackInfo, arg3 *livekit.ParticipantInfo, arg4 bool) {
+func (fake *FakeParticipantTelemetryListener) OnTrackSubscribed(arg1 livekit.ParticipantID, arg2 *livekit.TrackInfo, arg3 *livekit.ParticipantInfo, arg4 bool, arg5 bool) {
 	fake.onTrackSubscribedMutex.Lock()
 	fake.onTrackSubscribedArgsForCall = append(fake.onTrackSubscribedArgsForCall, struct {
 		arg1 livekit.ParticipantID
 		arg2 *livekit.TrackInfo
 		arg3 *livekit.ParticipantInfo
 		arg4 bool
-	}{arg1, arg2, arg3, arg4})
+		arg5 bool
+	}{arg1, arg2, arg3, arg4, arg5})
 	stub := fake.OnTrackSubscribedStub
-	fake.recordInvocation("OnTrackSubscribed", []interface{}{arg1, arg2, arg3, arg4})
+	fake.recordInvocation("OnTrackSubscribed", []interface{}{arg1, arg2, arg3, arg4, arg5})
 	fake.onTrackSubscribedMutex.Unlock()
 	if stub != nil {
-		fake.OnTrackSubscribedStub(arg1, arg2, arg3, arg4)
+		fake.OnTrackSubscribedStub(arg1, arg2, arg3, arg4, arg5)
 	}
 }
 
@@ -525,17 +611,17 @@ func (fake *FakeParticipantTelemetryListener) OnTrackSubscribedCallCount() int {
 	return len(fake.onTrackSubscribedArgsForCall)
 }
 
-func (fake *FakeParticipantTelemetryListener) OnTrackSubscribedCalls(stub func(livekit.ParticipantID, *livekit.TrackInfo, *livekit.ParticipantInfo, bool)) {
+func (fake *FakeParticipantTelemetryListener) OnTrackSubscribedCalls(stub func(livekit.ParticipantID, *livekit.TrackInfo, *livekit.ParticipantInfo, bool, bool)) {
 	fake.onTrackSubscribedMutex.Lock()
 	defer fake.onTrackSubscribedMutex.Unlock()
 	fake.OnTrackSubscribedStub = stub
 }
 
-func (fake *FakeParticipantTelemetryListener) OnTrackSubscribedArgsForCall(i int) (livekit.ParticipantID, *livekit.TrackInfo, *livekit.ParticipantInfo, bool) {
+func (fake *FakeParticipantTelemetryListener) OnTrackSubscribedArgsForCall(i int) (livekit.ParticipantID, *livekit.TrackInfo, *livekit.ParticipantInfo, bool, bool) {
 	fake.onTrackSubscribedMutex.RLock()
 	defer fake.onTrackSubscribedMutex.RUnlock()
 	argsForCall := fake.onTrackSubscribedArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4, argsForCall.arg5
 }
 
 func (fake *FakeParticipantTelemetryListener) OnTrackUnmuted(arg1 livekit.ParticipantID, arg2 *livekit.TrackInfo) {
