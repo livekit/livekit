@@ -333,6 +333,7 @@ func (m *SubscriptionManager) FailTrackBind(trackID livekit.TrackID, err error) 
 }
 
 func (m *SubscriptionManager) recordSubscribeRequested(s *mediaTrackSubscription) {
+	s.requestedAt.Store(s.subscribeAt.Load())
 	s.numFailedTries.Store(0)
 	s.lastError.Store(nil)
 	s.numRequests.Inc()
@@ -362,7 +363,7 @@ func (m *SubscriptionManager) maybeRecordCancel(s *mediaTrackSubscription, reaso
 		Track:         &livekit.TrackInfo{Sid: string(s.trackID)},
 		Publisher:     s.getPublisherInfo(),
 		Reason:        reason,
-		StartedAt:     *s.subscribeAt.Load(),
+		StartedAt:     *s.requestedAt.Load(),
 		EndedAt:       time.Now(),
 		FailedTries:   int(s.numFailedTries.Load()),
 		LastError:     s.lastError.Load(),
@@ -936,11 +937,10 @@ func (m *SubscriptionManager) subscribe(sub *mediaTrackSubscription) error {
 		return ErrTrackNotFound
 	}
 	sub.trySetKind(track.Kind())
+	sub.setPublisher(res.PublisherIdentity, res.PublisherID)
 	if !m.hasCapacityForSubscription(track.Kind()) {
 		return ErrSubscriptionLimitExceeded
 	}
-
-	sub.setPublisher(res.PublisherIdentity, res.PublisherID)
 
 	permChanged := sub.setHasPermission(res.HasPermission)
 	if permChanged {
@@ -1450,6 +1450,8 @@ type trackSubscription struct {
 	numAttempts atomic.Int32
 	// number of subscribe requests recorded since the client asked for the track
 	numRequests atomic.Int32
+	// start of the current request, subscribeAt moves when permission is granted
+	requestedAt atomic.Pointer[time.Time]
 	// failed tries of the current request and the last error, numAttempts restarts when a try works
 	numFailedTries atomic.Int32
 	lastError      atomic.Error

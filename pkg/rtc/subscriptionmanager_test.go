@@ -1032,6 +1032,7 @@ func TestSubscribeRequestsHaveOneOutcome(t *testing.T) {
 		require.Eventually(t, func() bool {
 			return sm.subscriptions["track"].getNumAttempts() > 0
 		}, subSettleTimeout, subCheckInterval, "subscribe was not tried")
+		foundAt := time.Now()
 		resolver.SetPause(false)
 		first := waitForTrack()
 		sm.UnsubscribeFromTrack("track")
@@ -1039,6 +1040,7 @@ func TestSubscribeRequestsHaveOneOutcome(t *testing.T) {
 		_, canceled := tl.OnTrackSubscribeCanceledArgsForCall(0)
 		require.Equal(t, "UNSUBSCRIBED", canceled.Reason)
 		require.Equal(t, "pubID", canceled.Publisher.Sid)
+		require.True(t, canceled.StartedAt.Before(foundAt), "the wait for the track is part of the request")
 		require.True(t, canceled.WaitingForAnswer)
 		require.Positive(t, canceled.FailedTries)
 		require.ErrorIs(t, canceled.LastError, ErrTrackNotFound)
@@ -1081,6 +1083,26 @@ func TestSubscribeRequestsHaveOneOutcome(t *testing.T) {
 			require.Equal(t, resubscribe, isResubscribe)
 		}
 		require.Zero(t, tl.OnTrackSubscribeCanceledCallCount())
+	})
+
+	t.Run("client unsubscribes while at the subscription limit", func(t *testing.T) {
+		sm, tl, _ := setup(t, true)
+		sm.params.SubscriptionLimitAudio, sm.params.SubscriptionLimitVideo = 1, 1
+		sm.subscribedAudioCount.Store(1)
+		sm.subscribedVideoCount.Store(1)
+
+		sm.SubscribeToTrack("track", false)
+		s := sm.subscriptions["track"]
+		require.Eventually(t, func() bool {
+			return s.lastError.Load() != nil
+		}, subSettleTimeout, subCheckInterval, "subscribe was not tried")
+		sm.UnsubscribeFromTrack("track")
+
+		require.Equal(t, 1, tl.OnTrackSubscribeCanceledCallCount())
+		_, canceled := tl.OnTrackSubscribeCanceledArgsForCall(0)
+		require.ErrorIs(t, canceled.LastError, ErrSubscriptionLimitExceeded)
+		require.NotNil(t, canceled.Publisher)
+		require.Equal(t, "pubID", canceled.Publisher.Sid)
 	})
 
 	t.Run("participant closes before the track is found", func(t *testing.T) {
