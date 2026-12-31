@@ -519,6 +519,34 @@ func (r *Room) Join(
 		r.onParticipantChanged(participant)
 	}
 
+	joinResponse := r.createJoinResponseLocked(participant, iceServers)
+	if err := participant.SendJoinResponse(joinResponse); err != nil {
+		delete(r.participants, participant.Identity())
+		delete(r.participantOpts, participant.Identity())
+		delete(r.participantRequestSources, participant.Identity())
+		if len(r.participants) == 0 && r.LastLeftAt() == 0 {
+			r.joinedAt.Store(0)
+		}
+		if participant.IsRecorder() {
+			activeRecording := false
+			for _, op := range r.participants {
+				if op.IsRecorder() {
+					activeRecording = true
+					break
+				}
+			}
+			if r.protoRoom.ActiveRecording != activeRecording {
+				r.protoRoom.ActiveRecording = activeRecording
+				r.protoProxy.MarkDirty(true)
+			}
+		}
+		if r.onParticipantChanged != nil {
+			r.onParticipantChanged(participant)
+		}
+		prometheus.RecordServiceOperationError("participant_join", "send_response")
+		return err
+	}
+
 	joinTimer := time.AfterFunc(time.Minute, func() {
 		if !participant.Verify() {
 			r.RemoveParticipant(participant.Identity(), participant.ID(), types.ParticipantCloseReasonJoinTimeout)
@@ -526,12 +554,6 @@ func (r *Room) Join(
 	})
 
 	participant.AddOnClose(types.ParticipantCloseKeyJoinTimer, func(types.LocalParticipant) { joinTimer.Stop() })
-
-	joinResponse := r.createJoinResponseLocked(participant, iceServers)
-	if err := participant.SendJoinResponse(joinResponse); err != nil {
-		prometheus.RecordServiceOperationError("participant_join", "send_response")
-		return err
-	}
 
 	participant.SetMigrateState(types.MigrateStateComplete)
 

@@ -16,6 +16,7 @@ package rtc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"runtime"
@@ -174,6 +175,26 @@ func TestRoomJoin(t *testing.T) {
 
 		err := rm.Join(p, nil, nil, iceServersForRoom)
 		require.Equal(t, ErrMaxParticipantsExceeded, err)
+	})
+
+	t.Run("rolls back participant state when SendJoinResponse fails", func(t *testing.T) {
+		rm := newRoomWithParticipants(t, testRoomOpts{num: 0})
+		p := NewMockParticipant("failing", types.CurrentProtocol, false, false, rm.LocalParticipantListener())
+		p.IsRecorderReturns(true)
+		p.SendJoinResponseReturns(errors.New("signal write failed"))
+
+		err := rm.Join(p, nil, &ParticipantOptions{AutoSubscribe: true}, iceServersForRoom)
+		require.Error(t, err)
+		require.Nil(t, rm.GetParticipant("failing"))
+		require.Empty(t, rm.GetParticipants())
+		require.False(t, rm.ToProto().ActiveRecording)
+		require.Zero(t, rm.FirstJoinedAt())
+		require.Zero(t, p.AddOnCloseCallCount())
+
+		// subsequent join with the same identity succeeds without ErrAlreadyJoined
+		pRetry := NewMockParticipant("failing", types.CurrentProtocol, false, false, rm.LocalParticipantListener())
+		require.NoError(t, rm.Join(pRetry, nil, &ParticipantOptions{AutoSubscribe: true}, iceServersForRoom))
+		require.Equal(t, pRetry, rm.GetParticipant("failing"))
 	})
 }
 
