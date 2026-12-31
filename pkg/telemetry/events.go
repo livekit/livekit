@@ -182,6 +182,9 @@ func (t *telemetryService) ParticipantResumed(
 	})
 }
 
+func (t *telemetryService) ConnectionInterrupted(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, interruption ConnectionInterruption) {
+}
+
 func (t *telemetryService) ParticipantLeft(ctx context.Context,
 	room *livekit.Room,
 	participant *livekit.ParticipantInfo,

@@ -782,6 +782,7 @@ func (*NullLocalParticipantListener) OnLeave(LocalParticipant, ParticipantCloseR
 
 //counterfeiter:generate . ParticipantTelemetryListener
 type ParticipantTelemetryListener interface {
+	OnConnectionInterrupted(pID livekit.ParticipantID, interruption telemetry.ConnectionInterruption)
 	OnTrackPublishRequested(pID livekit.ParticipantID, identity livekit.ParticipantIdentity, ti *livekit.TrackInfo, shouldSendEvent bool)
 	OnTrackPublished(pID livekit.ParticipantID, identity livekit.ParticipantIdentity, ti *livekit.TrackInfo, shouldSendEvent bool)
 	OnTrackPublishUnfinished(pID livekit.ParticipantID, identity livekit.ParticipantIdentity, publish telemetry.UnfinishedPublish)
@@ -806,6 +807,8 @@ var _ ParticipantTelemetryListener = (*NullParticipantTelemetryListener)(nil)
 
 type NullParticipantTelemetryListener struct{}
 
+func (NullParticipantTelemetryListener) OnConnectionInterrupted(pID livekit.ParticipantID, interruption telemetry.ConnectionInterruption) {
+}
 func (NullParticipantTelemetryListener) OnTrackPublishRequested(pID livekit.ParticipantID, identity livekit.ParticipantIdentity, ti *livekit.TrackInfo, shouldSendEvent bool) {
 }
 func (NullParticipantTelemetryListener) OnTrackPublished(pID livekit.ParticipantID, identity livekit.ParticipantIdentity, ti *livekit.TrackInfo, shouldSendEvent bool) {

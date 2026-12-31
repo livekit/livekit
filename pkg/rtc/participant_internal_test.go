@@ -3050,3 +3050,36 @@ func TestStreamStateChangeSignalledFromSendingTransport(t *testing.T) {
 		})
 	}
 }
+
+func TestCloseReportsConnectionInterruption(t *testing.T) {
+	for _, tc := range []struct {
+		reason   types.ParticipantCloseReason
+		migrated bool
+	}{
+		{types.ParticipantCloseReasonPeerConnectionDisconnected, false},
+		{types.ParticipantCloseReasonMigrationComplete, true},
+	} {
+		t.Run(tc.reason.String(), func(t *testing.T) {
+			p := newParticipantForTest("test")
+			tl := p.GetTelemetryListener().(*typesfakes.FakeParticipantTelemetryListener)
+
+			// the subscriber never connected, so it is not reported
+			lastReceivedAt := time.Now().Add(-10 * time.Second)
+			p.TransportManager.publisher.interruption.LastReceivedAt = lastReceivedAt
+			p.ICERestart(nil)
+			require.NoError(t, p.Close(false, tc.reason, tc.migrated))
+
+			require.Eventually(t, func() bool {
+				return tl.OnConnectionInterruptedCallCount() == 1
+			}, 5*time.Second, 10*time.Millisecond)
+			pID, interruption := tl.OnConnectionInterruptedArgsForCall(0)
+			require.Equal(t, p.ID(), pID)
+			require.Equal(t, livekit.SignalTarget_PUBLISHER, interruption.Transport)
+			require.Equal(t, lastReceivedAt, interruption.LastReceivedAt)
+			require.True(t, interruption.ResumedAt.After(lastReceivedAt))
+			require.True(t, interruption.ConnectedAt.IsZero())
+			require.Equal(t, tc.reason.String(), interruption.CloseReason)
+			require.Equal(t, tc.migrated, interruption.Migrated)
+		})
+	}
+}

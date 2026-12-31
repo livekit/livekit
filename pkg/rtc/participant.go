@@ -1792,6 +1792,13 @@ func (p *ParticipantImpl) Close(sendLeave bool, reason types.ParticipantCloseRea
 	// Close peer connections without blocking participant Close. If peer connections are gathering candidates
 	// Close will block.
 	go func() {
+		isMigrated := reason == types.ParticipantCloseReasonMigrationComplete
+		for _, interruption := range p.TransportManager.TakeUnrecoveredInterruptions(isMigrated) {
+			interruption.CloseReason = reason.String()
+			interruption.Migrated = isMigrated
+			p.GetTelemetryListener().OnConnectionInterrupted(p.ID(), interruption)
+		}
+
 		p.SubscriptionManager.Close(isExpectedToResume)
 		p.TransportManager.Close()
 
@@ -2215,6 +2222,10 @@ type AnyTransportHandler struct {
 
 func (h AnyTransportHandler) OnFailed(_isShortLived bool, _ici *types.ICEConnectionInfo) {
 	h.p.onAnyTransportFailed()
+}
+
+func (h AnyTransportHandler) OnRecovered(interruption telemetry.ConnectionInterruption) {
+	h.p.GetTelemetryListener().OnConnectionInterrupted(h.p.ID(), interruption)
 }
 
 func (h AnyTransportHandler) OnNegotiationFailed() {

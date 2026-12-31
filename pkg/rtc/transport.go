@@ -57,6 +57,7 @@ import (
 	pd "github.com/livekit/livekit-server/pkg/sfu/rtpextension/playoutdelay"
 	"github.com/livekit/livekit-server/pkg/sfu/streamallocator"
 	sfuutils "github.com/livekit/livekit-server/pkg/sfu/utils"
+	"github.com/livekit/livekit-server/pkg/telemetry"
 	"github.com/livekit/livekit-server/pkg/telemetry/prometheus"
 	"github.com/livekit/livekit-server/pkg/utils"
 	lkinterceptor "github.com/livekit/mediatransportutil/pkg/interceptor"
@@ -241,6 +242,8 @@ type PCTransport struct {
 	iceFirstConnectedAt            time.Time
 	peerConnectionFirstConnectedAt time.Time
 	peerConnectionLastconnectedAt  time.Time
+	interruption                   telemetry.ConnectionInterruption
+	isInterrupted                  bool
 	tcpICETimer                    *time.Timer
 	connectAfterICETimer           *time.Timer // timer to wait for pc to connect after ice connected
 	resetShortConnOnICERestart     atomic.Bool
@@ -949,11 +952,65 @@ func (t *PCTransport) onICEConnectionStateChange(state webrtc.ICEConnectionState
 	t.params.Logger.Debugw("ice connection state change", "state", state.String())
 	switch state {
 	case webrtc.ICEConnectionStateConnected:
-		t.setICEConnectedAt(time.Now())
+		now := time.Now()
+		t.setICEConnectedAt(now)
+		if interruption, ok := t.takeInterruption(); ok {
+			interruption.ConnectedAt = now
+			t.params.Handler.OnRecovered(interruption)
+		}
+
+	case webrtc.ICEConnectionStateDisconnected:
+		t.markInterruption(time.Time{})
 
 	case webrtc.ICEConnectionStateChecking:
 		t.setICEStartedAt(time.Now())
 	}
+}
+
+// markInterruption keeps the time of the last packet, which an ICE restart, failure or shutdown clears.
+func (t *PCTransport) markInterruption(resumedAt time.Time) {
+	stats, ok := t.iceTransport.GetSelectedCandidatePairStats()
+
+	t.lock.Lock()
+	defer t.lock.Unlock()
+
+	if ok {
+		t.interruption.ResumedAt = time.Time{}
+		// a pair that received nothing leaves the time from the pair before it
+		if stats.PacketsReceived != 0 {
+			t.interruption.LastReceivedAt = stats.LastPacketReceivedTimestamp.Time()
+		}
+	}
+	if t.interruption.ResumedAt.IsZero() {
+		t.interruption.ResumedAt = resumedAt
+	}
+	t.isInterrupted = true
+}
+
+func (t *PCTransport) takeInterruption() (telemetry.ConnectionInterruption, bool) {
+	t.lock.Lock()
+	defer t.lock.Unlock()
+
+	interruption := t.interruption
+	interruption.Transport = t.params.Transport
+	// nothing was received before the first connection, so that is not an interruption
+	ok := t.isInterrupted && !interruption.LastReceivedAt.IsZero()
+
+	t.interruption = telemetry.ConnectionInterruption{LastReceivedAt: interruption.LastReceivedAt}
+	t.isInterrupted = false
+	return interruption, ok
+}
+
+// takeUnrecoveredInterruption is for a participant that is closing.
+func (t *PCTransport) takeUnrecoveredInterruption(isMigrated bool) (telemetry.ConnectionInterruption, bool) {
+	if isMigrated {
+		// ICE can still be connected here when the client has moved
+		t.markInterruption(time.Time{})
+	} else if t.pc.ICEConnectionState() == webrtc.ICEConnectionStateConnected {
+		// a resume does not always restart ICE
+		return telemetry.ConnectionInterruption{}, false
+	}
+	return t.takeInterruption()
 }
 
 func (t *PCTransport) onPeerConnectionStateChange(state webrtc.PeerConnectionState) {
@@ -2244,6 +2301,7 @@ func (t *PCTransport) ICERestart() error {
 }
 
 func (t *PCTransport) ShutdownICE() {
+	t.markInterruption(time.Time{})
 	t.iceShutdown.Store(true)
 	t.postEvent(event{
 		signal: signalShutdownICE,
