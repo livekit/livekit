@@ -308,6 +308,13 @@ func TestReportJoinAttempt(t *testing.T) {
 		})
 	}
 
+	t.Run("room name from the token when validation fails early", func(t *testing.T) {
+		attempts := connect(t, "&join_request=!", "room", nil, nil)
+		require.Len(t, attempts, 1)
+		require.Equal(t, telemetry.JoinResultValidationFailed, attempts[0].Result)
+		require.Equal(t, livekit.RoomName("room"), attempts[0].RoomName)
+	})
+
 	t.Run("discoveries are reported", func(t *testing.T) {
 		connect(t, "", "room", joinResponse, nil)
 		require.Len(t, discoveryReports, 1)
