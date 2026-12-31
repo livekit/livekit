@@ -110,3 +110,22 @@ func TestAgentDispatchThreadID(t *testing.T) {
 		require.Equal(t, threadID, client.requestFor("back-office").ThreadId)
 	})
 }
+
+func TestJobTerminateReasonForCloseReason(t *testing.T) {
+	for _, reason := range []types.ParticipantCloseReason{
+		types.ParticipantCloseReasonClientRequestLeave,
+		types.ParticipantCloseReasonServiceRequestDeleteRoom,
+		types.ParticipantCloseReasonRoomClosed,
+	} {
+		require.Equal(t, rpc.JobTerminateReason_TERMINATION_REQUESTED, jobTerminateReasonForCloseReason(reason), reason.String())
+	}
+	for _, reason := range []types.ParticipantCloseReason{
+		types.ParticipantCloseReasonNone,
+		types.ParticipantCloseReasonAgentError,
+		types.ParticipantCloseReasonPeerConnectionDisconnected,
+		types.ParticipantCloseReasonServiceRequestRemoveParticipant,
+		types.ParticipantCloseReasonStale,
+	} {
+		require.Equal(t, rpc.JobTerminateReason_AGENT_LEFT_ROOM, jobTerminateReasonForCloseReason(reason), reason.String())
+	}
+}

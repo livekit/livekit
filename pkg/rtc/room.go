@@ -1411,6 +1411,24 @@ func (r *Room) onLeave(p types.LocalParticipant, reason types.ParticipantCloseRe
 	r.RemoveParticipant(p.Identity(), p.ID(), reason)
 }
 
+// jobTerminateReasonForCloseReason maps a participant close reason to the
+// reason its agent job is terminated with. A clean leave (the agent asked to
+// leave, the room was deleted, or the room closed) is a requested
+// termination, so the job is recorded as successful; the SDKs disconnect
+// before reporting their final status, so this termination is what decides
+// the recorded status. Any other close (for example an agent error or a
+// dropped connection) means the worker left unexpectedly and the job fails.
+func jobTerminateReasonForCloseReason(reason types.ParticipantCloseReason) rpc.JobTerminateReason {
+	switch reason {
+	case types.ParticipantCloseReasonClientRequestLeave,
+		types.ParticipantCloseReasonServiceRequestDeleteRoom,
+		types.ParticipantCloseReasonRoomClosed:
+		return rpc.JobTerminateReason_TERMINATION_REQUESTED
+	default:
+		return rpc.JobTerminateReason_AGENT_LEFT_ROOM
+	}
+}
+
 func (r *Room) RemoveParticipant(
 	identity livekit.ParticipantIdentity,
 	pID livekit.ParticipantID,
@@ -1495,7 +1513,7 @@ func (r *Room) RemoveParticipant(
 		agentJob.participantLeft()
 
 		go func() {
-			_, err := r.agentClient.TerminateJob(context.Background(), agentJob.Id, rpc.JobTerminateReason_AGENT_LEFT_ROOM)
+			_, err := r.agentClient.TerminateJob(context.Background(), agentJob.Id, jobTerminateReasonForCloseReason(reason))
 			if err != nil {
 				r.logger.Infow("failed sending TerminateJob RPC", "error", err, "jobID", agentJob.Id, "participant", identity)
 			}
