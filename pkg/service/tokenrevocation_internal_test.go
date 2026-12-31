@@ -27,6 +27,7 @@ import (
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/rpc"
 	"github.com/livekit/protocol/rpc/rpcfakes"
+	"github.com/livekit/psrpc"
 
 	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/routing/routingfakes"
@@ -294,6 +295,16 @@ func TestRoomServiceRemoveParticipantTokenRevocation(t *testing.T) {
 
 		_, err := tt.svc.RemoveParticipant(ctx, req("alice", 0))
 		require.Error(t, err)
+		require.Empty(t, tt.revocations.calls)
+	})
+
+	t.Run("unanswered removal does not revoke", func(t *testing.T) {
+		tt := newRevocationRoomServiceTest(t, 0, true)
+		tt.addParticipant(t, "alice")
+		tt.participantClient.RemoveParticipantReturns(nil, psrpc.ErrNoResponse)
+
+		_, err := tt.svc.RemoveParticipant(ctx, req("alice", time.Now().Unix()))
+		require.ErrorIs(t, err, ErrParticipantNotFound)
 		require.Empty(t, tt.revocations.calls)
 	})
 
