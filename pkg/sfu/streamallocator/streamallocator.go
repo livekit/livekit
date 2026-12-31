@@ -252,7 +252,9 @@ type StreamAllocator struct {
 
 	lastRTTTime time.Time
 
-	pingGeneration atomic.Uint32
+	pingMu     sync.Mutex
+	pingStopCh chan struct{}
+	pingWG     sync.WaitGroup
 
 	isStopped atomic.Bool
 }
@@ -286,7 +288,7 @@ func NewStreamAllocator(params StreamAllocatorParams, enabled bool, allowPause b
 
 func (s *StreamAllocator) Start() {
 	s.eventsQueue.Start()
-	go s.ping(s.pingGeneration.Inc(), cPingLong)
+	s.startPing(cPingLong)
 }
 
 func (s *StreamAllocator) Stop() {
@@ -294,10 +296,40 @@ func (s *StreamAllocator) Stop() {
 		return
 	}
 
+	s.stopPing()
+	s.pingWG.Wait()
+
 	// wait for eventsQueue to be done
 	<-s.eventsQueue.Stop()
 
 	s.maybeStopProbe()
+}
+
+func (s *StreamAllocator) startPing(interval time.Duration) {
+	s.pingMu.Lock()
+	if s.pingStopCh != nil {
+		close(s.pingStopCh)
+		s.pingStopCh = nil
+	}
+	if s.isStopped.Load() {
+		s.pingMu.Unlock()
+		return
+	}
+	stopCh := make(chan struct{})
+	s.pingStopCh = stopCh
+	s.pingWG.Add(1)
+	s.pingMu.Unlock()
+
+	go s.ping(stopCh, interval)
+}
+
+func (s *StreamAllocator) stopPing() {
+	s.pingMu.Lock()
+	if s.pingStopCh != nil {
+		close(s.pingStopCh)
+		s.pingStopCh = nil
+	}
+	s.pingMu.Unlock()
 }
 
 func (s *StreamAllocator) OnStreamStateChange(f func(update *StreamStateUpdate) error) {
@@ -624,19 +656,25 @@ func (s *StreamAllocator) maybePostEventAllocateTrack(downTrack *sfu.DownTrack) 
 	}
 }
 
-func (s *StreamAllocator) ping(pingGeneration uint32, interval time.Duration) {
+func (s *StreamAllocator) ping(stopCh <-chan struct{}, interval time.Duration) {
+	defer s.pingWG.Done()
+
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
-		<-ticker.C
-		if s.isStopped.Load() || (pingGeneration != s.pingGeneration.Load()) {
+		select {
+		case <-stopCh:
 			return
-		}
+		case <-ticker.C:
+			if s.isStopped.Load() {
+				return
+			}
 
-		s.postEvent(Event{
-			signal: streamAllocatorSignalPeriodicPing,
-		})
+			s.postEvent(Event{
+				signal: streamAllocatorSignalPeriodicPing,
+			})
+		}
 	}
 }
 
@@ -911,9 +949,9 @@ func (s *StreamAllocator) setState(state streamAllocatorState) {
 		s.params.BWE.Reset()
 
 		s.activeProbeClusterId = ccutils.ProbeClusterIdInvalid
-		go s.ping(s.pingGeneration.Inc(), cPingLong)
+		s.startPing(cPingLong)
 	} else {
-		go s.ping(s.pingGeneration.Inc(), cPingShort)
+		s.startPing(cPingShort)
 	}
 }
 
