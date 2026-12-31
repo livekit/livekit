@@ -53,6 +53,21 @@ var (
 
 const AgentNameAttributeKey = "lk.agent_name"
 
+// JobStatusAttributeKey is set on the SIP participants of a room in which a job had
+// to wait for a worker, see the JobStatus values.
+const JobStatusAttributeKey = "lk.agent.job_status"
+
+const (
+	// JobStatusWaiting means that a job of the room waits for a worker.
+	JobStatusWaiting = "waiting"
+	// JobStatusAssigned means that no job of the room waits anymore, and that a
+	// worker took one of those that waited.
+	JobStatusAssigned = "assigned"
+	// JobStatusFailed means that no job of the room waits anymore, and that no
+	// worker took any of those that waited.
+	JobStatusFailed = "failed"
+)
+
 // JobAttemptAttributeKey names the job attempt an agent's token was issued for,
 // so the room can turn away the agent of an attempt it has already ended. See
 // FormatJobAttempt.
@@ -463,7 +478,7 @@ func (w *Worker) AttachJob(job *livekit.Job) *livekit.JobState {
 	return proto.CloneOf(job.State)
 }
 
-func (w *Worker) AssignJob(ctx context.Context, job *livekit.Job, hook AssignmentHook) (*livekit.JobState, error) {
+func (w *Worker) AssignJob(ctx context.Context, job *livekit.Job, hook AssignmentHook, asked func()) (*livekit.JobState, error) {
 	if job.GetRoom() == nil {
 		return nil, ErrInvalidJob
 	}
@@ -503,7 +518,11 @@ func (w *Worker) AssignJob(ctx context.Context, job *livekit.Job, hook Assignmen
 	if _, err := w.conn.WriteServerMessage(&livekit.ServerMessage{Message: &livekit.ServerMessage_Availability{
 		Availability: &livekit.AvailabilityRequest{Job: job},
 	}}); err != nil {
-		return nil, err
+		// the worker did not get the job, so another one can be asked
+		return nil, fmt.Errorf("%w: %w", ErrWorkerClosed, err)
+	}
+	if asked != nil {
+		asked()
 	}
 
 	timeout := time.NewTimer(AssignJobTimeout)
@@ -553,7 +572,11 @@ func (w *Worker) AssignJob(ctx context.Context, job *livekit.Job, hook Assignmen
 			_, err := w.conn.WriteServerMessage(&livekit.ServerMessage{
 				Message: &livekit.ServerMessage_Assignment{Assignment: a},
 			})
-			return err
+			if err != nil {
+				// the worker did not get the job, so another one can be asked
+				return fmt.Errorf("%w: %w", ErrWorkerClosed, err)
+			}
+			return nil
 		}
 		if hook != nil {
 			send = hook(send)
@@ -732,7 +755,7 @@ func (w *Worker) HandleSimulateJob(simulate *livekit.SimulateJobRequest) error {
 
 	go func() {
 		defer func() { w.mu.Lock(); w.simulating = false; w.mu.Unlock() }()
-		_, err := w.AssignJob(w.ctx, job, nil)
+		_, err := w.AssignJob(w.ctx, job, nil, nil)
 		if err != nil {
 			w.logger.Errorw("unable to simulate job", err, "jobID", job.Id)
 		}
@@ -758,6 +781,9 @@ func (w *Worker) HandleUpdateWorker(update *livekit.UpdateWorkerStatus) error {
 		w.Logger().Debugw("worker status changed", "status", w.status)
 	}
 	w.load = update.GetLoad()
+	if !(w.load >= 0) { // also if it is NaN
+		w.load = 0 // then only the status tells if the worker has a place
+	}
 	w.draining = update.GetDraining()
 
 	return nil

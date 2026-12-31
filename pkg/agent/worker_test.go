@@ -164,7 +164,7 @@ func TestJobWithoutRoomIsRejectedBeforeSignalling(t *testing.T) {
 	w := agent.NewWorker(agent.MakeWorkerRegistration(), "key", "secret", nopSignalConn{}, logger.GetLogger())
 	defer w.Close()
 	for _, job := range []*livekit.Job{nil, {}} {
-		_, err := w.AssignJob(context.Background(), job, nil)
+		_, err := w.AssignJob(context.Background(), job, nil, nil)
 		require.ErrorIs(t, err, agent.ErrInvalidJob)
 	}
 	for _, req := range []*livekit.SimulateJobRequest{nil, {}} {

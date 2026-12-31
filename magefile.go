@@ -168,15 +168,16 @@ func PublishDocker() error {
 }
 
 // run unit tests, skipping integration
+// deadlock_synctest is for the Deadlock target, it makes go-deadlock work with testing/synctest
 func Test() error {
 	mg.Deps(generateWire, setULimit)
-	return mageutil.Run(context.Background(), "go test -short ./... -count=1")
+	return mageutil.Run(context.Background(), "go test -short -tags=deadlock_synctest ./... -count=1")
 }
 
 // run all tests including integration
 func TestAll() error {
 	mg.Deps(generateWire, setULimit)
-	return mageutil.Run(context.Background(), "go test ./... -count=1 -timeout=4m -v")
+	return mageutil.Run(context.Background(), "go test -tags=deadlock_synctest ./... -count=1 -timeout=4m -v")
 }
 
 // runs the SDK test server (cmd/test-server) in the foreground

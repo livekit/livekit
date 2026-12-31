@@ -20,7 +20,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gammazero/workerpool"
+	"go.uber.org/atomic"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	serverutils "github.com/livekit/livekit-server/pkg/utils"
@@ -67,7 +67,31 @@ type JobRequest struct {
 	Attributes           map[string]string
 	ThreadId             string
 	ThreadSessionChannel livekit.ThreadSessionChannel
+	// OnWait, if set, returns a function that is told how a new job proceeds. That
+	// function gets JobWaiting at most once, and one of the other states at the end.
+	OnWait func() func(JobWaitState)
+	// NoWorkers, if set, is true while the job of a named agent is requested again
+	// because no server has workers for it. The job has not been JobWaiting then.
+	NoWorkers *atomic.Bool
 }
+
+// JobWaitState tells if a job waits for a worker.
+type JobWaitState int
+
+const (
+	// JobWaiting means that a server has the job, but no worker took it so far.
+	JobWaiting JobWaitState = iota
+	// JobAssigned means that a worker runs the job.
+	JobAssigned
+	// JobFailed means that no worker runs the job, and that none will.
+	JobFailed
+	// JobCancelled means that the job is not needed anymore.
+	JobCancelled
+)
+
+// jobWaitingAfter is how long a request is open before its job counts as waiting.
+// If no server had the job, the request would have failed by then.
+const jobWaitingAfter = 2 * psrpc.DefaultAffinityTimeout
 
 type agentClient struct {
 	client rpc.AgentInternalClient
@@ -86,8 +110,6 @@ type agentClient struct {
 
 	enabledExpiresAt time.Time
 
-	workers *workerpool.WorkerPool
-
 	invalidateSub psrpc.Subscription[*emptypb.Empty]
 	subDone       chan struct{}
 }
@@ -101,7 +123,6 @@ func NewAgentClient(bus psrpc.MessageBus, config Config) (Client, error) {
 	c := &agentClient{
 		client:  client,
 		config:  config,
-		workers: workerpool.New(50),
 		subDone: make(chan struct{}),
 	}
 
@@ -113,7 +134,6 @@ func NewAgentClient(bus psrpc.MessageBus, config Config) (Client, error) {
 	c.invalidateSub = sub
 
 	go func() {
-		// invalidate cache
 		for range sub.Channel() {
 			c.mu.Lock()
 			c.roomNamespaces = nil
@@ -131,14 +151,28 @@ func NewAgentClient(bus psrpc.MessageBus, config Config) (Client, error) {
 	return c, nil
 }
 
+// maxJobAttemptTimeout caps each individual RPC attempt so that the overall
+// job queue budget is not consumed by a single server-side wait. This leaves
+// time for the client to retry against other nodes after cross-node capacity
+// changes or scale-from-zero recoveries.
+//
+// It also keeps the wait on a server above maxJobRetryBackoff, so that a job that
+// waited is requested again without a pause.
+const maxJobAttemptTimeout = 30 * time.Second
+
+const (
+	minJobRetryBackoff = 2 * time.Second
+	maxJobRetryBackoff = 15 * time.Second
+)
+
 func (c *agentClient) LaunchJob(ctx context.Context, desc *JobRequest) *serverutils.IncrementalDispatcher[*livekit.Job] {
 	var wg sync.WaitGroup
 	ret := serverutils.NewIncrementalDispatcher[*livekit.Job]()
 	defer func() {
-		c.workers.Submit(func() {
+		go func() {
 			wg.Wait()
 			ret.Done()
-		})
+		}()
 	}()
 
 	jobTypeTopic, ok := jobTypeTopics[desc.JobType]
@@ -146,51 +180,201 @@ func (c *agentClient) LaunchJob(ctx context.Context, desc *JobRequest) *serverut
 		return ret
 	}
 
-	dispatcher := c.getDispatcher(desc.AgentName, desc.JobType)
+	var deadline time.Time // zero if jobs do not wait
+	switch timeout := c.config.JobQueueTimeout; {
+	case timeout == 0:
+		deadline = time.Now().Add(DefaultJobQueueTimeout)
+	case timeout > 0:
+		deadline = time.Now().Add(timeout)
+	}
 
-	if dispatcher == nil {
-		logger.Infow("not dispatching agent job since no worker is available",
-			"agentName", desc.AgentName,
-			"jobType", desc.JobType,
-			"room", desc.Room.Name,
-			"roomID", desc.Room.Sid)
+	if desc.AgentName != "" {
+		// Named agent: dispatch directly to the agent topic without running
+		// CheckEnabled. Unavailable (no worker subscribed yet) is retriable,
+		// which covers scale-from-zero — the retry loop acts as the wait.
+		// Workers using named agents are expected to register with an empty
+		// namespace (the modern pattern); the namespace fields in agentClient
+		// are marked deprecated accordingly.
+		topic := GetAgentTopic(desc.AgentName, "", desc.Deployment)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c.dispatchJob(ctx, desc, topic, jobTypeTopic, "", deadline, ret)
+		}()
 		return ret
 	}
 
+	// Unnamed agent (backward compat): discover registered namespaces via
+	// CheckEnabled, then fan out one job per namespace.
+	dispatcher := c.getDispatcher("", desc.JobType)
+	if dispatcher == nil {
+		return ret
+	}
 	dispatcher.ForEach(func(curNs string) {
-		topic := GetAgentTopic(desc.AgentName, curNs, desc.Deployment)
-
+		topic := GetAgentTopic("", curNs, desc.Deployment)
 		wg.Add(1)
-		c.workers.Submit(func() {
+		go func() {
 			defer wg.Done()
-			// The cached agent parameters do not provide the exact combination of available job type/agent name/namespace, so some of the JobRequest RPC may not trigger any worker
-			job := &livekit.Job{
-				Id:                   utils.NewGuid(utils.AgentJobPrefix),
-				DispatchId:           desc.DispatchId,
-				Type:                 desc.JobType,
-				Room:                 desc.Room,
-				Participant:          desc.Participant,
-				Namespace:            curNs,
-				AgentName:            desc.AgentName,
-				Metadata:             desc.Metadata,
-				EnableRecording:      c.config.EnableUserDataRecording,
-				EnableRedaction:      c.config.EnableUserDataRedaction,
-				Deployment:           desc.Deployment,
-				Attributes:           desc.Attributes,
-				ThreadId:             desc.ThreadId,
-				ThreadSessionChannel: desc.ThreadSessionChannel,
-			}
-			resp, err := c.client.JobRequest(context.Background(), topic, jobTypeTopic, job)
-			if err != nil {
-				logger.Infow("failed to send job request", "error", err, "namespace", curNs, "jobType", desc.JobType, "agentName", desc.AgentName)
-				return
-			}
-			job.State = resp.State
-			ret.Add(job)
-		})
+			c.dispatchJob(ctx, desc, topic, jobTypeTopic, curNs, deadline, ret)
+		}()
 	})
 
 	return ret
+}
+
+// dispatchJob requests a worker for one job, and asks again on retriable errors
+// until the deadline. It asks only once if deadline is zero. The job is cancelled
+// when ctx ends.
+func (c *agentClient) dispatchJob(ctx context.Context, desc *JobRequest, topic, jobTypeTopic, namespace string, deadline time.Time, ret *serverutils.IncrementalDispatcher[*livekit.Job]) {
+	job := &livekit.Job{
+		Id:                   utils.NewGuid(utils.AgentJobPrefix),
+		DispatchId:           desc.DispatchId,
+		Type:                 desc.JobType,
+		Room:                 desc.Room,
+		Participant:          desc.Participant,
+		Namespace:            namespace,
+		AgentName:            desc.AgentName,
+		Metadata:             desc.Metadata,
+		EnableRecording:      c.config.EnableUserDataRecording,
+		EnableRedaction:      c.config.EnableUserDataRedaction,
+		Deployment:           desc.Deployment,
+		Attributes:           desc.Attributes,
+		ThreadId:             desc.ThreadId,
+		ThreadSessionChannel: desc.ThreadSessionChannel,
+		// keeps the job's place among the waiting jobs when it is requested again
+		CreatedAt: time.Now().UnixNano(),
+	}
+
+	setNoWorkers := func(v bool) {
+		if desc.NoWorkers != nil {
+			desc.NoWorkers.Store(v)
+		}
+	}
+	report := func(JobWaitState) {}
+	if desc.OnWait != nil {
+		report = desc.OnWait()
+	}
+	result := JobFailed
+	defer func() { report(result) }()
+	waiting := false
+	setWaiting := func() {
+		if !waiting {
+			waiting = true
+			setNoWorkers(false)
+			report(JobWaiting)
+		}
+	}
+
+	backoff := minJobRetryBackoff
+	for {
+		start := time.Now()
+		state, err := c.requestJob(ctx, topic, jobTypeTopic, job, deadline, setWaiting)
+		code, _ := psrpc.GetErrorCode(err)
+		// An agent without a name can have one job per namespace, and they share NoWorkers.
+		setNoWorkers(code == psrpc.Unavailable && !waiting && desc.AgentName != "")
+		if err == nil {
+			if state.GetStatus() == livekit.JobStatus_JS_RUNNING {
+				result = JobAssigned
+			}
+			job.State = state
+			ret.Add(job)
+			return
+		}
+		if ctx.Err() != nil {
+			result = JobCancelled
+			logger.Infow("job request cancelled", "jobID", job.Id, "jobType", desc.JobType, "agentName", desc.AgentName)
+			return
+		}
+		if deadline.IsZero() || !isRetriableJobError(err) {
+			logger.Infow("failed to send job request", "error", err, "jobID", job.Id, "jobType", desc.JobType, "agentName", desc.AgentName)
+			return
+		}
+
+		left := time.Until(deadline)
+		wait := backoff - time.Since(start)
+		if wait >= left {
+			wait = left / 2 // leave time for another request
+		}
+		if wait > 0 {
+			backoff = min(backoff*2, maxJobRetryBackoff)
+		} else {
+			// A job that already waited on a server goes back at once, to its old place.
+			wait = 0
+			backoff = minJobRetryBackoff
+		}
+		if left <= psrpc.DefaultAffinityShortCircuit { // no time to select a server
+			logger.Infow("job request timed out after retries", "error", err, "jobID", job.Id, "jobType", desc.JobType, "agentName", desc.AgentName)
+			return
+		}
+		logger.Infow("job request failed, retrying", "error", err, "jobID", job.Id, "agentName", desc.AgentName, "wait", wait)
+
+		select {
+		case <-ctx.Done():
+			result = JobCancelled
+			return
+		case <-time.After(wait):
+		}
+	}
+}
+
+// requestJob sends one job request. If ctx ends first, it returns at once and
+// makes sure that the job does not keep a worker. It calls onWaiting if the job
+// has to wait for a worker.
+func (c *agentClient) requestJob(ctx context.Context, topic, jobTypeTopic string, job *livekit.Job, deadline time.Time, onWaiting func()) (*livekit.JobState, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	timeout := maxJobAttemptTimeout
+	if !deadline.IsZero() {
+		// The server stops waiting before the request expires, so that an offer has
+		// its full time, see AgentHandler.JobRequest. Selecting a server takes some time too.
+		timeout = min(timeout, time.Until(deadline)+AssignJobTimeout+2*time.Second)
+	}
+
+	type result struct {
+		resp *rpc.JobRequestResponse
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		resp, err := c.client.JobRequest(context.Background(), topic, jobTypeTopic, job, psrpc.WithRequestTimeout(timeout))
+		ch <- result{resp, err}
+	}()
+
+	var waiting <-chan time.Time
+	if !deadline.IsZero() { // else jobs do not wait, a worker just takes long to answer
+		waiting = time.After(jobWaitingAfter)
+	}
+
+	for {
+		select {
+		case r := <-ch:
+			return r.resp.GetState(), r.err
+		case <-waiting:
+			onWaiting()
+			continue
+		case <-ctx.Done():
+		}
+		go func() {
+			// fails while no server handles the request yet
+			for {
+				_, err := c.TerminateJob(context.Background(), job.Id, rpc.JobTerminateReason_TERMINATION_REQUESTED)
+				if err == nil {
+					return
+				}
+				select {
+				case r := <-ch:
+					if r.err == nil {
+						// the job got a worker in the meantime
+						_, _ = c.TerminateJob(context.Background(), job.Id, rpc.JobTerminateReason_TERMINATION_REQUESTED)
+					}
+					return
+				case <-time.After(100 * time.Millisecond):
+				}
+			}
+		}()
+		return nil, ctx.Err()
+	}
 }
 
 func (c *agentClient) TerminateJob(ctx context.Context, jobID string, reason rpc.JobTerminateReason) (*livekit.JobState, error) {
@@ -199,7 +383,7 @@ func (c *agentClient) TerminateJob(ctx context.Context, jobID string, reason rpc
 		Reason: reason,
 	})
 	if err != nil {
-		logger.Infow("failed to send job request", "error", err, "jobID", jobID)
+		logger.Debugw("failed to terminate job", "error", err, "jobID", jobID)
 		return nil, err
 	}
 
@@ -332,7 +516,26 @@ func (c *agentClient) checkEnabled(roomNamespaces, publisherNamespaces, particip
 func (c *agentClient) Stop() error {
 	_ = c.invalidateSub.Close()
 	<-c.subDone
+	c.client.Close()
 	return nil
+}
+
+// isRetriableJobError returns true for psrpc error codes that allow to request
+// the same job again with a fresh affinity bid.
+func isRetriableJobError(err error) bool {
+	code, _ := psrpc.GetErrorCode(err)
+	switch code {
+	case psrpc.ResourceExhausted, // all workers at capacity (server-side timeout)
+		psrpc.Unavailable, // no server subscribed to topic, or transport error
+		// The server went away or lost its last worker, or the response was lost. If a
+		// worker has the job, its server answers the next request with that. An older
+		// server does not, and may give the job to a second worker. So does any server
+		// if the job has ended by then.
+		psrpc.DeadlineExceeded:
+		return true
+	default:
+		return false
+	}
 }
 
 func GetAgentTopic(agentName, namespace, deployment string) string {

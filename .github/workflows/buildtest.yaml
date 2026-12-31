@@ -74,7 +74,8 @@ jobs:
           set -euo pipefail
           # stderr stays out of the pipe: tparse rejects the whole stream if a
           # non-JSON line follows the first JSON event.
-          MallocNanoZone=0 go test -race -json ./... | tee /tmp/gotest.log | go tool tparse -progress
+          # deadlock_synctest makes go-deadlock work in tests that use testing/synctest.
+          MallocNanoZone=0 go test -race -tags=deadlock_synctest -json ./... | tee /tmp/gotest.log | go tool tparse -progress
 
       # List the failed tests on the run summary page.
       - name: Failed tests
