@@ -245,7 +245,7 @@ func (t *TransportManager) Close() {
 }
 
 func (t *TransportManager) SubscriberClose() {
-	t.subscriber.StartInterruption()
+	t.subscriber.StartInterruption(false)
 	t.subscriber.Close()
 }
 
@@ -740,7 +740,7 @@ func (t *TransportManager) EndInterruptions(isMigrated bool) []telemetry.Connect
 		}
 		if isMigrated {
 			// ICE can still be connected here when the client has moved
-			pcTransport.StartInterruption()
+			pcTransport.StartInterruption(false)
 		}
 		if interruption, ok := pcTransport.EndInterruption(); ok {
 			interruptions = append(interruptions, interruption)

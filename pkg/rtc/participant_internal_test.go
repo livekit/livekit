@@ -3068,7 +3068,7 @@ func TestCloseReportsConnectionInterruption(t *testing.T) {
 			p.TransportManager.publisher.setPeerConnectionConnectedAt(lastReceivedAt)
 			p.TransportManager.publisher.interruption.LastReceivedAt = lastReceivedAt
 			p.ICERestart(nil)
-			p.TransportManager.publisher.StartInterruption()
+			p.TransportManager.publisher.StartInterruption(true)
 			require.NoError(t, p.Close(false, tc.reason, tc.migrated))
 
 			require.Eventually(t, func() bool {

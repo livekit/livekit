@@ -1612,6 +1612,21 @@ func TestConnectionInterruption(t *testing.T) {
 	_, ok := transportB.EndInterruption()
 	require.False(t, ok)
 
+	// packets came in after the first resume, it counts only if it restarted ICE
+	for _, isICERestart := range []bool{true, false} {
+		firstResumedAt := resumedAt.Add(-time.Hour)
+		transportB.SetResumedAt(firstResumedAt)
+		transportB.StartInterruption(isICERestart)
+		transportB.SetResumedAt(resumedAt)
+		interruption, ok := transportB.EndInterruption()
+		require.True(t, ok)
+		if isICERestart {
+			require.Equal(t, firstResumedAt, interruption.ResumedAt)
+		} else {
+			require.Equal(t, resumedAt, interruption.ResumedAt)
+		}
+	}
+
 	// recovered by an ICE restart, both on the side that offers it and on the side that answers it
 	transportB.SetResumedAt(resumedAt)
 	require.NoError(t, transportA.ICERestart())
