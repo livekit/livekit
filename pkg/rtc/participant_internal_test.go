@@ -2218,6 +2218,37 @@ func TestUpdateVideoTrackLeavesSentTrackInfoUnshared(t *testing.T) {
 	})
 }
 
+func TestUpdateRidsFromSDPLeavesSentTrackPublishedUnshared(t *testing.T) {
+	p := newParticipantForTest("test")
+	marshaling := make(chan struct{})
+	marshaled := make(chan struct{})
+	p.params.Sink.(*routingfakes.FakeMessageSink).WriteMessageStub = func(msg proto.Message) error {
+		go func() {
+			close(marshaling)
+			defer close(marshaled)
+			for range 100 {
+				_, _ = proto.Marshal(msg)
+			}
+		}()
+		return nil
+	}
+	p.AddTrack(&livekit.AddTrackRequest{
+		Cid: pendingTrackCid, Name: "track", Type: livekit.TrackType_VIDEO, Width: 1280, Height: 720,
+		Layers: []*livekit.VideoLayer{
+			{Quality: livekit.VideoQuality_LOW, Width: 320, Height: 180},
+			{Quality: livekit.VideoQuality_MEDIUM, Width: 640, Height: 360},
+			{Quality: livekit.VideoQuality_HIGH, Width: 1280, Height: 720},
+		},
+	})
+	<-marshaling
+	var offer sdp.SessionDescription
+	require.NoError(t, offer.Unmarshal([]byte(pendingVideoOffer)))
+	for range 100 {
+		p.updateRidsFromSDP(&offer, offer.MediaDescriptions)
+	}
+	<-marshaled
+}
+
 // a second AddTrack for a pending cid queues a replacement that reuses the SID,
 // so it is still pending once the first one publishes
 func newParticipantWithQueuedReplacement(t *testing.T, kind livekit.TrackType) (*ParticipantImpl, string) {
