@@ -104,7 +104,13 @@ func TestParticipantPersistence(t *testing.T) {
 	require.Len(t, participants, 1)
 
 	// deleting participant should return to normal
-	require.NoError(t, rs.DeleteParticipant(ctx, roomName, livekit.ParticipantIdentity(p.Identity)))
+	// a newer session of the identity is kept
+	require.NoError(t, rs.DeleteParticipant(ctx, roomName, livekit.ParticipantIdentity(p.Identity), "PA_older"))
+	participants, err = rs.ListParticipants(ctx, roomName)
+	require.NoError(t, err)
+	require.Len(t, participants, 1)
+
+	require.NoError(t, rs.DeleteParticipant(ctx, roomName, livekit.ParticipantIdentity(p.Identity), livekit.ParticipantID(p.Sid)))
 
 	participants, err = rs.ListParticipants(ctx, roomName)
 	require.NoError(t, err)

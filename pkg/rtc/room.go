@@ -150,8 +150,15 @@ type Room struct {
 	cleanedOnce sync.Once
 	cleanupErr  error
 
+	// Join can notify the store while holding lock. Admission must not take
+	// that lock or hold a lock across I/O or participant shutdown.
+	storeMu         sync.Mutex
+	storeWrites     int
+	storeWritesDone chan struct{}
+
 	trailer []byte
 
+	onParticipantJoined  func(p types.Participant)
 	onParticipantChanged func(p types.Participant)
 	onRoomUpdated        func()
 	onClose              func(types.RoomCloseReason)
@@ -305,6 +312,7 @@ func NewRoom(
 		batchedUpdates:                       make(map[livekit.ParticipantIdentity]*ParticipantUpdate),
 		publisherUpdatesSentAt:               make(map[livekit.ParticipantIdentity]time.Time),
 		closed:                               make(chan struct{}),
+		storeWritesDone:                      make(chan struct{}),
 		cleaned:                              make(chan struct{}),
 		trailer:                              []byte(utils.RandomSecret()),
 		disconnectSignalOnResumeParticipants: make(map[livekit.ParticipantIdentity]time.Time),
@@ -520,8 +528,8 @@ func (r *Room) Join(
 	r.participantOpts[participant.Identity()] = opts
 	r.participantRequestSources[participant.Identity()] = requestSource
 
-	if r.onParticipantChanged != nil {
-		r.onParticipantChanged(participant)
+	if r.onParticipantJoined != nil {
+		r.onParticipantJoined(participant)
 	}
 
 	joinTimer := time.AfterFunc(time.Minute, func() {
@@ -828,6 +836,39 @@ func (r *Room) CloseIfEmpty() {
 	}
 }
 
+// PersistIfOpen admits an ordinary store write only while this instance is open.
+func (r *Room) PersistIfOpen(write func()) {
+	if !r.beginStoreWrite() {
+		return
+	}
+	defer r.endStoreWrite()
+	write()
+}
+
+func (r *Room) beginStoreWrite() bool {
+	r.storeMu.Lock()
+	defer r.storeMu.Unlock()
+	if r.IsClosed() {
+		return false
+	}
+	r.storeWrites++
+	return true
+}
+
+func (r *Room) endStoreWrite() {
+	r.storeMu.Lock()
+	defer r.storeMu.Unlock()
+	r.storeWrites--
+	if r.storeWrites == 0 && r.IsClosed() {
+		close(r.storeWritesDone)
+	}
+}
+
+// StoreWritesDone closes once the room has closed and all admitted writes have returned.
+func (r *Room) StoreWritesDone() <-chan struct{} {
+	return r.storeWritesDone
+}
+
 func (r *Room) Close(reason types.RoomCloseReason) {
 	r.lock.Lock()
 	select {
@@ -837,7 +878,12 @@ func (r *Room) Close(reason types.RoomCloseReason) {
 	default:
 		// fall through
 	}
+	r.storeMu.Lock()
 	close(r.closed)
+	if r.storeWrites == 0 {
+		close(r.storeWritesDone)
+	}
+	r.storeMu.Unlock()
 	r.lock.Unlock()
 
 	r.logger.Infow("closing room", "reason", reason)
@@ -872,7 +918,14 @@ func (r *Room) OnClose(f func(types.RoomCloseReason)) {
 }
 
 func (r *Room) OnParticipantChanged(f func(participant types.Participant)) {
-	r.onParticipantChanged = f
+	r.OnParticipantJoinAndChange(f, f)
+}
+
+// OnParticipantJoinAndChange separates the initial notification, made under
+// the room lock before another session can join, from subsequent updates.
+func (r *Room) OnParticipantJoinAndChange(join, change func(types.Participant)) {
+	r.onParticipantJoined = join
+	r.onParticipantChanged = change
 }
 
 func (r *Room) SendDataPacket(dp *livekit.DataPacket, kind livekit.DataPacket_Kind) {
@@ -940,6 +993,10 @@ func (r *Room) AddAgentDispatch(dispatch *livekit.AgentDispatch) (*livekit.Agent
 func (r *Room) DeleteAgentDispatch(dispatchID string) (*livekit.AgentDispatch, error) {
 	r.agentDispatchMu.Lock()
 	defer r.agentDispatchMu.Unlock()
+	if !r.beginStoreWrite() {
+		return nil, ErrRoomClosed
+	}
+	defer r.endStoreWrite()
 
 	r.lock.Lock()
 	ad := r.agentDispatches[dispatchID]
@@ -1968,7 +2025,9 @@ func (r *Room) launchTargetAgents(ads []*agentDispatch, p types.Participant, job
 
 func (r *Room) handleNewJobs(ad *livekit.AgentDispatch, inc *sutils.IncrementalDispatcher[*livekit.Job]) {
 	inc.ForEach(func(job *livekit.Job) {
-		r.agentStore.StoreAgentJob(context.Background(), job)
+		r.PersistIfOpen(func() {
+			r.agentStore.StoreAgentJob(context.Background(), job)
+		})
 		r.lock.Lock()
 		ad.State.Jobs = append(ad.State.Jobs, job)
 		if job.State != nil && job.State.ParticipantIdentity != "" {
@@ -1998,6 +2057,10 @@ func (r *Room) DebugInfo() map[string]any {
 func (r *Room) createAgentDispatch(dispatch *livekit.AgentDispatch) (*agentDispatch, error) {
 	r.agentDispatchMu.Lock()
 	defer r.agentDispatchMu.Unlock()
+	if !r.beginStoreWrite() {
+		return nil, ErrRoomClosed
+	}
+	defer r.endStoreWrite()
 
 	dispatch.State = &livekit.AgentDispatchState{
 		CreatedAt: time.Now().UnixNano(),

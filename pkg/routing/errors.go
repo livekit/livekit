@@ -31,6 +31,11 @@ var (
 	ErrChannelClosed        = errors.New("channel closed")
 	ErrChannelFull          = errors.New("channel is full")
 
+	// A placement can wait for cleanup without redirecting to another node.
+	ErrRoomCleanupInProgress = errors.New("room cleanup in progress")
+	ErrRoomCleanupExpired    = errors.New("room cleanup expired")
+	ErrRoomNotOnThisNode     = errors.New("room is recorded on another node")
+
 	// ErrRoomClaimed is the code of the error a node answers to a create of a room that another node
 	// holds. It is a code of its own, not a stock one, so that a check for it cannot match other errors.
 	ErrRoomClaimed = psrpc.ErrorCode("room_claimed")

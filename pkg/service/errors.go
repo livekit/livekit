@@ -43,6 +43,7 @@ var (
 	ErrTooManyRoomLocks                 = psrpc.NewErrorf(psrpc.ResourceExhausted, "too many rooms are being created or closed")
 	ErrRoomLockFailed                   = psrpc.NewErrorf(psrpc.Internal, "could not lock room")
 	ErrRoomUnlockFailed                 = psrpc.NewErrorf(psrpc.Internal, "could not unlock room, lock token does not match")
+	ErrRoomPlacementFailed              = psrpc.NewErrorf(psrpc.Unavailable, "could not place room, its node record kept changing")
 	ErrRemoteUnmuteNoteEnabled          = psrpc.NewErrorf(psrpc.FailedPrecondition, "remote unmute not enabled")
 	ErrTrackNotFound                    = psrpc.NewErrorf(psrpc.NotFound, "track is not found")
 	ErrWebHookMissingAPIKey             = psrpc.NewErrorf(psrpc.InvalidArgument, "api_key is required to use webhooks")

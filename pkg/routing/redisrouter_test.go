@@ -40,7 +40,9 @@ func TestRedisRouterGetOrClaimNodeForRoom(t *testing.T) {
 		t.Skipf("redis is not available: %v", err)
 	}
 
-	router := routing.NewRedisRouter(&routing.LocalRouter{}, rc, nil)
+	node, err := routing.NewLocalNode(nil)
+	require.NoError(t, err)
+	router := routing.NewRedisRouter(routing.NewLocalRouter(node, nil, nil, config.NodeStatsConfig{}), rc, nil)
 	ctx := context.Background()
 	room := livekit.RoomName(fmt.Sprintf("claim-%s", t.Name()))
 	t.Cleanup(func() { rc.HDel(context.Background(), routing.NodeRoomKey, string(room)) })
@@ -78,7 +80,9 @@ func TestRedisRouterGetOrClaimNodeForRoom(t *testing.T) {
 	require.Equal(t, livekit.NodeID(winner), holder)
 
 	// once the entry is gone, the next claim wins
-	require.NoError(t, router.ClearRoomState(ctx, room))
+	require.ErrorIs(t, router.ClearRoomState(ctx, room, ""), routing.ErrRoomNotOnThisNode)
+	node.SetNodeID(livekit.NodeID(winner))
+	require.NoError(t, router.ClearRoomState(ctx, room, ""))
 	holder, err = router.GetOrClaimNodeForRoom(ctx, room, "late-node")
 	require.NoError(t, err)
 	require.Equal(t, livekit.NodeID("late-node"), holder)

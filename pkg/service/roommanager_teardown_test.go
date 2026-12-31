@@ -51,6 +51,14 @@ type teardownStore struct {
 	storedDuringDelete atomic.Int32
 }
 
+func (s *teardownStore) DeleteRoomIfOwner(ctx context.Context, name livekit.RoomName, _ livekit.NodeID, clear func(string) error) error {
+	// Keep the delay and in-flight counter scoped to the store delete.
+	if err := s.DeleteRoom(ctx, name); err != nil {
+		return err
+	}
+	return clear("")
+}
+
 func (s *teardownStore) DeleteRoom(ctx context.Context, roomName livekit.RoomName) error {
 	s.deleting.Add(1)
 	defer s.deleting.Add(-1)
@@ -319,7 +327,7 @@ func (n *nodeEntries) backRouter(onClear func(livekit.RoomName)) func(*routingfa
 			n.entries[name] = id
 			return id, nil
 		}
-		router.ClearRoomStateStub = func(_ context.Context, name livekit.RoomName) error {
+		router.ClearRoomStateStub = func(_ context.Context, name livekit.RoomName, _ string) error {
 			if onClear != nil {
 				onClear(name)
 			}

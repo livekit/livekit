@@ -11,14 +11,10 @@ import (
 )
 
 type FakeObjectStore struct {
-	DeleteParticipantStub        func(context.Context, livekit.RoomName, livekit.ParticipantIdentity) error
+	DeleteParticipantStub        func(context.Context, livekit.RoomName, livekit.ParticipantIdentity, livekit.ParticipantID) error
 	deleteParticipantMutex       sync.RWMutex
-	deleteParticipantArgsForCall []struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 livekit.ParticipantIdentity
-	}
-	deleteParticipantReturns struct {
+	deleteParticipantArgsForCall []FakeObjectStoreDeleteParticipantArgs
+	deleteParticipantReturns     struct {
 		result1 error
 	}
 	deleteParticipantReturnsOnCall map[int]struct {
@@ -26,24 +22,26 @@ type FakeObjectStore struct {
 	}
 	DeleteRoomStub        func(context.Context, livekit.RoomName) error
 	deleteRoomMutex       sync.RWMutex
-	deleteRoomArgsForCall []struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-	}
-	deleteRoomReturns struct {
+	deleteRoomArgsForCall []FakeObjectStoreDeleteRoomArgs
+	deleteRoomReturns     struct {
 		result1 error
 	}
 	deleteRoomReturnsOnCall map[int]struct {
 		result1 error
 	}
+	DeleteRoomIfOwnerStub        func(context.Context, livekit.RoomName, livekit.NodeID, func(token string) error) error
+	deleteRoomIfOwnerMutex       sync.RWMutex
+	deleteRoomIfOwnerArgsForCall []FakeObjectStoreDeleteRoomIfOwnerArgs
+	deleteRoomIfOwnerReturns     struct {
+		result1 error
+	}
+	deleteRoomIfOwnerReturnsOnCall map[int]struct {
+		result1 error
+	}
 	HasParticipantStub        func(context.Context, livekit.RoomName, livekit.ParticipantIdentity) (bool, error)
 	hasParticipantMutex       sync.RWMutex
-	hasParticipantArgsForCall []struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 livekit.ParticipantIdentity
-	}
-	hasParticipantReturns struct {
+	hasParticipantArgsForCall []FakeObjectStoreHasParticipantArgs
+	hasParticipantReturns     struct {
 		result1 bool
 		result2 error
 	}
@@ -53,11 +51,8 @@ type FakeObjectStore struct {
 	}
 	ListParticipantsStub        func(context.Context, livekit.RoomName) ([]*livekit.ParticipantInfo, error)
 	listParticipantsMutex       sync.RWMutex
-	listParticipantsArgsForCall []struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-	}
-	listParticipantsReturns struct {
+	listParticipantsArgsForCall []FakeObjectStoreListParticipantsArgs
+	listParticipantsReturns     struct {
 		result1 []*livekit.ParticipantInfo
 		result2 error
 	}
@@ -67,11 +62,8 @@ type FakeObjectStore struct {
 	}
 	ListRoomsStub        func(context.Context, []livekit.RoomName) ([]*livekit.Room, error)
 	listRoomsMutex       sync.RWMutex
-	listRoomsArgsForCall []struct {
-		arg1 context.Context
-		arg2 []livekit.RoomName
-	}
-	listRoomsReturns struct {
+	listRoomsArgsForCall []FakeObjectStoreListRoomsArgs
+	listRoomsReturns     struct {
 		result1 []*livekit.Room
 		result2 error
 	}
@@ -81,12 +73,8 @@ type FakeObjectStore struct {
 	}
 	LoadParticipantStub        func(context.Context, livekit.RoomName, livekit.ParticipantIdentity) (*livekit.ParticipantInfo, error)
 	loadParticipantMutex       sync.RWMutex
-	loadParticipantArgsForCall []struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 livekit.ParticipantIdentity
-	}
-	loadParticipantReturns struct {
+	loadParticipantArgsForCall []FakeObjectStoreLoadParticipantArgs
+	loadParticipantReturns     struct {
 		result1 *livekit.ParticipantInfo
 		result2 error
 	}
@@ -96,12 +84,8 @@ type FakeObjectStore struct {
 	}
 	LoadRoomStub        func(context.Context, livekit.RoomName, bool) (*livekit.Room, *livekit.RoomInternal, error)
 	loadRoomMutex       sync.RWMutex
-	loadRoomArgsForCall []struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 bool
-	}
-	loadRoomReturns struct {
+	loadRoomArgsForCall []FakeObjectStoreLoadRoomArgs
+	loadRoomReturns     struct {
 		result1 *livekit.Room
 		result2 *livekit.RoomInternal
 		result3 error
@@ -113,12 +97,8 @@ type FakeObjectStore struct {
 	}
 	LockRoomStub        func(context.Context, livekit.RoomName, time.Duration) (string, error)
 	lockRoomMutex       sync.RWMutex
-	lockRoomArgsForCall []struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 time.Duration
-	}
-	lockRoomReturns struct {
+	lockRoomArgsForCall []FakeObjectStoreLockRoomArgs
+	lockRoomReturns     struct {
 		result1 string
 		result2 error
 	}
@@ -126,13 +106,30 @@ type FakeObjectStore struct {
 		result1 string
 		result2 error
 	}
+	RepairParticipantStub        func(context.Context, livekit.RoomName, *livekit.ParticipantInfo, *livekit.ParticipantInfo) (bool, error)
+	repairParticipantMutex       sync.RWMutex
+	repairParticipantArgsForCall []FakeObjectStoreRepairParticipantArgs
+	repairParticipantReturns     struct {
+		result1 bool
+		result2 error
+	}
+	repairParticipantReturnsOnCall map[int]struct {
+		result1 bool
+		result2 error
+	}
+	RepairRoomStub        func(context.Context, livekit.RoomName, service.RoomSnapshot) error
+	repairRoomMutex       sync.RWMutex
+	repairRoomArgsForCall []FakeObjectStoreRepairRoomArgs
+	repairRoomReturns     struct {
+		result1 error
+	}
+	repairRoomReturnsOnCall map[int]struct {
+		result1 error
+	}
 	RoomExistsStub        func(context.Context, livekit.RoomName) (bool, error)
 	roomExistsMutex       sync.RWMutex
-	roomExistsArgsForCall []struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-	}
-	roomExistsReturns struct {
+	roomExistsArgsForCall []FakeObjectStoreRoomExistsArgs
+	roomExistsReturns     struct {
 		result1 bool
 		result2 error
 	}
@@ -142,12 +139,8 @@ type FakeObjectStore struct {
 	}
 	StoreParticipantStub        func(context.Context, livekit.RoomName, *livekit.ParticipantInfo) error
 	storeParticipantMutex       sync.RWMutex
-	storeParticipantArgsForCall []struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 *livekit.ParticipantInfo
-	}
-	storeParticipantReturns struct {
+	storeParticipantArgsForCall []FakeObjectStoreStoreParticipantArgs
+	storeParticipantReturns     struct {
 		result1 error
 	}
 	storeParticipantReturnsOnCall map[int]struct {
@@ -155,12 +148,8 @@ type FakeObjectStore struct {
 	}
 	StoreRoomStub        func(context.Context, *livekit.Room, *livekit.RoomInternal) error
 	storeRoomMutex       sync.RWMutex
-	storeRoomArgsForCall []struct {
-		arg1 context.Context
-		arg2 *livekit.Room
-		arg3 *livekit.RoomInternal
-	}
-	storeRoomReturns struct {
+	storeRoomArgsForCall []FakeObjectStoreStoreRoomArgs
+	storeRoomReturns     struct {
 		result1 error
 	}
 	storeRoomReturnsOnCall map[int]struct {
@@ -168,35 +157,132 @@ type FakeObjectStore struct {
 	}
 	UnlockRoomStub        func(context.Context, livekit.RoomName, string) error
 	unlockRoomMutex       sync.RWMutex
-	unlockRoomArgsForCall []struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 string
-	}
-	unlockRoomReturns struct {
+	unlockRoomArgsForCall []FakeObjectStoreUnlockRoomArgs
+	unlockRoomReturns     struct {
 		result1 error
 	}
 	unlockRoomReturnsOnCall map[int]struct {
 		result1 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
 }
 
-func (fake *FakeObjectStore) DeleteParticipant(arg1 context.Context, arg2 livekit.RoomName, arg3 livekit.ParticipantIdentity) error {
+// FakeObjectStoreDeleteParticipantArgs holds the arguments of one call to DeleteParticipant.
+type FakeObjectStoreDeleteParticipantArgs struct {
+	Arg1 context.Context
+	Arg2 livekit.RoomName
+	Arg3 livekit.ParticipantIdentity
+	Arg4 livekit.ParticipantID
+}
+
+// FakeObjectStoreDeleteRoomArgs holds the arguments of one call to DeleteRoom.
+type FakeObjectStoreDeleteRoomArgs struct {
+	Arg1 context.Context
+	Arg2 livekit.RoomName
+}
+
+// FakeObjectStoreDeleteRoomIfOwnerArgs holds the arguments of one call to DeleteRoomIfOwner.
+type FakeObjectStoreDeleteRoomIfOwnerArgs struct {
+	Arg1 context.Context
+	Arg2 livekit.RoomName
+	Arg3 livekit.NodeID
+	Arg4 func(token string) error
+}
+
+// FakeObjectStoreHasParticipantArgs holds the arguments of one call to HasParticipant.
+type FakeObjectStoreHasParticipantArgs struct {
+	Arg1 context.Context
+	Arg2 livekit.RoomName
+	Arg3 livekit.ParticipantIdentity
+}
+
+// FakeObjectStoreListParticipantsArgs holds the arguments of one call to ListParticipants.
+type FakeObjectStoreListParticipantsArgs struct {
+	Arg1 context.Context
+	Arg2 livekit.RoomName
+}
+
+// FakeObjectStoreListRoomsArgs holds the arguments of one call to ListRooms.
+type FakeObjectStoreListRoomsArgs struct {
+	Arg1 context.Context
+	Arg2 []livekit.RoomName
+}
+
+// FakeObjectStoreLoadParticipantArgs holds the arguments of one call to LoadParticipant.
+type FakeObjectStoreLoadParticipantArgs struct {
+	Arg1 context.Context
+	Arg2 livekit.RoomName
+	Arg3 livekit.ParticipantIdentity
+}
+
+// FakeObjectStoreLoadRoomArgs holds the arguments of one call to LoadRoom.
+type FakeObjectStoreLoadRoomArgs struct {
+	Arg1 context.Context
+	Arg2 livekit.RoomName
+	Arg3 bool
+}
+
+// FakeObjectStoreLockRoomArgs holds the arguments of one call to LockRoom.
+type FakeObjectStoreLockRoomArgs struct {
+	Arg1 context.Context
+	Arg2 livekit.RoomName
+	Arg3 time.Duration
+}
+
+// FakeObjectStoreRepairParticipantArgs holds the arguments of one call to RepairParticipant.
+type FakeObjectStoreRepairParticipantArgs struct {
+	Arg1 context.Context
+	Arg2 livekit.RoomName
+	Arg3 *livekit.ParticipantInfo
+	Arg4 *livekit.ParticipantInfo
+}
+
+// FakeObjectStoreRepairRoomArgs holds the arguments of one call to RepairRoom.
+type FakeObjectStoreRepairRoomArgs struct {
+	Arg1 context.Context
+	Arg2 livekit.RoomName
+	Arg3 service.RoomSnapshot
+}
+
+// FakeObjectStoreRoomExistsArgs holds the arguments of one call to RoomExists.
+type FakeObjectStoreRoomExistsArgs struct {
+	Arg1 context.Context
+	Arg2 livekit.RoomName
+}
+
+// FakeObjectStoreStoreParticipantArgs holds the arguments of one call to StoreParticipant.
+type FakeObjectStoreStoreParticipantArgs struct {
+	Arg1 context.Context
+	Arg2 livekit.RoomName
+	Arg3 *livekit.ParticipantInfo
+}
+
+// FakeObjectStoreStoreRoomArgs holds the arguments of one call to StoreRoom.
+type FakeObjectStoreStoreRoomArgs struct {
+	Arg1 context.Context
+	Arg2 *livekit.Room
+	Arg3 *livekit.RoomInternal
+}
+
+// FakeObjectStoreUnlockRoomArgs holds the arguments of one call to UnlockRoom.
+type FakeObjectStoreUnlockRoomArgs struct {
+	Arg1 context.Context
+	Arg2 livekit.RoomName
+	Arg3 string
+}
+
+func (fake *FakeObjectStore) DeleteParticipant(arg1 context.Context, arg2 livekit.RoomName, arg3 livekit.ParticipantIdentity, arg4 livekit.ParticipantID) error {
 	fake.deleteParticipantMutex.Lock()
 	ret, specificReturn := fake.deleteParticipantReturnsOnCall[len(fake.deleteParticipantArgsForCall)]
-	fake.deleteParticipantArgsForCall = append(fake.deleteParticipantArgsForCall, struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 livekit.ParticipantIdentity
-	}{arg1, arg2, arg3})
+	fake.deleteParticipantArgsForCall = append(fake.deleteParticipantArgsForCall, FakeObjectStoreDeleteParticipantArgs{arg1, arg2, arg3, arg4})
 	stub := fake.DeleteParticipantStub
 	fakeReturns := fake.deleteParticipantReturns
-	fake.recordInvocation("DeleteParticipant", []interface{}{arg1, arg2, arg3})
+	fake.recordInvocation("DeleteParticipant", []interface{}{arg1, arg2, arg3, arg4})
 	fake.deleteParticipantMutex.Unlock()
 	if stub != nil {
-		return stub(arg1, arg2, arg3)
+		return stub(arg1, arg2, arg3, arg4)
 	}
 	if specificReturn {
 		return ret.result1
@@ -210,17 +296,25 @@ func (fake *FakeObjectStore) DeleteParticipantCallCount() int {
 	return len(fake.deleteParticipantArgsForCall)
 }
 
-func (fake *FakeObjectStore) DeleteParticipantCalls(stub func(context.Context, livekit.RoomName, livekit.ParticipantIdentity) error) {
+func (fake *FakeObjectStore) DeleteParticipantCalls(stub func(context.Context, livekit.RoomName, livekit.ParticipantIdentity, livekit.ParticipantID) error) {
 	fake.deleteParticipantMutex.Lock()
 	defer fake.deleteParticipantMutex.Unlock()
 	fake.DeleteParticipantStub = stub
 }
 
-func (fake *FakeObjectStore) DeleteParticipantArgsForCall(i int) (context.Context, livekit.RoomName, livekit.ParticipantIdentity) {
+func (fake *FakeObjectStore) DeleteParticipantArgsForCall(i int) (context.Context, livekit.RoomName, livekit.ParticipantIdentity, livekit.ParticipantID) {
 	fake.deleteParticipantMutex.RLock()
 	defer fake.deleteParticipantMutex.RUnlock()
 	argsForCall := fake.deleteParticipantArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakeObjectStore) DeleteParticipantArgs() []FakeObjectStoreDeleteParticipantArgs {
+	fake.deleteParticipantMutex.RLock()
+	defer fake.deleteParticipantMutex.RUnlock()
+	args := make([]FakeObjectStoreDeleteParticipantArgs, len(fake.deleteParticipantArgsForCall))
+	copy(args, fake.deleteParticipantArgsForCall)
+	return args
 }
 
 func (fake *FakeObjectStore) DeleteParticipantReturns(result1 error) {
@@ -249,10 +343,7 @@ func (fake *FakeObjectStore) DeleteParticipantReturnsOnCall(i int, result1 error
 func (fake *FakeObjectStore) DeleteRoom(arg1 context.Context, arg2 livekit.RoomName) error {
 	fake.deleteRoomMutex.Lock()
 	ret, specificReturn := fake.deleteRoomReturnsOnCall[len(fake.deleteRoomArgsForCall)]
-	fake.deleteRoomArgsForCall = append(fake.deleteRoomArgsForCall, struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-	}{arg1, arg2})
+	fake.deleteRoomArgsForCall = append(fake.deleteRoomArgsForCall, FakeObjectStoreDeleteRoomArgs{arg1, arg2})
 	stub := fake.DeleteRoomStub
 	fakeReturns := fake.deleteRoomReturns
 	fake.recordInvocation("DeleteRoom", []interface{}{arg1, arg2})
@@ -282,7 +373,15 @@ func (fake *FakeObjectStore) DeleteRoomArgsForCall(i int) (context.Context, live
 	fake.deleteRoomMutex.RLock()
 	defer fake.deleteRoomMutex.RUnlock()
 	argsForCall := fake.deleteRoomArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeObjectStore) DeleteRoomArgs() []FakeObjectStoreDeleteRoomArgs {
+	fake.deleteRoomMutex.RLock()
+	defer fake.deleteRoomMutex.RUnlock()
+	args := make([]FakeObjectStoreDeleteRoomArgs, len(fake.deleteRoomArgsForCall))
+	copy(args, fake.deleteRoomArgsForCall)
+	return args
 }
 
 func (fake *FakeObjectStore) DeleteRoomReturns(result1 error) {
@@ -308,14 +407,77 @@ func (fake *FakeObjectStore) DeleteRoomReturnsOnCall(i int, result1 error) {
 	}{result1}
 }
 
+func (fake *FakeObjectStore) DeleteRoomIfOwner(arg1 context.Context, arg2 livekit.RoomName, arg3 livekit.NodeID, arg4 func(token string) error) error {
+	fake.deleteRoomIfOwnerMutex.Lock()
+	ret, specificReturn := fake.deleteRoomIfOwnerReturnsOnCall[len(fake.deleteRoomIfOwnerArgsForCall)]
+	fake.deleteRoomIfOwnerArgsForCall = append(fake.deleteRoomIfOwnerArgsForCall, FakeObjectStoreDeleteRoomIfOwnerArgs{arg1, arg2, arg3, arg4})
+	stub := fake.DeleteRoomIfOwnerStub
+	fakeReturns := fake.deleteRoomIfOwnerReturns
+	fake.recordInvocation("DeleteRoomIfOwner", []interface{}{arg1, arg2, arg3, arg4})
+	fake.deleteRoomIfOwnerMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2, arg3, arg4)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *FakeObjectStore) DeleteRoomIfOwnerCallCount() int {
+	fake.deleteRoomIfOwnerMutex.RLock()
+	defer fake.deleteRoomIfOwnerMutex.RUnlock()
+	return len(fake.deleteRoomIfOwnerArgsForCall)
+}
+
+func (fake *FakeObjectStore) DeleteRoomIfOwnerCalls(stub func(context.Context, livekit.RoomName, livekit.NodeID, func(token string) error) error) {
+	fake.deleteRoomIfOwnerMutex.Lock()
+	defer fake.deleteRoomIfOwnerMutex.Unlock()
+	fake.DeleteRoomIfOwnerStub = stub
+}
+
+func (fake *FakeObjectStore) DeleteRoomIfOwnerArgsForCall(i int) (context.Context, livekit.RoomName, livekit.NodeID, func(token string) error) {
+	fake.deleteRoomIfOwnerMutex.RLock()
+	defer fake.deleteRoomIfOwnerMutex.RUnlock()
+	argsForCall := fake.deleteRoomIfOwnerArgsForCall[i]
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakeObjectStore) DeleteRoomIfOwnerArgs() []FakeObjectStoreDeleteRoomIfOwnerArgs {
+	fake.deleteRoomIfOwnerMutex.RLock()
+	defer fake.deleteRoomIfOwnerMutex.RUnlock()
+	args := make([]FakeObjectStoreDeleteRoomIfOwnerArgs, len(fake.deleteRoomIfOwnerArgsForCall))
+	copy(args, fake.deleteRoomIfOwnerArgsForCall)
+	return args
+}
+
+func (fake *FakeObjectStore) DeleteRoomIfOwnerReturns(result1 error) {
+	fake.deleteRoomIfOwnerMutex.Lock()
+	defer fake.deleteRoomIfOwnerMutex.Unlock()
+	fake.DeleteRoomIfOwnerStub = nil
+	fake.deleteRoomIfOwnerReturns = struct {
+		result1 error
+	}{result1}
+}
+
+func (fake *FakeObjectStore) DeleteRoomIfOwnerReturnsOnCall(i int, result1 error) {
+	fake.deleteRoomIfOwnerMutex.Lock()
+	defer fake.deleteRoomIfOwnerMutex.Unlock()
+	fake.DeleteRoomIfOwnerStub = nil
+	if fake.deleteRoomIfOwnerReturnsOnCall == nil {
+		fake.deleteRoomIfOwnerReturnsOnCall = make(map[int]struct {
+			result1 error
+		})
+	}
+	fake.deleteRoomIfOwnerReturnsOnCall[i] = struct {
+		result1 error
+	}{result1}
+}
+
 func (fake *FakeObjectStore) HasParticipant(arg1 context.Context, arg2 livekit.RoomName, arg3 livekit.ParticipantIdentity) (bool, error) {
 	fake.hasParticipantMutex.Lock()
 	ret, specificReturn := fake.hasParticipantReturnsOnCall[len(fake.hasParticipantArgsForCall)]
-	fake.hasParticipantArgsForCall = append(fake.hasParticipantArgsForCall, struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 livekit.ParticipantIdentity
-	}{arg1, arg2, arg3})
+	fake.hasParticipantArgsForCall = append(fake.hasParticipantArgsForCall, FakeObjectStoreHasParticipantArgs{arg1, arg2, arg3})
 	stub := fake.HasParticipantStub
 	fakeReturns := fake.hasParticipantReturns
 	fake.recordInvocation("HasParticipant", []interface{}{arg1, arg2, arg3})
@@ -345,7 +507,15 @@ func (fake *FakeObjectStore) HasParticipantArgsForCall(i int) (context.Context, 
 	fake.hasParticipantMutex.RLock()
 	defer fake.hasParticipantMutex.RUnlock()
 	argsForCall := fake.hasParticipantArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeObjectStore) HasParticipantArgs() []FakeObjectStoreHasParticipantArgs {
+	fake.hasParticipantMutex.RLock()
+	defer fake.hasParticipantMutex.RUnlock()
+	args := make([]FakeObjectStoreHasParticipantArgs, len(fake.hasParticipantArgsForCall))
+	copy(args, fake.hasParticipantArgsForCall)
+	return args
 }
 
 func (fake *FakeObjectStore) HasParticipantReturns(result1 bool, result2 error) {
@@ -377,10 +547,7 @@ func (fake *FakeObjectStore) HasParticipantReturnsOnCall(i int, result1 bool, re
 func (fake *FakeObjectStore) ListParticipants(arg1 context.Context, arg2 livekit.RoomName) ([]*livekit.ParticipantInfo, error) {
 	fake.listParticipantsMutex.Lock()
 	ret, specificReturn := fake.listParticipantsReturnsOnCall[len(fake.listParticipantsArgsForCall)]
-	fake.listParticipantsArgsForCall = append(fake.listParticipantsArgsForCall, struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-	}{arg1, arg2})
+	fake.listParticipantsArgsForCall = append(fake.listParticipantsArgsForCall, FakeObjectStoreListParticipantsArgs{arg1, arg2})
 	stub := fake.ListParticipantsStub
 	fakeReturns := fake.listParticipantsReturns
 	fake.recordInvocation("ListParticipants", []interface{}{arg1, arg2})
@@ -410,7 +577,15 @@ func (fake *FakeObjectStore) ListParticipantsArgsForCall(i int) (context.Context
 	fake.listParticipantsMutex.RLock()
 	defer fake.listParticipantsMutex.RUnlock()
 	argsForCall := fake.listParticipantsArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeObjectStore) ListParticipantsArgs() []FakeObjectStoreListParticipantsArgs {
+	fake.listParticipantsMutex.RLock()
+	defer fake.listParticipantsMutex.RUnlock()
+	args := make([]FakeObjectStoreListParticipantsArgs, len(fake.listParticipantsArgsForCall))
+	copy(args, fake.listParticipantsArgsForCall)
+	return args
 }
 
 func (fake *FakeObjectStore) ListParticipantsReturns(result1 []*livekit.ParticipantInfo, result2 error) {
@@ -447,10 +622,7 @@ func (fake *FakeObjectStore) ListRooms(arg1 context.Context, arg2 []livekit.Room
 	}
 	fake.listRoomsMutex.Lock()
 	ret, specificReturn := fake.listRoomsReturnsOnCall[len(fake.listRoomsArgsForCall)]
-	fake.listRoomsArgsForCall = append(fake.listRoomsArgsForCall, struct {
-		arg1 context.Context
-		arg2 []livekit.RoomName
-	}{arg1, arg2Copy})
+	fake.listRoomsArgsForCall = append(fake.listRoomsArgsForCall, FakeObjectStoreListRoomsArgs{arg1, arg2Copy})
 	stub := fake.ListRoomsStub
 	fakeReturns := fake.listRoomsReturns
 	fake.recordInvocation("ListRooms", []interface{}{arg1, arg2Copy})
@@ -480,7 +652,15 @@ func (fake *FakeObjectStore) ListRoomsArgsForCall(i int) (context.Context, []liv
 	fake.listRoomsMutex.RLock()
 	defer fake.listRoomsMutex.RUnlock()
 	argsForCall := fake.listRoomsArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeObjectStore) ListRoomsArgs() []FakeObjectStoreListRoomsArgs {
+	fake.listRoomsMutex.RLock()
+	defer fake.listRoomsMutex.RUnlock()
+	args := make([]FakeObjectStoreListRoomsArgs, len(fake.listRoomsArgsForCall))
+	copy(args, fake.listRoomsArgsForCall)
+	return args
 }
 
 func (fake *FakeObjectStore) ListRoomsReturns(result1 []*livekit.Room, result2 error) {
@@ -512,11 +692,7 @@ func (fake *FakeObjectStore) ListRoomsReturnsOnCall(i int, result1 []*livekit.Ro
 func (fake *FakeObjectStore) LoadParticipant(arg1 context.Context, arg2 livekit.RoomName, arg3 livekit.ParticipantIdentity) (*livekit.ParticipantInfo, error) {
 	fake.loadParticipantMutex.Lock()
 	ret, specificReturn := fake.loadParticipantReturnsOnCall[len(fake.loadParticipantArgsForCall)]
-	fake.loadParticipantArgsForCall = append(fake.loadParticipantArgsForCall, struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 livekit.ParticipantIdentity
-	}{arg1, arg2, arg3})
+	fake.loadParticipantArgsForCall = append(fake.loadParticipantArgsForCall, FakeObjectStoreLoadParticipantArgs{arg1, arg2, arg3})
 	stub := fake.LoadParticipantStub
 	fakeReturns := fake.loadParticipantReturns
 	fake.recordInvocation("LoadParticipant", []interface{}{arg1, arg2, arg3})
@@ -546,7 +722,15 @@ func (fake *FakeObjectStore) LoadParticipantArgsForCall(i int) (context.Context,
 	fake.loadParticipantMutex.RLock()
 	defer fake.loadParticipantMutex.RUnlock()
 	argsForCall := fake.loadParticipantArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeObjectStore) LoadParticipantArgs() []FakeObjectStoreLoadParticipantArgs {
+	fake.loadParticipantMutex.RLock()
+	defer fake.loadParticipantMutex.RUnlock()
+	args := make([]FakeObjectStoreLoadParticipantArgs, len(fake.loadParticipantArgsForCall))
+	copy(args, fake.loadParticipantArgsForCall)
+	return args
 }
 
 func (fake *FakeObjectStore) LoadParticipantReturns(result1 *livekit.ParticipantInfo, result2 error) {
@@ -578,11 +762,7 @@ func (fake *FakeObjectStore) LoadParticipantReturnsOnCall(i int, result1 *liveki
 func (fake *FakeObjectStore) LoadRoom(arg1 context.Context, arg2 livekit.RoomName, arg3 bool) (*livekit.Room, *livekit.RoomInternal, error) {
 	fake.loadRoomMutex.Lock()
 	ret, specificReturn := fake.loadRoomReturnsOnCall[len(fake.loadRoomArgsForCall)]
-	fake.loadRoomArgsForCall = append(fake.loadRoomArgsForCall, struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 bool
-	}{arg1, arg2, arg3})
+	fake.loadRoomArgsForCall = append(fake.loadRoomArgsForCall, FakeObjectStoreLoadRoomArgs{arg1, arg2, arg3})
 	stub := fake.LoadRoomStub
 	fakeReturns := fake.loadRoomReturns
 	fake.recordInvocation("LoadRoom", []interface{}{arg1, arg2, arg3})
@@ -612,7 +792,15 @@ func (fake *FakeObjectStore) LoadRoomArgsForCall(i int) (context.Context, liveki
 	fake.loadRoomMutex.RLock()
 	defer fake.loadRoomMutex.RUnlock()
 	argsForCall := fake.loadRoomArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeObjectStore) LoadRoomArgs() []FakeObjectStoreLoadRoomArgs {
+	fake.loadRoomMutex.RLock()
+	defer fake.loadRoomMutex.RUnlock()
+	args := make([]FakeObjectStoreLoadRoomArgs, len(fake.loadRoomArgsForCall))
+	copy(args, fake.loadRoomArgsForCall)
+	return args
 }
 
 func (fake *FakeObjectStore) LoadRoomReturns(result1 *livekit.Room, result2 *livekit.RoomInternal, result3 error) {
@@ -647,11 +835,7 @@ func (fake *FakeObjectStore) LoadRoomReturnsOnCall(i int, result1 *livekit.Room,
 func (fake *FakeObjectStore) LockRoom(arg1 context.Context, arg2 livekit.RoomName, arg3 time.Duration) (string, error) {
 	fake.lockRoomMutex.Lock()
 	ret, specificReturn := fake.lockRoomReturnsOnCall[len(fake.lockRoomArgsForCall)]
-	fake.lockRoomArgsForCall = append(fake.lockRoomArgsForCall, struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 time.Duration
-	}{arg1, arg2, arg3})
+	fake.lockRoomArgsForCall = append(fake.lockRoomArgsForCall, FakeObjectStoreLockRoomArgs{arg1, arg2, arg3})
 	stub := fake.LockRoomStub
 	fakeReturns := fake.lockRoomReturns
 	fake.recordInvocation("LockRoom", []interface{}{arg1, arg2, arg3})
@@ -681,7 +865,15 @@ func (fake *FakeObjectStore) LockRoomArgsForCall(i int) (context.Context, liveki
 	fake.lockRoomMutex.RLock()
 	defer fake.lockRoomMutex.RUnlock()
 	argsForCall := fake.lockRoomArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeObjectStore) LockRoomArgs() []FakeObjectStoreLockRoomArgs {
+	fake.lockRoomMutex.RLock()
+	defer fake.lockRoomMutex.RUnlock()
+	args := make([]FakeObjectStoreLockRoomArgs, len(fake.lockRoomArgsForCall))
+	copy(args, fake.lockRoomArgsForCall)
+	return args
 }
 
 func (fake *FakeObjectStore) LockRoomReturns(result1 string, result2 error) {
@@ -710,13 +902,147 @@ func (fake *FakeObjectStore) LockRoomReturnsOnCall(i int, result1 string, result
 	}{result1, result2}
 }
 
+func (fake *FakeObjectStore) RepairParticipant(arg1 context.Context, arg2 livekit.RoomName, arg3 *livekit.ParticipantInfo, arg4 *livekit.ParticipantInfo) (bool, error) {
+	fake.repairParticipantMutex.Lock()
+	ret, specificReturn := fake.repairParticipantReturnsOnCall[len(fake.repairParticipantArgsForCall)]
+	fake.repairParticipantArgsForCall = append(fake.repairParticipantArgsForCall, FakeObjectStoreRepairParticipantArgs{arg1, arg2, arg3, arg4})
+	stub := fake.RepairParticipantStub
+	fakeReturns := fake.repairParticipantReturns
+	fake.recordInvocation("RepairParticipant", []interface{}{arg1, arg2, arg3, arg4})
+	fake.repairParticipantMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2, arg3, arg4)
+	}
+	if specificReturn {
+		return ret.result1, ret.result2
+	}
+	return fakeReturns.result1, fakeReturns.result2
+}
+
+func (fake *FakeObjectStore) RepairParticipantCallCount() int {
+	fake.repairParticipantMutex.RLock()
+	defer fake.repairParticipantMutex.RUnlock()
+	return len(fake.repairParticipantArgsForCall)
+}
+
+func (fake *FakeObjectStore) RepairParticipantCalls(stub func(context.Context, livekit.RoomName, *livekit.ParticipantInfo, *livekit.ParticipantInfo) (bool, error)) {
+	fake.repairParticipantMutex.Lock()
+	defer fake.repairParticipantMutex.Unlock()
+	fake.RepairParticipantStub = stub
+}
+
+func (fake *FakeObjectStore) RepairParticipantArgsForCall(i int) (context.Context, livekit.RoomName, *livekit.ParticipantInfo, *livekit.ParticipantInfo) {
+	fake.repairParticipantMutex.RLock()
+	defer fake.repairParticipantMutex.RUnlock()
+	argsForCall := fake.repairParticipantArgsForCall[i]
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakeObjectStore) RepairParticipantArgs() []FakeObjectStoreRepairParticipantArgs {
+	fake.repairParticipantMutex.RLock()
+	defer fake.repairParticipantMutex.RUnlock()
+	args := make([]FakeObjectStoreRepairParticipantArgs, len(fake.repairParticipantArgsForCall))
+	copy(args, fake.repairParticipantArgsForCall)
+	return args
+}
+
+func (fake *FakeObjectStore) RepairParticipantReturns(result1 bool, result2 error) {
+	fake.repairParticipantMutex.Lock()
+	defer fake.repairParticipantMutex.Unlock()
+	fake.RepairParticipantStub = nil
+	fake.repairParticipantReturns = struct {
+		result1 bool
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeObjectStore) RepairParticipantReturnsOnCall(i int, result1 bool, result2 error) {
+	fake.repairParticipantMutex.Lock()
+	defer fake.repairParticipantMutex.Unlock()
+	fake.RepairParticipantStub = nil
+	if fake.repairParticipantReturnsOnCall == nil {
+		fake.repairParticipantReturnsOnCall = make(map[int]struct {
+			result1 bool
+			result2 error
+		})
+	}
+	fake.repairParticipantReturnsOnCall[i] = struct {
+		result1 bool
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeObjectStore) RepairRoom(arg1 context.Context, arg2 livekit.RoomName, arg3 service.RoomSnapshot) error {
+	fake.repairRoomMutex.Lock()
+	ret, specificReturn := fake.repairRoomReturnsOnCall[len(fake.repairRoomArgsForCall)]
+	fake.repairRoomArgsForCall = append(fake.repairRoomArgsForCall, FakeObjectStoreRepairRoomArgs{arg1, arg2, arg3})
+	stub := fake.RepairRoomStub
+	fakeReturns := fake.repairRoomReturns
+	fake.recordInvocation("RepairRoom", []interface{}{arg1, arg2, arg3})
+	fake.repairRoomMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2, arg3)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *FakeObjectStore) RepairRoomCallCount() int {
+	fake.repairRoomMutex.RLock()
+	defer fake.repairRoomMutex.RUnlock()
+	return len(fake.repairRoomArgsForCall)
+}
+
+func (fake *FakeObjectStore) RepairRoomCalls(stub func(context.Context, livekit.RoomName, service.RoomSnapshot) error) {
+	fake.repairRoomMutex.Lock()
+	defer fake.repairRoomMutex.Unlock()
+	fake.RepairRoomStub = stub
+}
+
+func (fake *FakeObjectStore) RepairRoomArgsForCall(i int) (context.Context, livekit.RoomName, service.RoomSnapshot) {
+	fake.repairRoomMutex.RLock()
+	defer fake.repairRoomMutex.RUnlock()
+	argsForCall := fake.repairRoomArgsForCall[i]
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeObjectStore) RepairRoomArgs() []FakeObjectStoreRepairRoomArgs {
+	fake.repairRoomMutex.RLock()
+	defer fake.repairRoomMutex.RUnlock()
+	args := make([]FakeObjectStoreRepairRoomArgs, len(fake.repairRoomArgsForCall))
+	copy(args, fake.repairRoomArgsForCall)
+	return args
+}
+
+func (fake *FakeObjectStore) RepairRoomReturns(result1 error) {
+	fake.repairRoomMutex.Lock()
+	defer fake.repairRoomMutex.Unlock()
+	fake.RepairRoomStub = nil
+	fake.repairRoomReturns = struct {
+		result1 error
+	}{result1}
+}
+
+func (fake *FakeObjectStore) RepairRoomReturnsOnCall(i int, result1 error) {
+	fake.repairRoomMutex.Lock()
+	defer fake.repairRoomMutex.Unlock()
+	fake.RepairRoomStub = nil
+	if fake.repairRoomReturnsOnCall == nil {
+		fake.repairRoomReturnsOnCall = make(map[int]struct {
+			result1 error
+		})
+	}
+	fake.repairRoomReturnsOnCall[i] = struct {
+		result1 error
+	}{result1}
+}
+
 func (fake *FakeObjectStore) RoomExists(arg1 context.Context, arg2 livekit.RoomName) (bool, error) {
 	fake.roomExistsMutex.Lock()
 	ret, specificReturn := fake.roomExistsReturnsOnCall[len(fake.roomExistsArgsForCall)]
-	fake.roomExistsArgsForCall = append(fake.roomExistsArgsForCall, struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-	}{arg1, arg2})
+	fake.roomExistsArgsForCall = append(fake.roomExistsArgsForCall, FakeObjectStoreRoomExistsArgs{arg1, arg2})
 	stub := fake.RoomExistsStub
 	fakeReturns := fake.roomExistsReturns
 	fake.recordInvocation("RoomExists", []interface{}{arg1, arg2})
@@ -746,7 +1072,15 @@ func (fake *FakeObjectStore) RoomExistsArgsForCall(i int) (context.Context, live
 	fake.roomExistsMutex.RLock()
 	defer fake.roomExistsMutex.RUnlock()
 	argsForCall := fake.roomExistsArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeObjectStore) RoomExistsArgs() []FakeObjectStoreRoomExistsArgs {
+	fake.roomExistsMutex.RLock()
+	defer fake.roomExistsMutex.RUnlock()
+	args := make([]FakeObjectStoreRoomExistsArgs, len(fake.roomExistsArgsForCall))
+	copy(args, fake.roomExistsArgsForCall)
+	return args
 }
 
 func (fake *FakeObjectStore) RoomExistsReturns(result1 bool, result2 error) {
@@ -778,11 +1112,7 @@ func (fake *FakeObjectStore) RoomExistsReturnsOnCall(i int, result1 bool, result
 func (fake *FakeObjectStore) StoreParticipant(arg1 context.Context, arg2 livekit.RoomName, arg3 *livekit.ParticipantInfo) error {
 	fake.storeParticipantMutex.Lock()
 	ret, specificReturn := fake.storeParticipantReturnsOnCall[len(fake.storeParticipantArgsForCall)]
-	fake.storeParticipantArgsForCall = append(fake.storeParticipantArgsForCall, struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 *livekit.ParticipantInfo
-	}{arg1, arg2, arg3})
+	fake.storeParticipantArgsForCall = append(fake.storeParticipantArgsForCall, FakeObjectStoreStoreParticipantArgs{arg1, arg2, arg3})
 	stub := fake.StoreParticipantStub
 	fakeReturns := fake.storeParticipantReturns
 	fake.recordInvocation("StoreParticipant", []interface{}{arg1, arg2, arg3})
@@ -812,7 +1142,15 @@ func (fake *FakeObjectStore) StoreParticipantArgsForCall(i int) (context.Context
 	fake.storeParticipantMutex.RLock()
 	defer fake.storeParticipantMutex.RUnlock()
 	argsForCall := fake.storeParticipantArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeObjectStore) StoreParticipantArgs() []FakeObjectStoreStoreParticipantArgs {
+	fake.storeParticipantMutex.RLock()
+	defer fake.storeParticipantMutex.RUnlock()
+	args := make([]FakeObjectStoreStoreParticipantArgs, len(fake.storeParticipantArgsForCall))
+	copy(args, fake.storeParticipantArgsForCall)
+	return args
 }
 
 func (fake *FakeObjectStore) StoreParticipantReturns(result1 error) {
@@ -841,11 +1179,7 @@ func (fake *FakeObjectStore) StoreParticipantReturnsOnCall(i int, result1 error)
 func (fake *FakeObjectStore) StoreRoom(arg1 context.Context, arg2 *livekit.Room, arg3 *livekit.RoomInternal) error {
 	fake.storeRoomMutex.Lock()
 	ret, specificReturn := fake.storeRoomReturnsOnCall[len(fake.storeRoomArgsForCall)]
-	fake.storeRoomArgsForCall = append(fake.storeRoomArgsForCall, struct {
-		arg1 context.Context
-		arg2 *livekit.Room
-		arg3 *livekit.RoomInternal
-	}{arg1, arg2, arg3})
+	fake.storeRoomArgsForCall = append(fake.storeRoomArgsForCall, FakeObjectStoreStoreRoomArgs{arg1, arg2, arg3})
 	stub := fake.StoreRoomStub
 	fakeReturns := fake.storeRoomReturns
 	fake.recordInvocation("StoreRoom", []interface{}{arg1, arg2, arg3})
@@ -875,7 +1209,15 @@ func (fake *FakeObjectStore) StoreRoomArgsForCall(i int) (context.Context, *live
 	fake.storeRoomMutex.RLock()
 	defer fake.storeRoomMutex.RUnlock()
 	argsForCall := fake.storeRoomArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeObjectStore) StoreRoomArgs() []FakeObjectStoreStoreRoomArgs {
+	fake.storeRoomMutex.RLock()
+	defer fake.storeRoomMutex.RUnlock()
+	args := make([]FakeObjectStoreStoreRoomArgs, len(fake.storeRoomArgsForCall))
+	copy(args, fake.storeRoomArgsForCall)
+	return args
 }
 
 func (fake *FakeObjectStore) StoreRoomReturns(result1 error) {
@@ -904,11 +1246,7 @@ func (fake *FakeObjectStore) StoreRoomReturnsOnCall(i int, result1 error) {
 func (fake *FakeObjectStore) UnlockRoom(arg1 context.Context, arg2 livekit.RoomName, arg3 string) error {
 	fake.unlockRoomMutex.Lock()
 	ret, specificReturn := fake.unlockRoomReturnsOnCall[len(fake.unlockRoomArgsForCall)]
-	fake.unlockRoomArgsForCall = append(fake.unlockRoomArgsForCall, struct {
-		arg1 context.Context
-		arg2 livekit.RoomName
-		arg3 string
-	}{arg1, arg2, arg3})
+	fake.unlockRoomArgsForCall = append(fake.unlockRoomArgsForCall, FakeObjectStoreUnlockRoomArgs{arg1, arg2, arg3})
 	stub := fake.UnlockRoomStub
 	fakeReturns := fake.unlockRoomReturns
 	fake.recordInvocation("UnlockRoom", []interface{}{arg1, arg2, arg3})
@@ -938,7 +1276,15 @@ func (fake *FakeObjectStore) UnlockRoomArgsForCall(i int) (context.Context, live
 	fake.unlockRoomMutex.RLock()
 	defer fake.unlockRoomMutex.RUnlock()
 	argsForCall := fake.unlockRoomArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeObjectStore) UnlockRoomArgs() []FakeObjectStoreUnlockRoomArgs {
+	fake.unlockRoomMutex.RLock()
+	defer fake.unlockRoomMutex.RUnlock()
+	args := make([]FakeObjectStoreUnlockRoomArgs, len(fake.unlockRoomArgsForCall))
+	copy(args, fake.unlockRoomArgsForCall)
+	return args
 }
 
 func (fake *FakeObjectStore) UnlockRoomReturns(result1 error) {
@@ -974,9 +1320,18 @@ func (fake *FakeObjectStore) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeObjectStore) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeObjectStore) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

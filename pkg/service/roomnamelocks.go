@@ -22,7 +22,7 @@ import (
 )
 
 // maxRoomNameLocks is how many room names can have a lock at the same time. A name has a lock only
-// while a create or a teardown of that room holds or waits for it.
+// while a create, repair or teardown of that room holds or waits for it.
 var maxRoomNameLocks = 10_000
 
 // roomNameLocks serialize, per room name, registering a room with tearing down a closed one. Every
@@ -67,17 +67,31 @@ func (l *roomNameLocks) lock(ctx context.Context, roomName livekit.RoomName, lim
 
 	select {
 	case rl.held <- struct{}{}:
-		var once sync.Once
-		return func() {
-			once.Do(func() {
-				<-rl.held
-				l.release(roomName, rl)
-			})
-		}, nil
+		return l.unlocker(roomName, rl), nil
 	case <-ctx.Done():
 		l.release(roomName, rl)
 		return nil, ctx.Err()
 	}
+}
+
+// tryLock lets a repair skip busy names without joining the queue.
+func (l *roomNameLocks) tryLock(name livekit.RoomName) (func(), bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.locks[name] != nil || len(l.locks) >= l.max {
+		return nil, false
+	}
+	rl := &roomNameLock{held: make(chan struct{}, 1), refs: 1}
+	rl.held <- struct{}{}
+	l.locks[name] = rl
+	return l.unlocker(name, rl), true
+}
+
+func (l *roomNameLocks) unlocker(name livekit.RoomName, rl *roomNameLock) func() {
+	return sync.OnceFunc(func() {
+		<-rl.held
+		l.release(name, rl)
+	})
 }
 
 func (l *roomNameLocks) release(roomName livekit.RoomName, rl *roomNameLock) {
