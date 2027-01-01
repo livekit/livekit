@@ -329,6 +329,7 @@ func isCandidateEqualTo(c1, c2 *webrtc.ICECandidate) bool {
 		c1.Protocol == c2.Protocol &&
 		c1.Address == c2.Address &&
 		c1.Port == c2.Port &&
+		c1.Component == c2.Component &&
 		c1.Foundation == c2.Foundation &&
 		c1.Priority == c2.Priority &&
 		c1.RelatedAddress == c2.RelatedAddress &&
@@ -411,4 +412,23 @@ func IsICECandidateMDNS(candidate ice.Candidate) bool {
 	}
 
 	return strings.HasSuffix(candidate.Address(), ".local") || strings.HasSuffix(candidate.Address(), ".invalid")
+}
+
+func IsCandidateRTCP(candidate webrtc.ICECandidateInit) bool {
+	c, err := unmarshalICECandidate(candidate)
+	if err != nil {
+		return false
+	}
+
+	return IsICECandidateRTCP(c)
+}
+
+func IsICECandidateRTCP(candidate ice.Candidate) bool {
+	if candidate == nil {
+		// end-of-candidates candidate
+		return false
+	}
+
+	// Note: ice.ComponentRTCP in pion/ice/v4 is 1 (missing iota), so compare against webrtc.ICEComponentRTCP (2).
+	return candidate.Component() == uint16(webrtc.ICEComponentRTCP)
 }
