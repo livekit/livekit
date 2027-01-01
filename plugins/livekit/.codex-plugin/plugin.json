@@ -1,0 +1,45 @@
+{
+  "name": "livekit-server",
+  "version": "1.13.11",
+  "description": "Run, configure, build, and deploy the LiveKit WebRTC SFU server. Skills cover livekit-server --dev, YAML/CLI config, mage/Docker workflows, and self-hosting with Redis, TURN, and Helm.",
+  "author": {
+    "name": "LiveKit",
+    "url": "https://livekit.io"
+  },
+  "homepage": "https://docs.livekit.io/transport/self-hosting/",
+  "repository": "https://github.com/livekit/livekit",
+  "license": "Apache-2.0",
+  "keywords": [
+    "livekit",
+    "webrtc",
+    "sfu",
+    "realtime",
+    "self-hosting",
+    "golang",
+    "docker",
+    "kubernetes",
+    "mcp"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "LiveKit Server",
+    "shortDescription": "Self-host and develop the LiveKit media server",
+    "longDescription": "LiveKit server is the open-source WebRTC SFU that moves realtime audio, video, and data between people, devices, and AI agents. This plugin teaches coding agents how to start livekit-server in development mode, mint access tokens with the LiveKit CLI, shape production YAML (keys, Redis, RTC ports, TURN, webhooks), build and test with mage, and deploy via Docker or Kubernetes. It also wires the LiveKit Docs MCP server so agents can look up current self-hosting and API docs.",
+    "developerName": "LiveKit",
+    "category": "Coding",
+    "capabilities": [
+      "Instructions",
+      "MCP"
+    ],
+    "websiteURL": "https://docs.livekit.io/transport/self-hosting/",
+    "logo": "./assets/logo.png",
+    "composerIcon": "./assets/logo.png",
+    "brandColor": "#1FD5A4",
+    "defaultPrompt": [
+      "Start LiveKit server in --dev mode and create a join token for a test room.",
+      "Turn my single-node config into a Redis-backed multi-node setup with the right ports and TURN.",
+      "Build livekit-server from source with mage and run the short test suite."
+    ]
+  }
+}
