@@ -628,6 +628,14 @@ func TestServerAttributesNotSent(t *testing.T) {
 	require.Len(t, other.Attributes, 2)
 }
 
+func TestServerAttributesDoNotRequireBroadcast(t *testing.T) {
+	attrs := map[string]string{livekit.AttrRTCJoinRequestTime: "1"}
+	require.True(t, newParticipantForTestWithOpts("test", &participantOpts{attributes: attrs}).CanSkipBroadcast())
+
+	attrs["app"] = "a"
+	require.False(t, newParticipantForTestWithOpts("test", &participantOpts{attributes: attrs}).CanSkipBroadcast())
+}
+
 func TestRecentlyDisconnectedKeepsUpdateOrder(t *testing.T) {
 	p := newParticipantForTest("test")
 
@@ -1520,6 +1528,7 @@ type participantOpts struct {
 	publisher       bool
 	clientConf      *livekit.ClientConfiguration
 	clientInfo      *livekit.ClientInfo
+	attributes      map[string]string
 	migration       bool
 	oneShot         bool
 }
@@ -1541,7 +1550,8 @@ func newParticipantForTestWithOpts(identity livekit.ParticipantIdentity, opts *p
 	ff := buffer.NewFactoryOfBufferFactory(500, 200)
 	rtcConf.SetBufferFactory(ff.CreateBufferFactory())
 	grants := &auth.ClaimGrants{
-		Video: &auth.VideoGrant{},
+		Video:      &auth.VideoGrant{},
+		Attributes: opts.attributes,
 	}
 	if opts.permissions != nil {
 		grants.Video.SetCanPublish(opts.permissions.CanPublish)
@@ -2760,6 +2770,37 @@ func TestCloseRecordsUnfinishedPublishesAndSessionStart(t *testing.T) {
 	require.Equal(t, failureSamples+3, promSum(t, "livekit_pubsub_outcome_ms", sampleLabels))
 	require.Equal(t, startSamples+1, promSum(t, "livekit_session_start_time_ms", nil))
 	require.Equal(t, legacySamples+3, promSum(t, "livekit_pubsubtime_ms", legacyLabels))
+
+	// and is reported once
+	tl := p.GetTelemetryListener().(*typesfakes.FakeParticipantTelemetryListener)
+	require.Equal(t, 3, tl.OnTrackPublishUnfinishedCallCount())
+	var migrated, queued int
+	for i := range 3 {
+		_, _, publish := tl.OnTrackPublishUnfinishedArgsForCall(i)
+		require.False(t, publish.Canceled)
+		require.Equal(t, types.ParticipantCloseReasonJoinTimeout.String(), publish.Reason)
+		require.Equal(t, publish.Queued, publish.StartedAt.IsZero())
+		require.True(t, publish.PublisherConnectedAt.IsZero())
+		if publish.Migrated {
+			require.Equal(t, "TR_migrated", publish.Track.Sid)
+			migrated++
+		}
+		if publish.Queued {
+			queued++
+		}
+	}
+	require.Equal(t, 1, migrated)
+	require.Equal(t, 1, queued)
+
+	// a client that leaves cancels its publish
+	p = newParticipantForTest("close-canceled")
+	require.NotNil(t, p.addPendingTrack(&livekit.AddTrackRequest{Cid: "mic", Type: livekit.TrackType_AUDIO, Muted: true}))
+	require.NoError(t, p.Close(false, types.ParticipantCloseReasonClientRequestLeave, false))
+	tl = p.GetTelemetryListener().(*typesfakes.FakeParticipantTelemetryListener)
+	require.Equal(t, 1, tl.OnTrackPublishUnfinishedCallCount())
+	_, _, publish := tl.OnTrackPublishUnfinishedArgsForCall(0)
+	require.True(t, publish.Canceled)
+	require.True(t, publish.Track.Muted)
 }
 
 // promSum adds the values of the counters, or the sample counts of the histograms, named name
@@ -3188,4 +3229,39 @@ func TestMigrationDataCacheDoesNotFlushOnExpiryAfterMigrateOut(t *testing.T) {
 	require.Never(t, func() bool {
 		return len(received) > 0
 	}, 2*shortDuration+40*time.Millisecond, 10*time.Millisecond)
+}
+
+func TestCloseReportsConnectionInterruption(t *testing.T) {
+	for _, tc := range []struct {
+		reason   types.ParticipantCloseReason
+		migrated bool
+	}{
+		{types.ParticipantCloseReasonPeerConnectionDisconnected, false},
+		{types.ParticipantCloseReasonMigrationComplete, true},
+	} {
+		t.Run(tc.reason.String(), func(t *testing.T) {
+			p := newParticipantForTest("test")
+			tl := p.GetTelemetryListener().(*typesfakes.FakeParticipantTelemetryListener)
+
+			// the subscriber never connected, so it is not reported
+			lastReceivedAt := time.Now().Add(-10 * time.Second)
+			p.TransportManager.publisher.setPeerConnectionConnectedAt(lastReceivedAt)
+			p.TransportManager.publisher.interruption.LastReceivedAt = lastReceivedAt
+			p.ICERestart(nil)
+			p.TransportManager.publisher.StartInterruption(true)
+			require.NoError(t, p.Close(false, tc.reason, tc.migrated))
+
+			require.Eventually(t, func() bool {
+				return tl.OnConnectionInterruptedCallCount() == 1
+			}, 5*time.Second, 10*time.Millisecond)
+			pID, interruption := tl.OnConnectionInterruptedArgsForCall(0)
+			require.Equal(t, p.ID(), pID)
+			require.Equal(t, livekit.SignalTarget_PUBLISHER, interruption.Transport)
+			require.Equal(t, lastReceivedAt, interruption.LastReceivedAt)
+			require.True(t, interruption.ResumedAt.After(lastReceivedAt))
+			require.True(t, interruption.ConnectedAt.IsZero())
+			require.Equal(t, tc.reason.String(), interruption.CloseReason)
+			require.Equal(t, tc.migrated, interruption.Migrated)
+		})
+	}
 }

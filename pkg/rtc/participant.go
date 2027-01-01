@@ -428,7 +428,7 @@ func NewParticipant(params ParticipantParams) (*ParticipantImpl, error) {
 		onClose:                       make(map[string]func(types.LocalParticipant)),
 		telemetryGuard:                &telemetry.ReferenceGuard{},
 		nextSubscribedDataTrackHandle: uint16(rand.Intn(256)),
-		requireBroadcast:              params.Grants.Metadata != "" || len(params.Grants.Attributes) != 0,
+		requireBroadcast:              params.Grants.Metadata != "" || HasNonServerAttributes(params.Grants.Attributes),
 		dataBlob: NewParticipantDataBlob(ParticipantDataBlobParams{
 			Logger: params.Logger,
 		}),
@@ -1714,8 +1714,25 @@ func (p *ParticipantImpl) Close(sendLeave bool, reason types.ParticipantCloseRea
 	}
 
 	sdk := p.GetClientInfo().GetSdk()
+	canceled := p.IsConnectionCanceled(reason)
+	var unfinished []telemetry.UnfinishedPublish
 	p.pendingTracksLock.Lock()
-	if p.IsConnectionCanceled(reason) {
+	for _, pti := range p.pendingTracks {
+		for idx, ti := range pti.trackInfos {
+			publish := telemetry.UnfinishedPublish{
+				Track:    proto.CloneOf(ti),
+				Canceled: canceled,
+				Reason:   reason.String(),
+				Migrated: pti.migrated,
+				Queued:   pti.queued || idx > 0,
+			}
+			if idx == 0 {
+				publish.StartedAt = pti.createdAt
+			}
+			unfinished = append(unfinished, publish)
+		}
+	}
+	if canceled {
 		for _, pti := range p.pendingTracks {
 			if len(pti.trackInfos) == 0 {
 				continue
@@ -1747,6 +1764,9 @@ func (p *ParticipantImpl) Close(sendLeave bool, reason types.ParticipantCloseRea
 	p.pendingTracks = make(map[string]*pendingTrackInfo)
 	p.pendingPublishingTracks = make(map[livekit.TrackID]*pendingTrackInfo)
 	p.pendingTracksLock.Unlock()
+	for _, publish := range unfinished {
+		p.reportUnfinishedPublish(publish)
+	}
 
 	p.UpTrackManager.Close(isExpectedToResume)
 	p.UpDataTrackManager.Close()
@@ -1775,6 +1795,13 @@ func (p *ParticipantImpl) Close(sendLeave bool, reason types.ParticipantCloseRea
 	// Close peer connections without blocking participant Close. If peer connections are gathering candidates
 	// Close will block.
 	go func() {
+		isMigrated := reason == types.ParticipantCloseReasonMigrationComplete
+		for _, interruption := range p.TransportManager.EndInterruptions(isMigrated) {
+			interruption.CloseReason = reason.String()
+			interruption.Migrated = isMigrated
+			p.GetTelemetryListener().OnConnectionInterrupted(p.ID(), interruption)
+		}
+
 		p.SubscriptionManager.Close(isExpectedToResume)
 		p.TransportManager.Close()
 
@@ -2200,6 +2227,10 @@ type AnyTransportHandler struct {
 
 func (h AnyTransportHandler) OnFailed(_isShortLived bool, _ici *types.ICEConnectionInfo) {
 	h.p.onAnyTransportFailed()
+}
+
+func (h AnyTransportHandler) OnRecovered(interruption telemetry.ConnectionInterruption) {
+	h.p.GetTelemetryListener().OnConnectionInterrupted(h.p.ID(), interruption)
 }
 
 func (h AnyTransportHandler) OnNegotiationFailed() {
@@ -3403,6 +3434,13 @@ func (p *ParticipantImpl) releasePendingTrackOnUnknownCodecLocked(signalCid stri
 	return true
 }
 
+// reportUnfinishedPublish must be called without pendingTracksLock held
+func (p *ParticipantImpl) reportUnfinishedPublish(publish telemetry.UnfinishedPublish) {
+	publish.EndedAt = time.Now()
+	publish.PublisherConnectedAt = p.TransportManager.PublisherFirstConnectedAt()
+	p.GetTelemetryListener().OnTrackPublishUnfinished(p.ID(), p.Identity(), publish)
+}
+
 // must be called with pendingTracksLock held
 func (p *ParticipantImpl) addReleasedTrackCidsLocked(cids []string) {
 	cids = slices.DeleteFunc(cids, func(cid string) bool { return cid == "" })
@@ -3939,6 +3977,12 @@ func (p *ParticipantImpl) mediaTrackReceived(
 
 		if !isMigrated && p.releasePendingTrackOnUnknownCodecLocked(signalCid, ti, track.ID(), track.Codec().MimeType) {
 			p.pendingTracksLock.Unlock()
+			ti.MimeType = track.Codec().MimeType
+			p.reportUnfinishedPublish(telemetry.UnfinishedPublish{
+				Track:     ti,
+				Reason:    "CODEC_NOT_IN_TRACK_INFO",
+				StartedAt: createdAt,
+			})
 			return nil, false, false, ridsFromSdp
 		}
 
@@ -3976,6 +4020,7 @@ func (p *ParticipantImpl) mediaTrackReceived(
 	}
 	mt.SetPublished(true)
 
+	requestedAt := createdAt
 	if isNewTrack {
 		// if the addTrackRequest is sent before publisher peer connection is established, then it means the client tries to publish
 		// before fully connected, in this case we only record the time when publisher peer connection is established since
@@ -3991,6 +4036,12 @@ func (p *ParticipantImpl) mediaTrackReceived(
 	_, isReceiverAdded := mt.AddReceiver(rtpReceiver, track, mid)
 	if isNewTrack && !isReceiverAdded {
 		p.removeUnboundTrack(mt, isMigrated)
+		p.reportUnfinishedPublish(telemetry.UnfinishedPublish{
+			Track:     mt.ToProto(),
+			Reason:    "RECEIVER_NOT_BOUND",
+			StartedAt: requestedAt,
+			Migrated:  isMigrated,
+		})
 		return nil, false, false, buffer.VideoLayersRid{}
 	}
 

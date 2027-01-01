@@ -1583,6 +1583,128 @@ func TestShutdownICE(t *testing.T) {
 	require.Zero(t, handlerB.OnFailedCallCount())
 }
 
+func TestConnectionInterruption(t *testing.T) {
+	handlerA := &transportfakes.FakeHandler{}
+	transportA, err := NewPCTransport(TransportParams{Config: &WebRTCConfig{}, IsOfferer: true, Handler: handlerA})
+	require.NoError(t, err)
+	defer transportA.Close()
+	_, err = transportA.pc.CreateDataChannel(ReliableDataChannel, nil)
+	require.NoError(t, err)
+
+	handlerB := &transportfakes.FakeHandler{}
+	transportB, err := NewPCTransport(TransportParams{
+		Config:    &WebRTCConfig{},
+		Handler:   handlerB,
+		Transport: livekit.SignalTarget_SUBSCRIBER,
+	})
+	require.NoError(t, err)
+	defer transportB.Close()
+
+	handleICEExchange(t, transportA, transportB, handlerA, handlerB)
+	connectTransports(t, transportA, transportB, handlerA, handlerB, false, 1, 1)
+	require.Zero(t, handlerA.OnRecoveredCallCount())
+	require.Zero(t, handlerB.OnRecoveredCallCount())
+
+	// a resume that does not restart ICE
+	resumedAt := time.Now()
+	transportA.SetResumedAt(resumedAt)
+	transportB.SetResumedAt(resumedAt)
+	_, ok := transportB.EndInterruption()
+	require.False(t, ok)
+
+	// packets came in after the first resume, it counts only if it restarted ICE
+	for _, isICERestart := range []bool{true, false} {
+		firstResumedAt := resumedAt.Add(-time.Hour)
+		transportB.SetResumedAt(firstResumedAt)
+		transportB.StartInterruption(isICERestart)
+		transportB.SetResumedAt(resumedAt)
+		interruption, ok := transportB.EndInterruption()
+		require.True(t, ok)
+		if isICERestart {
+			require.Equal(t, firstResumedAt, interruption.ResumedAt)
+		} else {
+			require.Equal(t, resumedAt, interruption.ResumedAt)
+		}
+	}
+
+	// recovered by an ICE restart, both on the side that offers it and on the side that answers it
+	transportB.SetResumedAt(resumedAt)
+	require.NoError(t, transportA.ICERestart())
+	for _, handler := range []*transportfakes.FakeHandler{handlerA, handlerB} {
+		require.Eventually(t, func() bool {
+			return handler.OnRecoveredCallCount() == 1
+		}, testutils.ConnectTimeout, 10*time.Millisecond, "recovery not reported")
+		interruption := handler.OnRecoveredArgsForCall(0)
+		require.False(t, interruption.LastReceivedAt.IsZero())
+		require.True(t, interruption.ConnectedAt.After(interruption.LastReceivedAt))
+		require.Equal(t, resumedAt, interruption.ResumedAt)
+	}
+	require.Equal(t, livekit.SignalTarget_SUBSCRIBER, handlerB.OnRecoveredArgsForCall(0).Transport)
+
+	// never connected again
+	transportB.ShutdownICE()
+	interruption, ok := transportB.EndInterruption()
+	require.True(t, ok)
+	require.False(t, interruption.LastReceivedAt.IsZero())
+	require.True(t, interruption.ResumedAt.IsZero())
+	require.True(t, interruption.ConnectedAt.IsZero())
+	require.Equal(t, 1, handlerB.OnRecoveredCallCount())
+}
+
+func TestOneShotICERestartInterruption(t *testing.T) {
+	codecs := []*livekit.Codec{{Mime: mime.MimeTypeVP8.String()}}
+	conf := &WebRTCConfig{BufferFactory: buffer.NewFactoryOfBufferFactory(500, 200).CreateBufferFactory()}
+	var clientSettings webrtc.SettingEngine
+	for _, settings := range []*webrtc.SettingEngine{&conf.SettingEngine, &clientSettings} {
+		settings.SetIncludeLoopbackCandidate(true)
+		settings.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
+	}
+	tr, err := NewPCTransport(TransportParams{
+		Config:               conf,
+		EnabledPublishCodecs: codecs, UseOneShotSignallingMode: true, Handler: &transportfakes.FakeHandler{},
+	})
+	require.NoError(t, err)
+	defer tr.Close()
+	var me webrtc.MediaEngine
+	require.NoError(t, registerCodecs(&me, codecs, RTCPFeedbackConfig{}, false))
+	client, err := webrtc.NewAPI(webrtc.WithMediaEngine(&me), webrtc.WithSettingEngine(clientSettings)).NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	defer client.Close()
+	_, err = client.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
+	require.NoError(t, err)
+
+	offer, err := client.CreateOffer(nil)
+	require.NoError(t, err)
+	gathered := webrtc.GatheringCompletePromise(client)
+	require.NoError(t, client.SetLocalDescription(offer))
+	<-gathered
+	require.NoError(t, tr.HandleRemoteDescription(*client.LocalDescription(), 1))
+	answer, _, err := tr.GetAnswer()
+	require.NoError(t, err)
+	require.NoError(t, client.SetRemoteDescription(answer))
+	require.Eventually(t, tr.PeerConnectionHasEverConnected, testutils.ConnectTimeout, 10*time.Millisecond, "client did not connect")
+
+	restart := func(ufrag string, pwd string) {
+		_, err := tr.HandleICERestartSDPFragment(
+			"m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:" + client.GetTransceivers()[0].Mid() + "\r\na=ice-ufrag:" + ufrag + "\r\na=ice-pwd:" + pwd + "\r\n",
+		)
+		require.NoError(t, err)
+	}
+
+	parsed, err := client.LocalDescription().Unmarshal()
+	require.NoError(t, err)
+	ufrag, pwd, err := lksdp.ExtractICECredential(parsed)
+	require.NoError(t, err)
+	restart(ufrag, pwd)
+	_, ok := tr.EndInterruption()
+	require.False(t, ok, "same credentials do not restart ICE")
+
+	restart("restartUfrag", "restartPwd0123456789abcdef")
+	interruption, ok := tr.EndInterruption()
+	require.True(t, ok)
+	require.False(t, interruption.LastReceivedAt.IsZero())
+}
+
 func TestConcurrentOneShotICEFragments(t *testing.T) {
 	codecs := []*livekit.Codec{{Mime: mime.MimeTypeVP8.String()}}
 	tr, err := NewPCTransport(TransportParams{

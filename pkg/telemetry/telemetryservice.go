@@ -26,6 +26,123 @@ import (
 	"github.com/livekit/protocol/webhook"
 )
 
+type JoinResult string
+
+const (
+	JoinResultOK               JoinResult = "ok"
+	JoinResultValidationFailed JoinResult = "validation_failed"
+	JoinResultStartFailed      JoinResult = "start_failed"
+	JoinResultUpgradeFailed    JoinResult = "upgrade_failed"
+	JoinResultResponseFailed   JoinResult = "response_failed"
+	// the participant was turned away, the first response was not a join, or was a leave on a reconnect
+	JoinResultRejected JoinResult = "rejected"
+	// the client went away before the join finished
+	JoinResultCanceled JoinResult = "canceled"
+)
+
+// JoinAttempt describes a finished request to join a room, or to reconnect to it.
+type JoinAttempt struct {
+	Reconnect bool
+	// given by the client, unknown when validation failed
+	ReconnectReason livekit.ReconnectReason
+	Result          JoinResult
+	// HTTP status, set when validation or session start failed
+	StatusCode int
+	// number of tries to start the session, 0 when validation failed
+	ConnectAttempts int
+	StartedAt       time.Time
+	EndedAt         time.Time
+	ConnectionID    livekit.ConnectionID
+
+	// empty when the attempt did not get far enough to know them
+	RoomName      livekit.RoomName
+	RoomID        livekit.RoomID
+	ParticipantID livekit.ParticipantID
+
+	Identity    livekit.ParticipantIdentity
+	Kind        livekit.ParticipantInfo_Kind
+	KindDetails []livekit.ParticipantInfo_KindDetail
+	ClientInfo  *livekit.ClientInfo
+}
+
+// Discovery lists what a client was told about for the first time in one message.
+type Discovery struct {
+	// when the message was written to the client
+	At           time.Time
+	Participants []livekit.ParticipantID
+	// audio and video only, data tracks are not included
+	Tracks []livekit.TrackID
+}
+
+// DiscoveryReport holds the discoveries of a signal connection since its last report.
+// A client that reconnects is told about everything again.
+type DiscoveryReport struct {
+	RoomID livekit.RoomID
+	// the participant that was told
+	ParticipantID livekit.ParticipantID
+	ConnectionID  livekit.ConnectionID
+	Reconnect     bool
+	// server time of the last pong the client got on its previous connection, zero when not known.
+	// Anything sent on that connection after this may not have reached the client
+	LastPongAt  time.Time
+	Discoveries []Discovery
+	// the client was told about more participants than are tracked, the rest are not reported
+	Truncated bool
+	// counts the reports of a signal connection from 1, a gap means that a report was lost
+	Number int
+	// the last report of the signal connection, always sent and can be without discoveries
+	Final bool
+}
+
+// UnfinishedPublish describes a request to publish a track that ended before its media was published.
+type UnfinishedPublish struct {
+	Track *livekit.TrackInfo
+	// the participant left before the publish could be expected to finish, otherwise the publish failed
+	Canceled bool
+	Reason   string
+	// zero for a request that is behind another pending request for the same track
+	StartedAt time.Time
+	EndedAt   time.Time
+	// zero when the publisher never connected
+	PublisherConnectedAt time.Time
+	Migrated             bool
+	// waiting for an earlier publish of the same track to close
+	Queued bool
+}
+
+// CanceledSubscribe describes a subscribe attempt that was given up before it succeeded or failed.
+type CanceledSubscribe struct {
+	// has only the track ID when the track was not found
+	Track *livekit.TrackInfo
+	// nil when the track was not found
+	Publisher *livekit.ParticipantInfo
+	Reason    string
+	StartedAt time.Time
+	EndedAt   time.Time
+	// number of failed tries in this attempt, and the error of the last one
+	FailedTries int
+	LastError   error
+	// the track was added, and the client had not answered yet
+	WaitingForAnswer bool
+	// the server started this attempt after an earlier one ended, the client did not ask again
+	IsResubscribe bool
+}
+
+// ConnectionInterruption describes a time without packets from the client on one of its transports.
+type ConnectionInterruption struct {
+	Transport livekit.SignalTarget
+	// the last media, RTCP or data packet, an idle client can have sent it long before the interruption
+	LastReceivedAt time.Time
+	// the client asked to resume, zero when it did not. Packets can still come in after it, until ICE restarts.
+	ResumedAt time.Time
+	// ICE connected again, zero when the participant closed first
+	ConnectedAt time.Time
+	// why the participant closed, empty when ICE connected again
+	CloseReason string
+	// the participant continues on another node
+	Migrated bool
+}
+
 //go:generate go run github.com/maxbrunsfeld/counterfeiter/v6 -generate
 
 //counterfeiter:generate . TelemetryService
@@ -37,28 +154,39 @@ type TelemetryService interface {
 	RoomStarted(ctx context.Context, room *livekit.Room)
 	RoomEnded(ctx context.Context, room *livekit.Room, reason livekit.RoomEndReason)
 
+	// ParticipantJoinAttempted - a request to join a room, or to reconnect to it, has finished, successfully or not
+	ParticipantJoinAttempted(ctx context.Context, attempt JoinAttempt)
+	// DiscoveryListener returns the function to call with the discoveries of a signal connection, nil to not track them
+	// The function should not block, as it can hold up responses to the client
+	DiscoveryListener(ctx context.Context) func(DiscoveryReport)
 	// ParticipantJoined - a participant establishes signal connection to a room
 	ParticipantJoined(ctx context.Context, room *livekit.Room, participant *livekit.ParticipantInfo, clientInfo *livekit.ClientInfo, clientMeta *livekit.AnalyticsClientMeta, shouldSendEvent bool, guard *ReferenceGuard)
 	// ParticipantActive - a participant establishes media connection
 	ParticipantActive(ctx context.Context, room *livekit.Room, participant *livekit.ParticipantInfo, clientMeta *livekit.AnalyticsClientMeta, isMigration bool, isWarp bool, guard *ReferenceGuard)
 	// ParticipantResumed - there has been an ICE restart or connection resume attempt, and we've received their signal connection
 	ParticipantResumed(ctx context.Context, room *livekit.Room, participant *livekit.ParticipantInfo, nodeID livekit.NodeID, reason livekit.ReconnectReason)
+	// ConnectionInterrupted - an interruption of a participant's transport has ended, with or without a recovery
+	ConnectionInterrupted(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, interruption ConnectionInterruption)
 	// ParticipantLeft - the participant leaves the room, only sent if ParticipantActive has been called before
 	ParticipantLeft(ctx context.Context, room *livekit.Room, participant *livekit.ParticipantInfo, shouldSendEvent bool, guard *ReferenceGuard)
 	// TrackPublishRequested - a publication attempt has been received
 	TrackPublishRequested(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, identity livekit.ParticipantIdentity, track *livekit.TrackInfo, shouldSendEvent bool)
 	// TrackPublished - a publication attempt has been successful
 	TrackPublished(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, identity livekit.ParticipantIdentity, track *livekit.TrackInfo, shouldSendEvent bool)
+	// TrackPublishUnfinished - a publication attempt has failed or was canceled
+	TrackPublishUnfinished(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, identity livekit.ParticipantIdentity, publish UnfinishedPublish)
 	// TrackUnpublished - a participant unpublished a track
 	TrackUnpublished(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, identity livekit.ParticipantIdentity, track *livekit.TrackInfo, wasPublishedLocally bool, shouldSendEvent bool)
-	// TrackSubscribeRequested - a participant requested to subscribe to a track
-	TrackSubscribeRequested(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, track *livekit.TrackInfo)
+	// TrackSubscribeRequested - a participant requested to subscribe to a track, or the server subscribes it again
+	TrackSubscribeRequested(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, track *livekit.TrackInfo, isResubscribe bool)
 	// TrackSubscribed - a participant subscribed to a track successfully
-	TrackSubscribed(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, track *livekit.TrackInfo, publisher *livekit.ParticipantInfo, shouldSendEvent bool)
+	TrackSubscribed(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, track *livekit.TrackInfo, publisher *livekit.ParticipantInfo, shouldSendEvent bool, isResubscribe bool)
 	// TrackUnsubscribed - a participant unsubscribed from a track successfully
 	TrackUnsubscribed(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, track *livekit.TrackInfo, shouldSendEvent bool)
 	// TrackSubscribeFailed - failure to subscribe to a track
-	TrackSubscribeFailed(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, trackID livekit.TrackID, err error, isUserError bool)
+	TrackSubscribeFailed(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, trackID livekit.TrackID, err error, isUserError bool, isResubscribe bool)
+	// TrackSubscribeCanceled - a subscribe attempt was given up before it succeeded or failed
+	TrackSubscribeCanceled(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, subscribe CanceledSubscribe)
 	// TrackMuted - the publisher has muted the Track
 	TrackMuted(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, track *livekit.TrackInfo)
 	// TrackUnmuted - the publisher has muted the Track
@@ -109,11 +237,17 @@ func (n NullTelemetryService) TrackStats(roomID livekit.RoomID, roomName livekit
 func (n NullTelemetryService) RoomStarted(ctx context.Context, room *livekit.Room) {}
 func (n NullTelemetryService) RoomEnded(ctx context.Context, room *livekit.Room, reason livekit.RoomEndReason) {
 }
+func (n NullTelemetryService) ParticipantJoinAttempted(ctx context.Context, attempt JoinAttempt) {}
+func (n NullTelemetryService) DiscoveryListener(ctx context.Context) func(DiscoveryReport) {
+	return nil
+}
 func (n NullTelemetryService) ParticipantJoined(ctx context.Context, room *livekit.Room, participant *livekit.ParticipantInfo, clientInfo *livekit.ClientInfo, clientMeta *livekit.AnalyticsClientMeta, shouldSendEvent bool, guard *ReferenceGuard) {
 }
 func (n NullTelemetryService) ParticipantActive(ctx context.Context, room *livekit.Room, participant *livekit.ParticipantInfo, clientMeta *livekit.AnalyticsClientMeta, isMigration bool, isWarp bool, guard *ReferenceGuard) {
 }
 func (n NullTelemetryService) ParticipantResumed(ctx context.Context, room *livekit.Room, participant *livekit.ParticipantInfo, nodeID livekit.NodeID, reason livekit.ReconnectReason) {
+}
+func (n NullTelemetryService) ConnectionInterrupted(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, interruption ConnectionInterruption) {
 }
 func (n NullTelemetryService) ParticipantLeft(ctx context.Context, room *livekit.Room, participant *livekit.ParticipantInfo, shouldSendEvent bool, guard *ReferenceGuard) {
 }
@@ -121,15 +255,19 @@ func (n NullTelemetryService) TrackPublishRequested(ctx context.Context, room *l
 }
 func (n NullTelemetryService) TrackPublished(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, identity livekit.ParticipantIdentity, track *livekit.TrackInfo, shouldSendEvent bool) {
 }
+func (n NullTelemetryService) TrackPublishUnfinished(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, identity livekit.ParticipantIdentity, publish UnfinishedPublish) {
+}
 func (n NullTelemetryService) TrackUnpublished(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, identity livekit.ParticipantIdentity, track *livekit.TrackInfo, wasPublishedLocally bool, shouldSendEvent bool) {
 }
-func (n NullTelemetryService) TrackSubscribeRequested(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, track *livekit.TrackInfo) {
+func (n NullTelemetryService) TrackSubscribeRequested(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, track *livekit.TrackInfo, isResubscribe bool) {
 }
-func (n NullTelemetryService) TrackSubscribed(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, track *livekit.TrackInfo, publisher *livekit.ParticipantInfo, shouldSendEvent bool) {
+func (n NullTelemetryService) TrackSubscribed(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, track *livekit.TrackInfo, publisher *livekit.ParticipantInfo, shouldSendEvent bool, isResubscribe bool) {
 }
 func (n NullTelemetryService) TrackUnsubscribed(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, track *livekit.TrackInfo, shouldSendEvent bool) {
 }
-func (n NullTelemetryService) TrackSubscribeFailed(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, trackID livekit.TrackID, err error, isUserError bool) {
+func (n NullTelemetryService) TrackSubscribeFailed(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, trackID livekit.TrackID, err error, isUserError bool, isResubscribe bool) {
+}
+func (n NullTelemetryService) TrackSubscribeCanceled(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, subscribe CanceledSubscribe) {
 }
 func (n NullTelemetryService) TrackMuted(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, track *livekit.TrackInfo) {
 }

@@ -75,6 +75,12 @@ func (t *telemetryService) RoomEnded(ctx context.Context, room *livekit.Room, re
 	})
 }
 
+func (t *telemetryService) ParticipantJoinAttempted(ctx context.Context, attempt JoinAttempt) {}
+
+func (t *telemetryService) DiscoveryListener(ctx context.Context) func(DiscoveryReport) {
+	return nil
+}
+
 func (t *telemetryService) ParticipantJoined(
 	ctx context.Context,
 	room *livekit.Room,
@@ -176,6 +182,9 @@ func (t *telemetryService) ParticipantResumed(
 	})
 }
 
+func (t *telemetryService) ConnectionInterrupted(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, interruption ConnectionInterruption) {
+}
+
 func (t *telemetryService) ParticipantLeft(ctx context.Context,
 	room *livekit.Room,
 	participant *livekit.ParticipantInfo,
@@ -274,6 +283,9 @@ func (t *telemetryService) TrackPublished(
 	})
 }
 
+func (t *telemetryService) TrackPublishUnfinished(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, identity livekit.ParticipantIdentity, publish UnfinishedPublish) {
+}
+
 func (t *telemetryService) TrackPublishedUpdate(
 	ctx context.Context,
 	room *livekit.Room,
@@ -306,6 +318,7 @@ func (t *telemetryService) TrackSubscribeRequested(
 	room *livekit.Room,
 	participantID livekit.ParticipantID,
 	track *livekit.TrackInfo,
+	isResubscribe bool,
 ) {
 	t.enqueue(func() {
 		prometheus.RecordTrackSubscribeAttempt()
@@ -322,6 +335,7 @@ func (t *telemetryService) TrackSubscribed(
 	track *livekit.TrackInfo,
 	publisher *livekit.ParticipantInfo,
 	shouldSendEvent bool,
+	isResubscribe bool,
 ) {
 	t.enqueue(func() {
 		prometheus.RecordTrackSubscribeSuccess(track.Type.String())
@@ -343,6 +357,7 @@ func (t *telemetryService) TrackSubscribeFailed(
 	trackID livekit.TrackID,
 	err error,
 	isUserError bool,
+	isResubscribe bool,
 ) {
 	t.enqueue(func() {
 		prometheus.RecordTrackSubscribeFailure(err, isUserError)
@@ -353,6 +368,9 @@ func (t *telemetryService) TrackSubscribeFailed(
 		ev.Error = err.Error()
 		t.SendEvent(ctx, ev)
 	})
+}
+
+func (t *telemetryService) TrackSubscribeCanceled(ctx context.Context, room *livekit.Room, participantID livekit.ParticipantID, subscribe CanceledSubscribe) {
 }
 
 func (t *telemetryService) TrackUnsubscribed(

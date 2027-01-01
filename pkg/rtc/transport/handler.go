@@ -21,6 +21,7 @@ import (
 
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/sfu/streamallocator"
+	"github.com/livekit/livekit-server/pkg/telemetry"
 	"github.com/livekit/protocol/livekit"
 )
 
@@ -38,6 +39,7 @@ type Handler interface {
 	OnInitialConnected()
 	OnFullyEstablished()
 	OnFailed(isShortLived bool, iceConnectionInfo *types.ICEConnectionInfo)
+	OnRecovered(interruption telemetry.ConnectionInterruption)
 	OnTrack(track *webrtc.TrackRemote, rtpReceiver *webrtc.RTPReceiver)
 	OnDataMessage(kind livekit.DataPacket_Kind, data []byte)
 	OnDataMessageUnlabeled(data []byte)
@@ -61,6 +63,7 @@ func (h UnimplementedHandler) OnICECandidate(c *webrtc.ICECandidate, target live
 func (h UnimplementedHandler) OnInitialConnected()                                                {}
 func (h UnimplementedHandler) OnFullyEstablished()                                                {}
 func (h UnimplementedHandler) OnFailed(isShortLived bool)                                         {}
+func (h UnimplementedHandler) OnRecovered(interruption telemetry.ConnectionInterruption)          {}
 func (h UnimplementedHandler) OnTrack(track *webrtc.TrackRemote, rtpReceiver *webrtc.RTPReceiver) {}
 func (h UnimplementedHandler) OnDataMessage(kind livekit.DataPacket_Kind, data []byte)            {}
 func (h UnimplementedHandler) OnDataMessageUnlabeled(data []byte)                                 {}

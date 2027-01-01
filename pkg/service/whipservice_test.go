@@ -20,16 +20,19 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/livekit/protocol/auth"
+	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/rpc"
 	"github.com/livekit/protocol/rpc/rpcfakes"
 	"github.com/livekit/psrpc"
 
 	"github.com/livekit/livekit-server/pkg/config"
+	"github.com/livekit/livekit-server/pkg/routing"
 	"github.com/livekit/livekit-server/pkg/routing/routingfakes"
 	"github.com/livekit/livekit-server/pkg/service"
 	"github.com/livekit/livekit-server/pkg/service/servicefakes"
@@ -120,5 +123,103 @@ func TestWHIPPatchStatus(t *testing.T) {
 
 	t.Run("ice restart error without a code", func(t *testing.T) {
 		require.Equal(t, http.StatusInternalServerError, patch(t, "*", errors.New("bus closed")))
+	})
+}
+
+// whipNode is a node that serves WHIP creates; handle is told which node was asked.
+type whipNode struct {
+	id     livekit.NodeID
+	handle func(id livekit.NodeID) (*rpc.WHIPCreateResponse, error)
+}
+
+func (n whipNode) Create(context.Context, *rpc.WHIPCreateRequest) (*rpc.WHIPCreateResponse, error) {
+	return n.handle(n.id)
+}
+
+// TestWHIPCreateFollowsTheRoomToAnotherNode checks that a WHIP create whose node answers that another
+// node holds the room selects the room's node again and asks that one, and gives up when it keeps
+// being refused.
+func TestWHIPCreateFollowsTheRoomToAnotherNode(t *testing.T) {
+	// post sends a create for a room that node-a holds. reply answers the nth ask, and can move the room to another node
+	post := func(t *testing.T, reply func(asked int, move func(livekit.NodeID)) (*rpc.WHIPCreateResponse, error)) (int, []livekit.NodeID) {
+		conf, err := config.NewConfig("", true, nil, nil)
+		require.NoError(t, err)
+
+		bus := psrpc.NewLocalMessageBus()
+		var mu sync.Mutex
+		var asked []livekit.NodeID
+		holder := livekit.NodeID("node-a")
+		handle := func(id livekit.NodeID) (*rpc.WHIPCreateResponse, error) {
+			mu.Lock()
+			asked = append(asked, id)
+			n := len(asked)
+			mu.Unlock()
+			return reply(n, func(id livekit.NodeID) {
+				mu.Lock()
+				holder = id
+				mu.Unlock()
+			})
+		}
+		for _, id := range []livekit.NodeID{"node-a", "node-b"} {
+			server, err := rpc.NewWHIPServer[livekit.NodeID](whipNode{id: id, handle: handle}, bus)
+			require.NoError(t, err)
+			require.NoError(t, server.RegisterAllCommonTopics(id))
+			t.Cleanup(server.Kill)
+		}
+
+		store := &servicefakes.FakeObjectStore{}
+		store.LoadRoomReturns(nil, nil, service.ErrRoomNotFound)
+		router := &routingfakes.FakeRouter{}
+		router.GetNodeForRoomStub = func(context.Context, livekit.RoomName) (*livekit.Node, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return &livekit.Node{Id: string(holder)}, nil
+		}
+		ra, err := service.NewRoomAllocator(conf, router, store)
+		require.NoError(t, err)
+
+		s, err := service.NewWHIPService(conf, router, ra, rpc.ClientParams{Bus: bus}, nil, nil)
+		require.NoError(t, err)
+		mux := http.NewServeMux()
+		s.SetupRoutes(mux)
+
+		r := httptest.NewRequest(http.MethodPost, "/whip/v1", strings.NewReader("v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"))
+		r.Header.Set("Content-type", "application/sdp")
+		r = r.WithContext(service.WithGrants(context.Background(), &auth.ClaimGrants{Identity: "publisher", Video: &auth.VideoGrant{RoomJoin: true, RoomCreate: true, Room: "room"}}, ""))
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		mu.Lock()
+		defer mu.Unlock()
+		return w.Code, append([]livekit.NodeID(nil), asked...)
+	}
+
+	t.Run("asks the node the room moved to", func(t *testing.T) {
+		code, asked := post(t, func(asked int, move func(livekit.NodeID)) (*rpc.WHIPCreateResponse, error) {
+			if asked == 1 {
+				// another node took the room while node-a waited for a teardown
+				move("node-b")
+				return nil, routing.ErrRoomOnOtherNode
+			}
+			return &rpc.WHIPCreateResponse{AnswerSdp: "v=0", ParticipantId: "PA_publisher"}, nil
+		})
+		require.Equal(t, http.StatusCreated, code)
+		require.Equal(t, []livekit.NodeID{"node-a", "node-b"}, asked)
+	})
+
+	t.Run("gives up when every node refuses", func(t *testing.T) {
+		code, asked := post(t, func(int, func(livekit.NodeID)) (*rpc.WHIPCreateResponse, error) {
+			return nil, routing.ErrRoomOnOtherNode
+		})
+		require.Equal(t, http.StatusServiceUnavailable, code)
+		require.Equal(t, []livekit.NodeID{"node-a", "node-a", "node-a"}, asked)
+		require.Len(t, asked, routing.CreateRoomNodeAttempts)
+	})
+
+	t.Run("does not retry another error", func(t *testing.T) {
+		code, asked := post(t, func(int, func(livekit.NodeID)) (*rpc.WHIPCreateResponse, error) {
+			return nil, psrpc.NewErrorf(psrpc.Aborted, "aborted")
+		})
+		require.Equal(t, http.StatusServiceUnavailable, code)
+		require.Equal(t, []livekit.NodeID{"node-a"}, asked)
 	})
 }

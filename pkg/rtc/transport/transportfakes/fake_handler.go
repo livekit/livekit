@@ -7,6 +7,7 @@ import (
 	"github.com/livekit/livekit-server/pkg/rtc/transport"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/sfu/streamallocator"
+	"github.com/livekit/livekit-server/pkg/telemetry"
 	"github.com/livekit/protocol/livekit"
 	webrtc "github.com/pion/webrtc/v4"
 )
@@ -66,6 +67,9 @@ type FakeHandler struct {
 	onOfferReturnsOnCall map[int]struct {
 		result1 error
 	}
+	OnRecoveredStub                        func(telemetry.ConnectionInterruption)
+	onRecoveredMutex                       sync.RWMutex
+	onRecoveredArgsForCall                 []FakeHandlerOnRecoveredArgs
 	OnSetRemoteDescriptionOfferStub        func()
 	onSetRemoteDescriptionOfferMutex       sync.RWMutex
 	onSetRemoteDescriptionOfferArgsForCall []struct{}
@@ -149,6 +153,11 @@ type FakeHandlerOnOfferArgs struct {
 	Arg1 webrtc.SessionDescription
 	Arg2 uint32
 	Arg3 map[string]string
+}
+
+// FakeHandlerOnRecoveredArgs holds the arguments of one call to OnRecovered.
+type FakeHandlerOnRecoveredArgs struct {
+	Arg1 telemetry.ConnectionInterruption
 }
 
 // FakeHandlerOnStreamStateChangeArgs holds the arguments of one call to OnStreamStateChange.
@@ -684,6 +693,44 @@ func (fake *FakeHandler) OnOfferReturnsOnCall(i int, result1 error) {
 	fake.onOfferReturnsOnCall[i] = struct {
 		result1 error
 	}{result1}
+}
+
+func (fake *FakeHandler) OnRecovered(arg1 telemetry.ConnectionInterruption) {
+	fake.onRecoveredMutex.Lock()
+	fake.onRecoveredArgsForCall = append(fake.onRecoveredArgsForCall, FakeHandlerOnRecoveredArgs{arg1})
+	stub := fake.OnRecoveredStub
+	fake.recordInvocation("OnRecovered", []interface{}{arg1})
+	fake.onRecoveredMutex.Unlock()
+	if stub != nil {
+		stub(arg1)
+	}
+}
+
+func (fake *FakeHandler) OnRecoveredCallCount() int {
+	fake.onRecoveredMutex.RLock()
+	defer fake.onRecoveredMutex.RUnlock()
+	return len(fake.onRecoveredArgsForCall)
+}
+
+func (fake *FakeHandler) OnRecoveredCalls(stub func(telemetry.ConnectionInterruption)) {
+	fake.onRecoveredMutex.Lock()
+	defer fake.onRecoveredMutex.Unlock()
+	fake.OnRecoveredStub = stub
+}
+
+func (fake *FakeHandler) OnRecoveredArgsForCall(i int) telemetry.ConnectionInterruption {
+	fake.onRecoveredMutex.RLock()
+	defer fake.onRecoveredMutex.RUnlock()
+	argsForCall := fake.onRecoveredArgsForCall[i]
+	return argsForCall.Arg1
+}
+
+func (fake *FakeHandler) OnRecoveredArgs() []FakeHandlerOnRecoveredArgs {
+	fake.onRecoveredMutex.RLock()
+	defer fake.onRecoveredMutex.RUnlock()
+	args := make([]FakeHandlerOnRecoveredArgs, len(fake.onRecoveredArgsForCall))
+	copy(args, fake.onRecoveredArgsForCall)
+	return args
 }
 
 func (fake *FakeHandler) OnSetRemoteDescriptionOffer() {

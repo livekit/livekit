@@ -145,6 +145,10 @@ type Room struct {
 	publisherUpdatesFlushQueued bool
 
 	closed chan struct{}
+	// cleaned is closed once the room's state (store, routing, manager entry) has been torn down.
+	cleaned     chan struct{}
+	cleanedOnce sync.Once
+	cleanupErr  error
 
 	trailer []byte
 
@@ -301,6 +305,7 @@ func NewRoom(
 		batchedUpdates:                       make(map[livekit.ParticipantIdentity]*ParticipantUpdate),
 		publisherUpdatesSentAt:               make(map[livekit.ParticipantIdentity]time.Time),
 		closed:                               make(chan struct{}),
+		cleaned:                              make(chan struct{}),
 		trailer:                              []byte(utils.RandomSecret()),
 		disconnectSignalOnResumeParticipants: make(map[livekit.ParticipantIdentity]time.Time),
 		disconnectSignalOnResumeNoMessagesParticipants: make(map[livekit.ParticipantIdentity]*disconnectSignalOnResumeNoMessages),
@@ -846,6 +851,20 @@ func (r *Room) Close(reason types.RoomCloseReason) {
 	if r.onClose != nil {
 		r.onClose(reason)
 	}
+}
+
+// Cleaned returns a channel closed once the room's shared state has been torn down after Close.
+func (r *Room) Cleaned() <-chan struct{} { return r.cleaned }
+
+// CleanupError returns the error of the teardown. It is only valid once Cleaned is closed.
+func (r *Room) CleanupError() error { return r.cleanupErr }
+
+// MarkCleaned is called by the room manager once teardown has finished, with its result.
+func (r *Room) MarkCleaned(err error) {
+	r.cleanedOnce.Do(func() {
+		r.cleanupErr = err
+		close(r.cleaned)
+	})
 }
 
 func (r *Room) OnClose(f func(types.RoomCloseReason)) {
@@ -2246,6 +2265,10 @@ func (l participantTelemetryListener) eventRoom() *livekit.Room {
 	}
 }
 
+func (l participantTelemetryListener) OnConnectionInterrupted(pID livekit.ParticipantID, interruption telemetry.ConnectionInterruption) {
+	l.room.telemetry.ConnectionInterrupted(context.Background(), l.eventRoom(), pID, interruption)
+}
+
 func (l participantTelemetryListener) OnTrackPublishRequested(pID livekit.ParticipantID, identity livekit.ParticipantIdentity, ti *livekit.TrackInfo, shouldSendEvent bool) {
 	l.room.telemetry.TrackPublishRequested(context.Background(), l.eventRoom(), pID, identity, ti, shouldSendEvent)
 }
@@ -2254,24 +2277,32 @@ func (l participantTelemetryListener) OnTrackPublished(pID livekit.ParticipantID
 	l.room.telemetry.TrackPublished(context.Background(), l.eventRoom(), pID, identity, ti, shouldSendEvent)
 }
 
+func (l participantTelemetryListener) OnTrackPublishUnfinished(pID livekit.ParticipantID, identity livekit.ParticipantIdentity, publish telemetry.UnfinishedPublish) {
+	l.room.telemetry.TrackPublishUnfinished(context.Background(), l.eventRoom(), pID, identity, publish)
+}
+
 func (l participantTelemetryListener) OnTrackUnpublished(pID livekit.ParticipantID, identity livekit.ParticipantIdentity, ti *livekit.TrackInfo, wasPublishedLocally bool, shouldSendEvent bool) {
 	l.room.telemetry.TrackUnpublished(context.Background(), l.eventRoom(), pID, identity, ti, wasPublishedLocally, shouldSendEvent)
 }
 
-func (l participantTelemetryListener) OnTrackSubscribeRequested(pID livekit.ParticipantID, ti *livekit.TrackInfo) {
-	l.room.telemetry.TrackSubscribeRequested(context.Background(), l.eventRoom(), pID, ti)
+func (l participantTelemetryListener) OnTrackSubscribeRequested(pID livekit.ParticipantID, ti *livekit.TrackInfo, isResubscribe bool) {
+	l.room.telemetry.TrackSubscribeRequested(context.Background(), l.eventRoom(), pID, ti, isResubscribe)
 }
 
-func (l participantTelemetryListener) OnTrackSubscribed(pID livekit.ParticipantID, ti *livekit.TrackInfo, publisherInfo *livekit.ParticipantInfo, shouldSendEvent bool) {
-	l.room.telemetry.TrackSubscribed(context.Background(), l.eventRoom(), pID, ti, publisherInfo, shouldSendEvent)
+func (l participantTelemetryListener) OnTrackSubscribed(pID livekit.ParticipantID, ti *livekit.TrackInfo, publisherInfo *livekit.ParticipantInfo, shouldSendEvent bool, isResubscribe bool) {
+	l.room.telemetry.TrackSubscribed(context.Background(), l.eventRoom(), pID, ti, publisherInfo, shouldSendEvent, isResubscribe)
 }
 
 func (l participantTelemetryListener) OnTrackUnsubscribed(pID livekit.ParticipantID, ti *livekit.TrackInfo, shouldSendEvent bool) {
 	l.room.telemetry.TrackUnsubscribed(context.Background(), l.eventRoom(), pID, ti, shouldSendEvent)
 }
 
-func (l participantTelemetryListener) OnTrackSubscribeFailed(pID livekit.ParticipantID, trackID livekit.TrackID, err error, isUserError bool) {
-	l.room.telemetry.TrackSubscribeFailed(context.Background(), l.eventRoom(), pID, trackID, err, isUserError)
+func (l participantTelemetryListener) OnTrackSubscribeFailed(pID livekit.ParticipantID, trackID livekit.TrackID, err error, isUserError bool, isResubscribe bool) {
+	l.room.telemetry.TrackSubscribeFailed(context.Background(), l.eventRoom(), pID, trackID, err, isUserError, isResubscribe)
+}
+
+func (l participantTelemetryListener) OnTrackSubscribeCanceled(pID livekit.ParticipantID, subscribe telemetry.CanceledSubscribe) {
+	l.room.telemetry.TrackSubscribeCanceled(context.Background(), l.eventRoom(), pID, subscribe)
 }
 
 func (l participantTelemetryListener) OnTrackSubscribeStreamStarted(pID livekit.ParticipantID, ti *livekit.TrackInfo, elapsed time.Duration) {

@@ -83,7 +83,10 @@ func (r *signalClient) StartParticipantSignal(
 	resSource MessageSource,
 	err error,
 ) {
-	connectionID = livekit.ConnectionID(guid.New("CO_"))
+	connectionID = pi.ConnectionID
+	if connectionID == "" {
+		connectionID = livekit.ConnectionID(guid.New("CO_"))
+	}
 	ss, err := pi.ToStartSession(roomName, connectionID)
 	if err != nil {
 		return

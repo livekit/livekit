@@ -134,6 +134,10 @@ type Router interface {
 
 	GetNodeForRoom(ctx context.Context, roomName livekit.RoomName) (*livekit.Node, error)
 	SetNodeForRoom(ctx context.Context, roomName livekit.RoomName, nodeId livekit.NodeID) error
+	// GetOrClaimNodeForRoom records nodeId as the node of the room if the room has none, in one step, and
+	// returns the node recorded for the room afterwards. That is nodeId if the claim succeeded, or the
+	// node that holds the room otherwise.
+	GetOrClaimNodeForRoom(ctx context.Context, roomName livekit.RoomName, nodeId livekit.NodeID) (livekit.NodeID, error)
 	ClearRoomState(ctx context.Context, roomName livekit.RoomName) error
 
 	GetRegion() string
@@ -185,6 +189,8 @@ func CreateRouter(
 // ------------------------------------------------
 
 type ParticipantInit struct {
+	// shared by all tries to start the session, the signal client generates one if empty
+	ConnectionID            livekit.ConnectionID
 	Identity                livekit.ParticipantIdentity
 	Name                    livekit.ParticipantName
 	Reconnect               bool
@@ -304,6 +310,7 @@ func ParticipantInitFromStartSession(ss *livekit.StartSession, region string) (*
 	}
 
 	pi := &ParticipantInit{
+		ConnectionID:            livekit.ConnectionID(ss.ConnectionId),
 		Identity:                livekit.ParticipantIdentity(ss.Identity),
 		Name:                    livekit.ParticipantName(ss.Name),
 		Reconnect:               ss.Reconnect,
