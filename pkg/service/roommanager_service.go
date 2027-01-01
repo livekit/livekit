@@ -85,28 +85,31 @@ func (s whipService) Create(ctx context.Context, req *rpc.WHIPCreateRequest) (*r
 
 	prometheus.IncrementParticipantRtcInit(1)
 
-	if err = s.RoomManager.StartSession(
+	// use the participant of this session: another create for the same identity can already have replaced it in the room
+	room, lp, err := s.RoomManager.startSession(
 		ctx,
 		*pi,
 		routing.NewNullMessageSource(livekit.ConnectionID(req.StartSession.ConnectionId)), // no requestSource
 		routing.NewNullMessageSink(livekit.ConnectionID(req.StartSession.ConnectionId)),   // no responseSink
 		true, // useOneShotSignallingMode
-	); err != nil {
+	)
+	if err != nil {
 		logger.Errorw("whip service: could not start session", err)
 		return nil, err
 	}
 
-	room := s.RoomManager.GetRoom(ctx, livekit.RoomName(req.StartSession.RoomName))
-	if room == nil {
-		logger.Errorw("whip service: could not find room", nil, "room", req.StartSession.RoomName)
-		return nil, ErrRoomNotFound
-	}
-
-	lp := room.GetParticipant(pi.Identity)
 	if lp == nil {
-		room.Logger().Errorw("whip service: could not find local participant", nil, "participant", pi.Identity)
+		room.Logger().Errorw("whip service: no participant, the request has no identity", nil)
 		return nil, ErrParticipantNotFound
 	}
+
+	// on failure, the caller gets no answer and no resource to delete, so do not leave the participant in the room
+	created := false
+	defer func() {
+		if !created {
+			room.RemoveParticipant(pi.Identity, lp.ID(), types.ParticipantCloseReasonJoinFailed)
+		}
+	}()
 
 	if err := lp.HandleOffer(&livekit.SessionDescription{
 		Type: webrtc.SDPTypeOffer.String(),
@@ -123,8 +126,6 @@ func (s whipService) Create(ctx context.Context, req *rpc.WHIPCreateRequest) (*r
 	// well-known tracks (i. e. remote participant identity and track names are well known)
 	if err := s.waitForSubscribedTracks(ctx, lp, req.SubscribedParticipantTracks); err != nil {
 		lp.GetLogger().Errorw("whip service: could not subscribe to tracks", err)
-		// the caller gets no answer, so do not leave the participant in the room
-		room.RemoveParticipant(pi.Identity, lp.ID(), types.ParticipantCloseReasonJoinFailed)
 		return nil, err
 	}
 
@@ -179,6 +180,7 @@ func (s whipService) Create(ctx context.Context, req *rpc.WHIPCreateRequest) (*r
 			false,
 		)
 	}
+	created = true
 	return &rpc.WHIPCreateResponse{
 		AnswerSdp:     answer.SDP,
 		ParticipantId: string(lp.ID()),

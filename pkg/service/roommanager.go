@@ -341,11 +341,24 @@ func (r *RoomManager) StartSession(
 	responseSink routing.MessageSink,
 	useOneShotSignallingMode bool,
 ) error {
+	_, _, err := r.startSession(ctx, pi, requestSource, responseSink, useOneShotSignallingMode)
+	return err
+}
+
+// startSession is StartSession, but also returns the room and the participant of the session. Looking them
+// up afterwards could find a later session of the same identity. The participant is nil if pi has no identity.
+func (r *RoomManager) startSession(
+	ctx context.Context,
+	pi routing.ParticipantInit,
+	requestSource routing.MessageSource,
+	responseSink routing.MessageSink,
+	useOneShotSignallingMode bool,
+) (*rtc.Room, types.LocalParticipant, error) {
 	sessionStartTime := time.Now()
 
 	if pi.Identity != "" && pi.Grants != nil {
 		if err := CheckConnectLimits(sutils.GetLogger(ctx), r.config.Limit, string(pi.Identity), livekit.RoomName(pi.CreateRoom.GetName()), pi.Grants); err != nil {
-			return err
+			return nil, nil, err
 		}
 	}
 
@@ -355,7 +368,7 @@ func (r *RoomManager) StartSession(
 		if pi.Identity != "" {
 			prometheus.IncrementParticipantRtcCanceled(1, false, pi.Client.GetSdk())
 		}
-		return err
+		return nil, nil, err
 	}
 	defer room.Release()
 
@@ -363,7 +376,7 @@ func (r *RoomManager) StartSession(
 
 	// only create the room, but don't start a participant session
 	if pi.Identity == "" {
-		return nil
+		return room, nil, nil
 	}
 
 	// should not error out, error is logged in iceServersForParticipant even if it fails
@@ -407,7 +420,7 @@ func (r *RoomManager) StartSession(
 					},
 				})
 				prometheus.IncrementParticipantRtcCanceled(1, participant.IsWarpEnabled(), participant.GetClientInfo().GetSdk())
-				return errors.New("could not restart closed participant")
+				return nil, nil, errors.New("could not restart closed participant")
 			}
 
 			participant.GetLogger().Infow(
@@ -429,7 +442,7 @@ func (r *RoomManager) StartSession(
 			); err != nil {
 				participant.GetLogger().Warnw("could not resume participant", err)
 				prometheus.IncrementParticipantRtcCanceled(1, participant.IsWarpEnabled(), participant.GetClientInfo().GetSdk())
-				return err
+				return nil, nil, err
 			}
 			r.telemetry.ParticipantResumed(ctx, room.ToProto(), participant.ToProto(), r.currentNode.NodeID(), pi.ReconnectReason)
 			prometheus.IncrementParticipantRtcActive(1, participant.IsWarpEnabled())
@@ -437,7 +450,7 @@ func (r *RoomManager) StartSession(
 			go room.HandleSyncState(participant, pi.SyncState)
 
 			go r.rtcSessionWorker(room, participant, requestSource)
-			return nil
+			return room, participant, nil
 		}
 
 		// we need to clean up the existing participant, so a new one can join
@@ -465,7 +478,7 @@ func (r *RoomManager) StartSession(
 			},
 		})
 		prometheus.IncrementParticipantRtcCanceled(1, false, pi.Client.GetSdk())
-		return errors.New("could not restart participant")
+		return nil, nil, errors.New("could not restart participant")
 	}
 
 	sid := livekit.ParticipantID(guid.New(utils.ParticipantPrefix))
@@ -599,7 +612,7 @@ func (r *RoomManager) StartSession(
 	})
 	if err != nil {
 		prometheus.IncrementParticipantRtcCanceled(1, enableWarp, pi.Client.GetSdk())
-		return err
+		return nil, nil, err
 	}
 	iceConfig := r.setIceConfig(room.Name(), participant, pi.CandidateProtocol)
 
@@ -615,7 +628,7 @@ func (r *RoomManager) StartSession(
 		pLogger.Errorw("could not join room", err)
 		_ = participant.Close(true, types.ParticipantCloseReasonJoinFailed, false)
 		prometheus.IncrementParticipantRtcCanceled(1, enableWarp, pi.Client.GetSdk())
-		return err
+		return nil, nil, err
 	}
 
 	var participantServerClosers utils.Closers
@@ -627,7 +640,7 @@ func (r *RoomManager) StartSession(
 		pLogger.Errorw("could not join register participant topic", err)
 		_ = participant.Close(true, types.ParticipantCloseReasonMessageBusFailed, false)
 		prometheus.IncrementParticipantRtcCanceled(1, enableWarp, pi.Client.GetSdk())
-		return err
+		return nil, nil, err
 	}
 
 	if useOneShotSignallingMode {
@@ -638,7 +651,7 @@ func (r *RoomManager) StartSession(
 			pLogger.Errorw("could not join register participant topic for rtc rest participant server", err)
 			_ = participant.Close(true, types.ParticipantCloseReasonMessageBusFailed, false)
 			prometheus.IncrementParticipantRtcCanceled(1, enableWarp, pi.Client.GetSdk())
-			return err
+			return nil, nil, err
 		}
 	}
 
@@ -690,7 +703,7 @@ func (r *RoomManager) StartSession(
 	}
 
 	go r.rtcSessionWorker(room, participant, requestSource)
-	return nil
+	return room, participant, nil
 }
 
 // how long a create waits for the teardown of a closed room of the same name

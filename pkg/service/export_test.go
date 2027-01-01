@@ -14,7 +14,12 @@
 
 package service
 
-import "time"
+import (
+	"context"
+	"time"
+
+	"github.com/livekit/protocol/rpc"
+)
 
 // SetNoSubscriberRetry shortens the egress and ingress no-subscriber retries for
 // a test, and returns a func that restores them.
@@ -22,6 +27,11 @@ func SetNoSubscriberRetry(timeout, interval time.Duration) func() {
 	prevTimeout, prevInterval := noSubscriberRetryTimeout, noSubscriberRetryInterval
 	noSubscriberRetryTimeout, noSubscriberRetryInterval = timeout, interval
 	return func() { noSubscriberRetryTimeout, noSubscriberRetryInterval = prevTimeout, prevInterval }
+}
+
+// WHIPCreate calls the WHIP service of the room manager directly.
+func (r *RoomManager) WHIPCreate(ctx context.Context, req *rpc.WHIPCreateRequest) (*rpc.WHIPCreateResponse, error) {
+	return r.whipService.Create(ctx, req)
 }
 
 // SetClosingRoomWait changes how long a create waits for a closing room, and returns a func that
