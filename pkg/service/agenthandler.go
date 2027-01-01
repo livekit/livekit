@@ -89,6 +89,7 @@ type AgentHandler struct {
 	jobToWorker map[livekit.JobID]*agent.Worker
 	keyProvider auth.KeyProvider
 	targetLoad  float32
+	selector    *workerSelector
 
 	endpointRegistry *endpoint.Registry
 	endpointScopes   *EndpointScopes
@@ -138,6 +139,7 @@ func NewAgentHandler(
 		},
 		keyProvider:      keyProvider,
 		targetLoad:       conf.Agents.TargetLoad,
+		selector:         newWorkerSelector(conf.Agents.WorkerSelection),
 		roomTopic:        agent.RoomAgentTopic,
 		publisherTopic:   agent.PublisherAgentTopic,
 		participantTopic: agent.ParticipantAgentTopic,
@@ -326,6 +328,7 @@ func (h *AgentHandler) deregisterWorker(w *agent.Worker) {
 	defer h.mu.Unlock()
 
 	delete(h.workers, w.ID)
+	h.selector.remove(w)
 
 	key := workerKey{w.AgentName, w.Namespace, w.JobType, w.Deployment}
 
@@ -405,7 +408,7 @@ func (h *AgentHandler) JobRequest(ctx context.Context, job *livekit.Job) (*rpc.J
 	key := workerKey{job.AgentName, job.Namespace, job.Type, job.Deployment}
 	attempted := make(map[*agent.Worker]struct{})
 	for {
-		selected, err := h.selectWorkerWeightedByLoad(key, attempted)
+		selected, err := h.selectWorker(key, attempted)
 		if err != nil {
 			logger.Warnw("no worker available to handle job", err)
 			return nil, psrpc.NewError(psrpc.ResourceExhausted, err)
@@ -415,6 +418,7 @@ func (h *AgentHandler) JobRequest(ctx context.Context, job *livekit.Job) (*rpc.J
 		attempted[selected] = struct{}{}
 
 		state, err := selected.AssignJob(ctx, job, nil)
+		h.releaseWorker(selected, err == nil)
 		switch state.GetStatus() {
 		case livekit.JobStatus_JS_RUNNING:
 			logger.Infow("assigned job to worker", "apiKey", selected.APIKey())
@@ -537,7 +541,9 @@ func (h *AgentHandler) DrainConnections(interval time.Duration, force bool) {
 	}
 }
 
-func (h *AgentHandler) selectWorkerWeightedByLoad(key workerKey, ignore map[*agent.Worker]struct{}) (*agent.Worker, error) {
+// selectWorker picks a worker for a job and counts the job against it until
+// releaseWorker is called.
+func (h *AgentHandler) selectWorker(key workerKey, ignore map[*agent.Worker]struct{}) (*agent.Worker, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -546,26 +552,26 @@ func (h *AgentHandler) selectWorkerWeightedByLoad(key workerKey, ignore map[*age
 		return nil, errors.New("no workers available")
 	}
 
-	normalizedLoads := make(map[*agent.Worker]float32)
-	var availableSum float32
+	candidates := make([]workerCandidate, 0, len(workers))
 	for _, w := range workers {
-		if _, ok := ignore[w]; !ok && w.Status() == livekit.WorkerStatus_WS_AVAILABLE {
-			normalizedLoads[w] = max(0, 1-w.Load())
-			availableSum += normalizedLoads[w]
+		if _, ok := ignore[w]; ok || w.Status() != livekit.WorkerStatus_WS_AVAILABLE {
+			continue
+		}
+		if capacity := 1 - w.Load(); capacity > 0 {
+			candidates = append(candidates, workerCandidate{w, capacity})
 		}
 	}
-
-	if availableSum == 0 {
+	if len(candidates) == 0 {
 		return nil, errors.New("no workers with sufficient capacity")
 	}
 
-	currentSum := rand.Float32() * availableSum
-	for w, load := range normalizedLoads {
-		if currentSum -= load; currentSum <= 0 {
-			return w, nil
-		}
-	}
-	return workers[0], nil
+	return h.selector.pick(candidates, len(ignore) != 0), nil
+}
+
+func (h *AgentHandler) releaseWorker(w *agent.Worker, taken bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.selector.release(w, taken)
 }
 
 var _ agent.WorkerSignalHandler = (*agentHandlerWorker)(nil)

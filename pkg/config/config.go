@@ -798,6 +798,10 @@ func NewConfig(confString string, strictMode bool, c *cli.Command, baseFlags []c
 		return nil, fmt.Errorf("could not validate congestion control config: %v", err)
 	}
 
+	if err := conf.Agents.WorkerSelection.Validate(); err != nil {
+		return nil, fmt.Errorf("could not validate agents config: %v", err)
+	}
+
 	conf.NormalizeTURNTTLs()
 
 	if conf.NodeStats.StatsUpdateInterval <= 0 {

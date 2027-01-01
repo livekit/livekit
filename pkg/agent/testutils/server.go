@@ -40,13 +40,15 @@ type TestServer struct {
 }
 
 func NewTestServer(bus psrpc.MessageBus) *TestServer {
+	return NewTestServerWithConfig(bus, agent.Config{TargetLoad: agent.DefaultTargetLoad})
+}
+
+func NewTestServerWithConfig(bus psrpc.MessageBus, conf agent.Config) *TestServer {
 	localNode, _ := routing.NewLocalNode(nil)
 	return NewTestServerWithService(must.Get(service.NewAgentHandler(
 		&config.Config{
 			Region: "test",
-			Agents: agent.Config{
-				TargetLoad: agent.DefaultTargetLoad,
-			},
+			Agents: conf,
 		},
 		localNode,
 		bus,

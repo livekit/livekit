@@ -492,3 +492,15 @@ keys:
 #   # routes). requests larger than this are rejected before their body is decoded, so large messages
 #   # cannot exhaust memory. defaults to 10 MiB, 0 for no limit
 #   max_api_request_body_size: 10485760
+
+# # agent dispatch
+# agents:
+#   # a node whose workers are all at or above this load is not given jobs. defaults to 0.7
+#   target_load: 0.7
+#   # how a node picks one of its available workers for a job. in a multi-node deployment the node is
+#   # picked first, by the capacity its workers have left, and this applies to the workers connected to it
+#   #   weighted_random: at random, weighted by the capacity each worker has left (default)
+#   #   round_robin: in turn, whatever the load, as long as the worker is not full
+#   #   weighted_round_robin: in turn, with a share proportional to the capacity each worker has left
+#   #   least_connections: the worker running the fewest jobs
+#   worker_selection: weighted_random
