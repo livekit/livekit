@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/livekit/livekit-server/pkg/sfu/bwe"
+	"github.com/livekit/livekit-server/pkg/sfu/utils"
 	"github.com/livekit/mediatransportutil"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/utils/mono"
@@ -117,10 +118,10 @@ func (b *Base) SendPacket(p *Packet) (int, error) {
 			}
 			// Include extension space in BWE/probe accounting before patching.
 			if fec.AbsSendTimeExtID != 0 {
-				_ = fec.Header.SetExtension(fec.AbsSendTimeExtID, []byte{0, 0, 0})
+				_ = utils.SetRTPHeaderExtension(fec.Header, fec.AbsSendTimeExtID, []byte{0, 0, 0})
 			}
 			if fec.TransportWideExtID != 0 {
-				_ = fec.Header.SetExtension(fec.TransportWideExtID, []byte{0, 0})
+				_ = utils.SetRTPHeaderExtension(fec.Header, fec.TransportWideExtID, []byte{0, 0})
 			}
 			fec.HeaderSize = fec.Header.MarshalSize()
 			// Charge repair bytes to this send's pacer budget. Repairs immediately

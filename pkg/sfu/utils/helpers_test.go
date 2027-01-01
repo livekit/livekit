@@ -17,6 +17,7 @@ package utils
 import (
 	"testing"
 
+	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 	"github.com/stretchr/testify/require"
 
@@ -111,4 +112,35 @@ func TestIsFECEnabled(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestSetRTPHeaderExtension(t *testing.T) {
+	short, long := []byte{1, 2, 3}, make([]byte, 40)
+	type ext struct {
+		id      uint8
+		payload []byte
+	}
+	for name, exts := range map[string][]ext{
+		"low IDs":                      {{7, short}, {3, short}},
+		"high ID first":                {{16, short}, {3, short}},
+		"high ID after a low one":      {{3, short}, {16, short}},
+		"long payload first":           {{7, long}, {3, short}},
+		"long payload after short one": {{3, short}, {7, long}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hdr := rtp.Header{Version: 2}
+			for _, e := range exts {
+				require.NoError(t, SetRTPHeaderExtension(&hdr, e.id, e.payload))
+			}
+			raw, err := hdr.Marshal()
+			require.NoError(t, err)
+
+			var parsed rtp.Header
+			_, err = parsed.Unmarshal(raw)
+			require.NoError(t, err)
+			for _, e := range exts {
+				require.Equal(t, e.payload, parsed.GetExtension(e.id))
+			}
+		})
+	}
 }
