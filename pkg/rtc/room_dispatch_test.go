@@ -333,3 +333,57 @@ func TestDeleteAgentDispatchWaitsForPendingStore(t *testing.T) {
 	require.Empty(t, dispatches)
 	require.Empty(t, store.dispatches)
 }
+
+// pendingAgentClient launches every job on a dispatcher that the test fills in later.
+type pendingAgentClient struct {
+	completingAgentClient
+	jobs *sutils.IncrementalDispatcher[*livekit.Job]
+}
+
+func (c pendingAgentClient) LaunchJob(context.Context, *agent.JobRequest) *sutils.IncrementalDispatcher[*livekit.Job] {
+	return c.jobs
+}
+
+// The caller marshals the returned dispatch without the room lock, so a job that
+// starts later must not change it.
+func TestReturnedAgentDispatchIsSnapshot(t *testing.T) {
+	newRoom := func(t *testing.T) (*Room, *sutils.IncrementalDispatcher[*livekit.Job]) {
+		room := newRoomWithParticipants(t, testRoomOpts{})
+		jobs := sutils.NewIncrementalDispatcher[*livekit.Job]()
+		t.Cleanup(jobs.Done)
+		room.agentClient = pendingAgentClient{jobs: jobs}
+		room.agentStore = nopAgentStore{}
+		return room, jobs
+	}
+	job := &livekit.Job{Id: "job", State: &livekit.JobState{ParticipantIdentity: "agent"}}
+	requireJobAdded := func(t *testing.T, room *Room) {
+		require.Eventually(t, func() bool {
+			room.lock.RLock()
+			defer room.lock.RUnlock()
+			return room.agentParticpants["agent"] != nil
+		}, time.Second, time.Millisecond)
+	}
+
+	t.Run("create", func(t *testing.T) {
+		room, jobs := newRoom(t)
+		created, err := room.AddAgentDispatch(&livekit.AgentDispatch{Id: "dispatch"})
+		require.NoError(t, err)
+
+		jobs.Add(job)
+		requireJobAdded(t, room)
+		require.Empty(t, created.State.Jobs)
+	})
+
+	t.Run("delete", func(t *testing.T) {
+		room, jobs := newRoom(t)
+		_, err := room.AddAgentDispatch(&livekit.AgentDispatch{Id: "dispatch"})
+		require.NoError(t, err)
+		deleted, err := room.DeleteAgentDispatch("dispatch")
+		require.NoError(t, err)
+
+		// the launch was still pending when the dispatch was deleted
+		jobs.Add(job)
+		requireJobAdded(t, room)
+		require.Empty(t, deleted.State.Jobs)
+	})
+}
