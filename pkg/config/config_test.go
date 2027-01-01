@@ -36,6 +36,38 @@ func TestConfig_UnmarshalKeys(t *testing.T) {
 
 	require.NoError(t, conf.unmarshalKeys("key1: secret1"))
 	require.Equal(t, "secret1", conf.Keys["key1"])
+
+	// secrets that YAML reads as numbers or bools are kept as written,
+	// the same as in the config file and the key file
+	require.NoError(t, conf.unmarshalKeys("key1: 12345678901234567890123456789012\nkey2: true\nkey3: 1e10\nkey4: 0x1F"))
+	require.Equal(t, map[string]string{
+		"key1": "12345678901234567890123456789012",
+		"key2": "true",
+		"key3": "1e10",
+		"key4": "0x1F",
+	}, conf.Keys)
+
+	fileConf, err := NewConfig("keys:\n  key1: 12345678901234567890123456789012\n", true, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, conf.unmarshalKeys("key1: 12345678901234567890123456789012"))
+	require.Equal(t, fileConf.Keys, conf.Keys)
+
+	// a value that is not a scalar is an error, not a silently missing key
+	require.Error(t, conf.unmarshalKeys("key1:\n  nested: secret"))
+
+	// a null secret is left out and a quoted empty one is kept, as before
+	for _, keys := range []string{"key1:", "key1: ", "key1: ~", "key1: null"} {
+		require.NoError(t, conf.unmarshalKeys(keys), keys)
+		require.Empty(t, conf.Keys, keys)
+	}
+	require.NoError(t, conf.unmarshalKeys("key1: ''"))
+	require.Equal(t, map[string]string{"key1": ""}, conf.Keys)
+	require.NoError(t, conf.unmarshalKeys("key1:\nkey2: secret2"))
+	require.Equal(t, map[string]string{"key2": "secret2"}, conf.Keys)
+
+	conf.Development = false
+	require.NoError(t, conf.unmarshalKeys("key1:"))
+	require.ErrorIs(t, conf.ValidateKeys(), ErrKeysNotSet)
 }
 
 func TestConfig_DefaultsKept(t *testing.T) {
