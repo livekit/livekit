@@ -284,8 +284,9 @@ type PCTransport struct {
 	previousTrackDescription map[string]*trackDescription
 	canReuseTransceiver      bool
 
-	preferTCP atomic.Bool
-	closed    core.Fuse
+	preferTCP     atomic.Bool
+	remoteRTCPMux atomic.Bool
+	closed        core.Fuse
 
 	// used to check for offer/answer pairing,
 	// i. e. every offer should have an answer before another offer can be sent
@@ -1849,21 +1850,40 @@ func (t *PCTransport) HandleRemoteDescription(sd webrtc.SessionDescription, remo
 
 		// add remote candidates to ICE connection details
 		if parseErr == nil {
-			addRemoteICECandidates := func(attrs []sdp.Attribute) {
+			rtcpMux := isRTCPMuxAgreed(parsed)
+			t.remoteRTCPMux.Store(rtcpMux)
+			strippedRTCP := false
+			filterOneShotCandidates := func(attrs []sdp.Attribute) []sdp.Attribute {
+				filteredAttrs := make([]sdp.Attribute, 0, len(attrs))
 				for _, a := range attrs {
 					if a.IsICECandidate() {
 						c, err := ice.UnmarshalCandidate(a.Value)
 						if err != nil {
+							filteredAttrs = append(filteredAttrs, a)
 							continue
 						}
-						t.connectionDetails.AddRemoteICECandidate(c, false, false, false)
+						excluded := rtcpMux && types.IsICECandidateRTCP(c)
+						t.connectionDetails.AddRemoteICECandidate(c, excluded, false, false)
+						if excluded {
+							strippedRTCP = true
+							continue
+						}
 					}
+					filteredAttrs = append(filteredAttrs, a)
 				}
+				return filteredAttrs
 			}
 
-			addRemoteICECandidates(parsed.Attributes)
+			parsed.Attributes = filterOneShotCandidates(parsed.Attributes)
 			for _, m := range parsed.MediaDescriptions {
-				addRemoteICECandidates(m.Attributes)
+				m.Attributes = filterOneShotCandidates(m.Attributes)
+			}
+			if strippedRTCP {
+				if bytes, err := parsed.Marshal(); err == nil {
+					sd.SDP = string(bytes)
+				} else {
+					t.params.Logger.Warnw("could not marshal SDP after filtering RTCP candidates", err)
+				}
 			}
 		}
 
@@ -2069,11 +2089,18 @@ func (t *PCTransport) HandleICETrickleSDPFragment(sdpFragment string) error {
 	}
 
 	// add candidates from media description
+	rtcpMux := t.remoteRTCPMux.Load()
 	candidates := parsedFragment.Candidates()
 	for _, ic := range candidates[:t.admitRemoteICECandidates(len(candidates))] {
+		excluded := false
 		c, err := ice.UnmarshalCandidate(ic)
 		if err == nil {
-			t.connectionDetails.AddRemoteICECandidate(c, false, false, false)
+			excluded = rtcpMux && types.IsICECandidateRTCP(c)
+			t.connectionDetails.AddRemoteICECandidate(c, excluded, false, false)
+		}
+		if excluded {
+			t.params.Logger.Debugw("ignoring RTCP ICE candidate in SDP fragment, rtcp-mux agreed", "candidate", ic)
+			continue
 		}
 
 		candidate := webrtc.ICECandidateInit{
@@ -2134,6 +2161,26 @@ func (t *PCTransport) HandleICERestartSDPFragment(sdpFragment string) (string, e
 		t.params.Logger.Warnw("could not patch SDP fragment into remote description", err, "offer", crd, "sdpFragment", sdpFragment)
 		return "", err
 	}
+	rtcpMux := isRTCPMuxAgreed(parsedRemote)
+	t.remoteRTCPMux.Store(rtcpMux)
+	if rtcpMux {
+		stripRTCP := func(attrs []sdp.Attribute) []sdp.Attribute {
+			out := make([]sdp.Attribute, 0, len(attrs))
+			for _, a := range attrs {
+				if a.IsICECandidate() {
+					if c, uErr := ice.UnmarshalCandidate(a.Value); uErr == nil && types.IsICECandidateRTCP(c) {
+						continue
+					}
+				}
+				out = append(out, a)
+			}
+			return out
+		}
+		parsedRemote.Attributes = stripRTCP(parsedRemote.Attributes)
+		for _, m := range parsedRemote.MediaDescriptions {
+			m.Attributes = stripRTCP(m.Attributes)
+		}
+	}
 
 	// Duplicate credential attributes can expand more than the estimate above.
 	// Check the exact size before Marshal allocates the serialized description.
@@ -2168,7 +2215,7 @@ func (t *PCTransport) HandleICERestartSDPFragment(sdpFragment string) (string, e
 		if err != nil {
 			continue
 		}
-		t.connectionDetails.AddRemoteICECandidate(c, false, false, false)
+		t.connectionDetails.AddRemoteICECandidate(c, rtcpMux && types.IsICECandidateRTCP(c), false, false)
 	}
 
 	answer, err := t.pc.CreateAnswer(nil)
@@ -2735,6 +2782,11 @@ func (t *PCTransport) handleRemoteICECandidate(e event) error {
 		filtered = true
 	}
 
+	if t.remoteRTCPMux.Load() && types.IsCandidateRTCP(*c) {
+		t.params.Logger.Debugw("ignoring RTCP ICE candidate, rtcp-mux agreed", "candidate", c.Candidate)
+		filtered = true
+	}
+
 	t.connectionDetails.AddRemoteCandidate(*c, filtered, true, false)
 	if filtered {
 		return nil
@@ -2773,6 +2825,31 @@ func (t *PCTransport) filterCandidates(sd webrtc.SessionDescription, preferTCP, 
 	return t.filterCandidatesParsed(sd, nil, preferTCP, isLocal)
 }
 
+// isRTCPMuxAgreed reports whether the remote session description agrees to
+// multiplex RTP and RTCP on component 1 (RFC 5761 section 5.1.3), or only
+// negotiates non-RTP application media (which uses component 1 exclusively per
+// RFC 8841 section 9.2). Pion always offers and answers rtcp-mux on RTP media.
+func isRTCPMuxAgreed(parsed *sdp.SessionDescription) bool {
+	if parsed == nil {
+		return false
+	}
+	hasActiveMedia := false
+	for _, m := range parsed.MediaDescriptions {
+		_, bundleOnly := m.Attribute("bundle-only")
+		if m.MediaName.Port.Value == 0 && !bundleOnly {
+			continue
+		}
+		hasActiveMedia = true
+		if strings.EqualFold(m.MediaName.Media, "application") {
+			continue
+		}
+		if _, ok := m.Attribute(sdp.AttrKeyRTCPMux); !ok {
+			return false
+		}
+	}
+	return hasActiveMedia
+}
+
 // filterCandidatesParsed filters using an already parsed description when available,
 // the parsed description is modified in place to match the returned SDP
 func (t *PCTransport) filterCandidatesParsed(
@@ -2789,6 +2866,8 @@ func (t *PCTransport) filterCandidatesParsed(
 		}
 	}
 
+	rtcpMux := !isLocal && isRTCPMuxAgreed(parsed)
+
 	filterAttributes := func(attrs []sdp.Attribute) []sdp.Attribute {
 		filteredAttrs := make([]sdp.Attribute, 0, len(attrs))
 		for _, a := range attrs {
@@ -2802,7 +2881,8 @@ func (t *PCTransport) filterCandidatesParsed(
 				excluded :=
 					(preferTCP && !c.NetworkType().IsTCP()) ||
 						(t.params.ExcludeIPv6LocalCandidates && isLocal && c.NetworkType().IsIPv6()) ||
-						(!t.params.Config.UseMDNS && types.IsICECandidateMDNS(c))
+						(!t.params.Config.UseMDNS && types.IsICECandidateMDNS(c)) ||
+						(rtcpMux && types.IsICECandidateRTCP(c))
 				if !excluded {
 					filteredAttrs = append(filteredAttrs, a)
 				}
@@ -3069,6 +3149,9 @@ func (t *PCTransport) isRemoteOfferRestartICE(parsed *sdp.SessionDescription) (s
 }
 
 func (t *PCTransport) setRemoteDescription(sd webrtc.SessionDescription, parsed *sdp.SessionDescription) error {
+	rtcpMux := isRTCPMuxAgreed(parsed)
+	t.remoteRTCPMux.Store(rtcpMux)
+
 	// filter before setting remote description so that pion does not see filtered remote candidates
 	preferTCP := t.preferTCP.Load()
 	if t.isCandidateFilterActive(preferTCP) {
@@ -3104,6 +3187,11 @@ func (t *PCTransport) setRemoteDescription(sd webrtc.SessionDescription, parsed 
 	}
 
 	for _, c := range t.pendingRemoteCandidates {
+		if rtcpMux && types.IsCandidateRTCP(*c) {
+			t.params.Logger.Debugw("ignoring cached RTCP ICE candidate, rtcp-mux agreed", "candidate", c.Candidate)
+			t.connectionDetails.AddRemoteCandidate(*c, true, true, true)
+			continue
+		}
 		if err := t.pc.AddICECandidate(*c); err != nil {
 			t.params.Logger.Warnw("failed to add cached ICE candidate", err, "candidate", c)
 			return errors.Wrap(err, "add ice candidate failed")

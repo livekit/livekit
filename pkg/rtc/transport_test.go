@@ -2176,3 +2176,298 @@ func TestNegotiationTimeoutAnswerRace(t *testing.T) {
 	}
 	time.Sleep(20 * time.Millisecond)
 }
+
+func TestSinglePeerConnectionIgnoresRTCPCandidates(t *testing.T) {
+	for _, delivery := range []string{"in_offer", "trickle_before_offer", "trickle_after_offer", "one_shot"} {
+		t.Run(delivery, func(t *testing.T) {
+			clientSE := webrtc.SettingEngine{}
+			clientSE.SetIncludeLoopbackCandidate(true)
+			clientSE.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() && ip.To4() != nil })
+			clientME := &webrtc.MediaEngine{}
+			require.NoError(t, clientME.RegisterDefaultCodecs())
+			clientAPI := webrtc.NewAPI(webrtc.WithSettingEngine(clientSE), webrtc.WithMediaEngine(clientME))
+			clientPC, err := clientAPI.NewPeerConnection(webrtc.Configuration{})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = clientPC.Close() })
+
+			_, err = clientPC.CreateDataChannel(ReliableDataChannel, nil)
+			require.NoError(t, err)
+			_, err = clientPC.CreateDataChannel(LossyDataChannel, nil)
+			require.NoError(t, err)
+			_, err = clientPC.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
+			require.NoError(t, err)
+
+			offer, err := clientPC.CreateOffer(nil)
+			require.NoError(t, err)
+			gatherDone := webrtc.GatheringCompletePromise(clientPC)
+			require.NoError(t, clientPC.SetLocalDescription(offer))
+			<-gatherDone
+
+			offerWithCandidates := *clientPC.LocalDescription()
+			parsedOffer, err := offerWithCandidates.Unmarshal()
+			require.NoError(t, err)
+			clientUfrag, clientPwd, err := lksdp.ExtractICECredential(parsedOffer)
+			require.NoError(t, err)
+
+			serverSE := webrtc.SettingEngine{}
+			serverSE.SetIncludeLoopbackCandidate(true)
+			serverSE.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() && ip.To4() != nil })
+			conf := &WebRTCConfig{}
+			conf.SettingEngine = serverSE
+			handler := &transportfakes.FakeHandler{}
+
+			oneShot := delivery == "one_shot"
+			tr, err := NewPCTransport(TransportParams{
+				Config:                   conf,
+				IsOfferer:                false,
+				UseOneShotSignallingMode: oneShot,
+				EnabledPublishCodecs: []*livekit.Codec{
+					{Mime: mime.MimeTypeOpus.String()},
+				},
+				Handler: handler,
+			})
+			require.NoError(t, err)
+			t.Cleanup(tr.Close)
+
+			// Simulate Firefox's component 2 (RTCP) UDP socket: it answers STUN checks and
+			// nominates the pair before the answer disables component 2, then drops DTLS/RTP.
+			rtcpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = rtcpConn.Close() })
+			rtcpPort := rtcpConn.LocalAddr().(*net.UDPAddr).Port
+
+			var rtcpChecks atomic.Int32
+			go func() {
+				buf := make([]byte, 1500)
+				for {
+					n, remoteAddr, readErr := rtcpConn.ReadFromUDP(buf)
+					if readErr != nil {
+						return
+					}
+					msg := &stun.Message{Raw: append([]byte(nil), buf[:n]...)}
+					if msg.Decode() != nil || msg.Type != stun.BindingRequest {
+						continue
+					}
+					rtcpChecks.Inc()
+
+					var username stun.Username
+					_ = username.GetFrom(msg)
+					parts := strings.SplitN(string(username), ":", 2)
+
+					res, buildErr := stun.Build(
+						stun.NewType(stun.MethodBinding, stun.ClassSuccessResponse),
+						stun.NewTransactionIDSetter(msg.TransactionID),
+						&stun.XORMappedAddress{IP: remoteAddr.IP, Port: remoteAddr.Port},
+						stun.NewShortTermIntegrity(clientPwd),
+						stun.Fingerprint,
+					)
+					if buildErr == nil {
+						_, _ = rtcpConn.WriteToUDP(res.Raw, remoteAddr)
+					}
+
+					// Nominate component 2 once we have the server's ufrag/pwd from local description.
+					if len(parts) == 2 {
+						if ld := tr.CurrentLocalDescription(); ld != nil {
+							if parsedLD, uErr := ld.Unmarshal(); uErr == nil {
+								if srvUfrag, srvPwd, eErr := lksdp.ExtractICECredential(parsedLD); eErr == nil {
+									nom, nErr := stun.Build(
+										stun.BindingRequest,
+										stun.TransactionID,
+										stun.NewUsername(srvUfrag+":"+clientUfrag),
+										stun.RawAttribute{Type: stun.AttrPriority, Value: []byte{0x7e, 0x7f, 0x00, 0xfe}},
+										stun.RawAttribute{Type: stun.AttrICEControlling, Value: []byte{1, 2, 3, 4, 5, 6, 7, 8}},
+										stun.RawAttribute{Type: stun.AttrUseCandidate},
+										stun.NewShortTermIntegrity(srvPwd),
+										stun.Fingerprint,
+									)
+									if nErr == nil {
+										_, _ = rtcpConn.WriteToUDP(nom.Raw, remoteAddr)
+									}
+								}
+							}
+						}
+					}
+				}
+			}()
+
+			rtcpCandAttr := fmt.Sprintf("999999 2 udp 2122260222 127.0.0.1 %d typ host", rtcpPort)
+			rtcpCandInit := webrtc.ICECandidateInit{Candidate: "candidate:" + rtcpCandAttr}
+
+			// Advertise an unreachable address for component 1 in the offer so clientPC's
+			// real 127.0.0.1 RTP socket is discovered as peer-reflexive (lower priority than
+			// component 2's host candidate), reproducing the Docker bridge topology in #5433.
+			for i, m := range parsedOffer.MediaDescriptions {
+				filtered := m.Attributes[:0]
+				for _, a := range m.Attributes {
+					if a.IsICECandidate() {
+						continue
+					}
+					filtered = append(filtered, a)
+				}
+				filtered = append(filtered, sdp.Attribute{
+					Key:   sdp.AttrKeyCandidate,
+					Value: "111111 1 udp 2122260223 192.0.2.1 50000 typ host",
+				})
+				if i == 0 && (delivery == "in_offer" || oneShot) {
+					filtered = append(filtered, sdp.Attribute{
+						Key:   sdp.AttrKeyCandidate,
+						Value: rtcpCandAttr,
+					})
+				}
+				m.Attributes = filtered
+			}
+			rawOffer, err := parsedOffer.Marshal()
+			require.NoError(t, err)
+			modifiedOffer := webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: string(rawOffer)}
+
+			var candMu sync.Mutex
+			var pendingServerCands []webrtc.ICECandidateInit
+			answerApplied := false
+			answers := make(chan webrtc.SessionDescription, 1)
+			handler.OnAnswerCalls(func(sd webrtc.SessionDescription, _ uint32, _ map[string]string) error {
+				answers <- sd
+				return nil
+			})
+			handler.OnICECandidateCalls(func(c *webrtc.ICECandidate, _ livekit.SignalTarget) error {
+				if c != nil {
+					candMu.Lock()
+					defer candMu.Unlock()
+					if !answerApplied {
+						pendingServerCands = append(pendingServerCands, c.ToJSON())
+						return nil
+					}
+					_ = clientPC.AddICECandidate(c.ToJSON())
+				}
+				return nil
+			})
+
+			if delivery == "trickle_before_offer" {
+				tr.AddICECandidate(rtcpCandInit)
+			}
+
+			require.NoError(t, tr.HandleRemoteDescription(modifiedOffer, 1))
+
+			if delivery == "trickle_after_offer" {
+				tr.AddICECandidate(rtcpCandInit)
+			}
+
+			var answer webrtc.SessionDescription
+			if oneShot {
+				answer, _, err = tr.GetAnswer()
+				require.NoError(t, err)
+				bundleMid, ok := lksdp.GetBundleMid(tr.RemoteOfferParsed())
+				require.True(t, ok)
+				frag := fmt.Sprintf(
+					"m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:%s\r\na=ice-ufrag:%s\r\na=ice-pwd:%s\r\na=candidate:%s\r\n",
+					bundleMid, clientUfrag, clientPwd, rtcpCandAttr,
+				)
+				require.NoError(t, tr.HandleICETrickleSDPFragment(frag))
+			} else {
+				select {
+				case answer = <-answers:
+				case <-time.After(5 * time.Second):
+					t.Fatal("timed out waiting for answer")
+				}
+			}
+
+			candMu.Lock()
+			require.NoError(t, clientPC.SetRemoteDescription(answer))
+			answerApplied = true
+			for _, c := range pendingServerCands {
+				require.NoError(t, clientPC.AddICECandidate(c))
+			}
+			candMu.Unlock()
+
+			connected := false
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if clientPC.ConnectionState() == webrtc.PeerConnectionStateConnected &&
+					tr.pc.ConnectionState() == webrtc.PeerConnectionStateConnected {
+					connected = true
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if !connected {
+				pair, _ := tr.pc.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
+				cpair, _ := clientPC.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
+				t.Fatalf("failed connect: rtcpChecks=%d rtcpPort=%d trICE=%s trDTLS=%s trPC=%s trPair=%+v | clientICE=%s clientDTLS=%s clientPC=%s clientPair=%+v",
+					rtcpChecks.Load(), rtcpPort,
+					tr.pc.ICEConnectionState(), tr.pc.SCTP().Transport().State(), tr.pc.ConnectionState(), pair,
+					clientPC.ICEConnectionState(), clientPC.SCTP().Transport().State(), clientPC.ConnectionState(), cpair)
+			}
+
+			pair, err := tr.pc.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
+			require.NoError(t, err)
+			require.NotNil(t, pair)
+			require.Equal(t, uint16(1), pair.Remote.Component)
+			require.NotEqual(t, uint16(rtcpPort), pair.Remote.Port)
+			require.Zero(t, rtcpChecks.Load(), "server should not send STUN checks to component 2 when rtcp-mux is agreed")
+
+			var sawFilteredRTCP bool
+			for _, rc := range tr.connectionDetails.GetInfo().Remote {
+				if rc.Candidate != nil && rc.Candidate.Component == 2 && int(rc.Candidate.Port) == rtcpPort {
+					sawFilteredRTCP = true
+					require.True(t, rc.Filtered, "component 2 candidate should be recorded as filtered")
+				}
+			}
+			require.True(t, sawFilteredRTCP, "expected component 2 candidate in connection details")
+		})
+	}
+}
+
+func TestFilterCandidatesRemoteRTCPMux(t *testing.T) {
+	const (
+		rtpCand  = "111111 1 udp 2122260223 192.0.2.1 50000 typ host"
+		rtcpCand = "111111 2 udp 2122260222 192.0.2.1 50001 typ host"
+	)
+
+	makeSDP := func(audioMux bool, includeRejectedVideoNoMux bool) webrtc.SessionDescription {
+		audioMuxLine := ""
+		if audioMux {
+			audioMuxLine = "a=rtcp-mux\r\n"
+		}
+		videoSection := ""
+		if includeRejectedVideoNoMux {
+			videoSection = "m=video 0 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\na=mid:1\r\n"
+		}
+		raw := "v=0\r\n" +
+			"o=- 1 1 IN IP4 127.0.0.1\r\n" +
+			"s=-\r\n" +
+			"t=0 0\r\n" +
+			"a=group:BUNDLE 0\r\n" +
+			"m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n" +
+			"c=IN IP4 0.0.0.0\r\n" +
+			"a=mid:0\r\n" +
+			"a=ice-ufrag:ufrag1\r\n" +
+			"a=ice-pwd:passwordpasswordpassword1\r\n" +
+			audioMuxLine +
+			"a=candidate:" + rtpCand + "\r\n" +
+			"a=candidate:" + rtcpCand + "\r\n" +
+			"m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n" +
+			"c=IN IP4 0.0.0.0\r\n" +
+			"a=mid:2\r\n" +
+			videoSection
+		return webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: raw}
+	}
+
+	t.Run("strips component 2 when rtcp-mux agreed", func(t *testing.T) {
+		tr, err := NewPCTransport(TransportParams{Config: &WebRTCConfig{}, Handler: &transportfakes.FakeHandler{}})
+		require.NoError(t, err)
+		t.Cleanup(tr.Close)
+
+		filtered := tr.filterCandidates(makeSDP(true, true), false, false)
+		require.Contains(t, filtered.SDP, rtpCand)
+		require.NotContains(t, filtered.SDP, rtcpCand)
+	})
+
+	t.Run("preserves component 2 when active RTP media lacks rtcp-mux", func(t *testing.T) {
+		tr, err := NewPCTransport(TransportParams{Config: &WebRTCConfig{}, Handler: &transportfakes.FakeHandler{}})
+		require.NoError(t, err)
+		t.Cleanup(tr.Close)
+
+		filtered := tr.filterCandidates(makeSDP(false, false), false, false)
+		require.Contains(t, filtered.SDP, rtpCand)
+		require.Contains(t, filtered.SDP, rtcpCand)
+	})
+}
