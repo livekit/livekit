@@ -666,6 +666,7 @@ func (b *BufferBase) createDDParserAndFrameRateCalculator() {
 }
 
 func (b *BufferBase) createFrameRateCalculator() {
+	b.frameRateCalculated = false
 	clear(b.frameRateCalculator[:])
 	switch b.mime {
 	case mime.MimeTypeVP8:

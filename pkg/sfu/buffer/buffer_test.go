@@ -1398,7 +1398,7 @@ func TestBufferH264DependencyDescriptor(t *testing.T) {
 		ReleaseExtPacket(tl1Ep)
 	})
 
-	t.Run("disables dd parser when publisher sends no descriptor", func(t *testing.T) {
+	t.Run("disables dd parser and recalculates fps when publisher stops sending descriptor", func(t *testing.T) {
 		buff := NewBuffer(123, 100, 100)
 		require.NoError(t, buff.Bind(webrtc.RTPParameters{
 			HeaderExtensions: []webrtc.RTPHeaderExtensionParameter{{URI: dd.ExtensionURI, ID: ddExtID}},
@@ -1406,35 +1406,97 @@ func TestBufferH264DependencyDescriptor(t *testing.T) {
 		}, h264Codec.RTPCodecCapability, 0))
 		t.Cleanup(func() { buff.Close() })
 
-		p := rtp.Packet{
-			Header: rtp.Header{
-				Version:        2,
-				PayloadType:    uint8(h264Codec.PayloadType),
-				SequenceNumber: 1,
-				Timestamp:      3000,
-				SSRC:           123,
-				Marker:         true,
-			},
-			Payload: []byte{0x67, 0x42, 0x00, 0x1f},
-		}
-		raw, err := p.Marshal()
-		require.NoError(t, err)
-		_, err = buff.Write(raw)
-		require.NoError(t, err)
-
+		l1t1 := newL1T1Structure(0)
 		readBuf := make([]byte, 1500)
-		ep, err := buff.ReadExtended(readBuf)
-		require.NoError(t, err)
-		require.Nil(t, ep.DependencyDescriptor)
-		require.True(t, ep.IsKeyFrame)
-		require.Equal(t, int32(0), ep.Temporal)
-		require.Equal(t, InvalidLayerSpatial, ep.Spatial)
-		ReleaseExtPacket(ep)
+		writePacket := func(sn uint16, ts uint32, ddBuf []byte, payload []byte) *ExtPacket {
+			t.Helper()
+			p := rtp.Packet{
+				Header: rtp.Header{
+					Version:        2,
+					PayloadType:    uint8(h264Codec.PayloadType),
+					SequenceNumber: sn,
+					Timestamp:      ts,
+					SSRC:           123,
+					Marker:         true,
+				},
+				Payload: payload,
+			}
+			if ddBuf != nil {
+				require.NoError(t, p.SetExtension(ddExtID, ddBuf))
+			}
+			raw, err := p.Marshal()
+			require.NoError(t, err)
+			_, err = buff.Write(raw)
+			require.NoError(t, err)
+			ep, err := buff.ReadExtended(readBuf)
+			require.NoError(t, err)
+			return ep
+		}
+
+		// Complete descriptor-based FPS calculation first (30 fps at 90 kHz).
+		for sn := uint16(1); sn <= 12; sn++ {
+			var (
+				attached *dd.FrameDependencyStructure
+				tmpl     = l1t1.Templates[1]
+				payload  = []byte{0x41, 0x9a, 0x00, 0x00}
+			)
+			if sn == 1 {
+				attached = l1t1
+				tmpl = l1t1.Templates[0]
+				payload = []byte{0x67, 0x42, 0x00, 0x1f}
+			}
+			ddBuf, err := (&dd.DependencyDescriptorExtension{
+				Descriptor: &dd.DependencyDescriptor{
+					FirstPacketInFrame: true,
+					LastPacketInFrame:  true,
+					FrameNumber:        sn,
+					FrameDependencies:  tmpl,
+					AttachedStructure:  attached,
+				},
+				Structure: l1t1,
+			}).Marshal()
+			require.NoError(t, err)
+			ReleaseExtPacket(writePacket(sn, uint32(sn)*3000, ddBuf, payload))
+		}
 
 		buff.BufferBase.RLock()
-		require.Nil(t, buff.ddParser)
-		require.NotNil(t, buff.frameRateCalculator[0])
-		require.Nil(t, buff.frameRateCalculator[1])
+		require.True(t, buff.frameRateCalculated)
 		buff.BufferBase.RUnlock()
+		ddFps := buff.GetTemporalLayerFpsForSpatial(0)
+		require.NotEmpty(t, ddFps)
+		require.Greater(t, ddFps[0], float32(25))
+
+		// Stop sending DD and stream at 20 fps (4500 ticks/frame at 90 kHz);
+		// the fallback H26x calculator must re-run and publish the new rate.
+		const baseTS = uint32(12 * 3000)
+		for i := uint16(1); i <= 62; i++ {
+			sn := 12 + i
+			ts := baseTS + uint32(i)*4500
+			payload := []byte{0x41, 0x9a, 0x00, 0x00}
+			if i == 1 {
+				payload = []byte{0x67, 0x42, 0x00, 0x1f}
+			}
+			ep := writePacket(sn, ts, nil, payload)
+			if i == 1 {
+				require.Nil(t, ep.DependencyDescriptor)
+				require.True(t, ep.IsKeyFrame)
+				require.Equal(t, int32(0), ep.Temporal)
+				require.Equal(t, InvalidLayerSpatial, ep.Spatial)
+				buff.BufferBase.RLock()
+				require.Nil(t, buff.ddParser)
+				require.NotNil(t, buff.frameRateCalculator[0])
+				require.Nil(t, buff.frameRateCalculator[1])
+				require.False(t, buff.frameRateCalculated)
+				buff.BufferBase.RUnlock()
+			}
+			ReleaseExtPacket(ep)
+		}
+
+		buff.BufferBase.RLock()
+		require.True(t, buff.frameRateCalculated)
+		buff.BufferBase.RUnlock()
+		fallbackFps := buff.GetTemporalLayerFpsForSpatial(0)
+		require.NotEmpty(t, fallbackFps)
+		require.InDelta(t, 20.0, fallbackFps[0], 1.0)
 	})
 }
