@@ -2859,11 +2859,11 @@ func TestForwarderSimulcastTemporalLayerAfterSwitch(t *testing.T) {
 	}
 }
 
-// VP9 and AV1 simulcast with the dependency descriptor filter temporal layers by frame and
-// forward the descriptor, as VP8 does. A publisher that stops sending the descriptor gets
+// H.264, VP9 and AV1 simulcast with the dependency descriptor filter temporal layers by frame
+// and forward the descriptor, as VP8 does. A publisher that stops sending the descriptor gets
 // every temporal layer forwarded.
 func TestForwarderSimulcastDependencyDescriptor(t *testing.T) {
-	for _, mimeType := range []mime.MimeType{mime.MimeTypeVP9, mime.MimeTypeAV1} {
+	for _, mimeType := range []mime.MimeType{mime.MimeTypeH264, mime.MimeTypeVP9, mime.MimeTypeAV1} {
 		t.Run(mimeType.String(), func(t *testing.T) {
 			keyFrameDescriptor := testKeyFrameDescriptor(t)
 			f := NewForwarder(webrtc.RTPCodecTypeVideo, logger.GetLogger(), true, true, true, nil)
@@ -3248,4 +3248,68 @@ func TestForwarderDowngradePadsGap(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, tp.shouldDrop)
 	require.True(t, tp.padDroppedSlot, "a dropped packet after a gap should pad its slot")
+}
+
+func TestForwarderH264AllocationTemporalLayer(t *testing.T) {
+	bitrates := Bitrates{
+		{400, 600, 900, 0},
+		{0, 0, 0, 0},
+		{0, 0, 0, 0},
+	}
+
+	t.Run("preserves target temporal layer when dependency descriptor is available", func(t *testing.T) {
+		f := NewForwarder(webrtc.RTPCodecTypeVideo, logger.GetLogger(), true, true, true, nil)
+		f.DetermineCodec(
+			webrtc.RTPCodecCapability{MimeType: mime.MimeTypeH264.String(), ClockRate: 90000},
+			[]webrtc.RTPHeaderExtensionParameter{{URI: dd.ExtensionURI}},
+			livekit.VideoLayer_ONE_SPATIAL_LAYER_PER_STREAM,
+		)
+		f.SetMaxSpatialLayer(0)
+		f.SetMaxTemporalLayer(2)
+		f.SetMaxPublishedLayer(0)
+		f.SetMaxTemporalLayerSeen(2)
+
+		alloc := f.AllocateOptimal([]int32{0}, bitrates, true, false)
+		require.Equal(t, buffer.VideoLayer{Spatial: 0, Temporal: 2}, alloc.TargetLayer)
+
+		// subscriber caps fps -> max temporal layer drops to 1
+		f.SetMaxTemporalLayer(1)
+		alloc = f.AllocateOptimal([]int32{0}, bitrates, true, false)
+		require.Equal(t, buffer.VideoLayer{Spatial: 0, Temporal: 1}, alloc.TargetLayer)
+
+		// once the publisher stops sending DD, forwarder falls back to unfiltered temporal 0
+		noDD, err := testutils.GetTestExtPacket(&testutils.TestExtPacketParams{
+			SequenceNumber: 10,
+			Timestamp:      0xabcdef,
+			SSRC:           0x12345678,
+			PayloadSize:    20,
+			Marker:         true,
+			IsKeyFrame:     true,
+		})
+		require.NoError(t, err)
+		tp, err := f.GetTranslationParams(noDD, 0)
+		require.NoError(t, err)
+		require.False(t, tp.shouldDrop)
+		require.False(t, f.isDDAvailable)
+
+		f.SetMaxTemporalLayer(2)
+		alloc = f.AllocateOptimal([]int32{0}, bitrates, true, false)
+		require.Equal(t, buffer.VideoLayer{Spatial: 0, Temporal: 0}, alloc.TargetLayer)
+	})
+
+	t.Run("restricts target temporal layer to 0 without dependency descriptor", func(t *testing.T) {
+		f := NewForwarder(webrtc.RTPCodecTypeVideo, logger.GetLogger(), true, true, true, nil)
+		f.DetermineCodec(
+			webrtc.RTPCodecCapability{MimeType: mime.MimeTypeH264.String(), ClockRate: 90000},
+			nil,
+			livekit.VideoLayer_ONE_SPATIAL_LAYER_PER_STREAM,
+		)
+		f.SetMaxSpatialLayer(0)
+		f.SetMaxTemporalLayer(2)
+		f.SetMaxPublishedLayer(0)
+		f.SetMaxTemporalLayerSeen(2)
+
+		alloc := f.AllocateOptimal([]int32{0}, bitrates, true, false)
+		require.Equal(t, buffer.VideoLayer{Spatial: 0, Temporal: 0}, alloc.TargetLayer)
+	})
 }

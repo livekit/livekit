@@ -431,7 +431,15 @@ func (f *Forwarder) DetermineCodec(codec webrtc.RTPCodecCapability, extensions [
 			f.vls.SetTemporalLayerSelector(temporallayerselector.NewVP8(f.logger))
 		}
 
-	case mime.MimeTypeH264, mime.MimeTypeH265:
+	case mime.MimeTypeH264:
+		f.setSimulcastSelector()
+		if ddAvailable(extensions) {
+			f.setDDTemporalFilter(prevDDForwarder)
+		} else {
+			f.setUnfilteredTemporal()
+		}
+
+	case mime.MimeTypeH265:
 		f.setSimulcastSelector()
 		f.setUnfilteredTemporal()
 
@@ -1746,7 +1754,7 @@ func (f *Forwarder) Pause(availableLayers []int32, brs Bitrates) VideoAllocation
 
 func (f *Forwarder) updateAllocation(alloc VideoAllocation, reason string) VideoAllocation {
 	// restrict target temporal to 0 if codec does not support temporal layers
-	if alloc.TargetLayer.IsValid() && f.mime == mime.MimeTypeH264 {
+	if alloc.TargetLayer.IsValid() && f.mime == mime.MimeTypeH264 && !f.isDDAvailable {
 		alloc.TargetLayer.Temporal = 0
 	}
 

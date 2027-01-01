@@ -1286,3 +1286,155 @@ func TestGetTemporalLayerFpsForSpatialOutOfRange(t *testing.T) {
 		require.Nil(t, base.GetTemporalLayerFpsForSpatial(DefaultMaxLayerSpatial+1))
 	})
 }
+
+func TestBufferH264DependencyDescriptor(t *testing.T) {
+	h264Codec := webrtc.RTPCodecParameters{
+		RTPCodecCapability: webrtc.RTPCodecCapability{
+			MimeType:  "video/h264",
+			ClockRate: 90000,
+			RTCPFeedback: []webrtc.RTCPFeedback{{
+				Type: "nack",
+			}},
+		},
+		PayloadType: 102,
+	}
+	const ddExtID = 5
+
+	t.Run("parses temporal layer from dependency descriptor", func(t *testing.T) {
+		buff := NewBuffer(123, 100, 100)
+		require.NoError(t, buff.Bind(webrtc.RTPParameters{
+			HeaderExtensions: []webrtc.RTPHeaderExtensionParameter{{URI: dd.ExtensionURI, ID: ddExtID}},
+			Codecs:           []webrtc.RTPCodecParameters{h264Codec},
+		}, h264Codec.RTPCodecCapability, 0))
+		t.Cleanup(func() { buff.Close() })
+
+		buff.BufferBase.RLock()
+		require.NotNil(t, buff.ddParser)
+		require.NotNil(t, buff.frameRateCalculator[0])
+		buff.BufferBase.RUnlock()
+
+		l1t3 := &dd.FrameDependencyStructure{
+			StructureId:                  0,
+			NumDecodeTargets:             3,
+			NumChains:                    1,
+			DecodeTargetProtectedByChain: []int{0, 0, 0},
+			Templates: []*dd.FrameDependencyTemplate{
+				{
+					SpatialId:               0,
+					TemporalId:              0,
+					DecodeTargetIndications: []dd.DecodeTargetIndication{dd.DecodeTargetSwitch, dd.DecodeTargetSwitch, dd.DecodeTargetSwitch},
+					ChainDiffs:              []int{0},
+				},
+				{
+					SpatialId:               0,
+					TemporalId:              1,
+					DecodeTargetIndications: []dd.DecodeTargetIndication{dd.DecodeTargetNotPresent, dd.DecodeTargetSwitch, dd.DecodeTargetRequired},
+					FrameDiffs:              []int{2},
+					ChainDiffs:              []int{2},
+				},
+				{
+					SpatialId:               0,
+					TemporalId:              2,
+					DecodeTargetIndications: []dd.DecodeTargetIndication{dd.DecodeTargetNotPresent, dd.DecodeTargetNotPresent, dd.DecodeTargetDiscardable},
+					FrameDiffs:              []int{1},
+					ChainDiffs:              []int{1},
+				},
+			},
+		}
+
+		readBuf := make([]byte, 1500)
+		send := func(sn uint16, fn uint16, tmplIdx int, attached *dd.FrameDependencyStructure, payload []byte) *ExtPacket {
+			t.Helper()
+			ddBuf, err := (&dd.DependencyDescriptorExtension{
+				Descriptor: &dd.DependencyDescriptor{
+					FirstPacketInFrame: true,
+					LastPacketInFrame:  true,
+					FrameNumber:        fn,
+					FrameDependencies:  l1t3.Templates[tmplIdx],
+					AttachedStructure:  attached,
+				},
+				Structure: l1t3,
+			}).Marshal()
+			require.NoError(t, err)
+			p := rtp.Packet{
+				Header: rtp.Header{
+					Version:        2,
+					PayloadType:    uint8(h264Codec.PayloadType),
+					SequenceNumber: sn,
+					Timestamp:      uint32(sn) * 3000,
+					SSRC:           123,
+					Marker:         true,
+				},
+				Payload: payload,
+			}
+			require.NoError(t, p.SetExtension(ddExtID, ddBuf))
+			raw, err := p.Marshal()
+			require.NoError(t, err)
+			_, err = buff.Write(raw)
+			require.NoError(t, err)
+			ep, err := buff.ReadExtended(readBuf)
+			require.NoError(t, err)
+			return ep
+		}
+
+		keyEp := send(1, 10, 0, l1t3, []byte{0x67, 0x42, 0x00, 0x1f})
+		require.NotNil(t, keyEp.DependencyDescriptor)
+		require.True(t, keyEp.IsKeyFrame)
+		require.Equal(t, int32(0), keyEp.Temporal)
+		require.Equal(t, InvalidLayerSpatial, keyEp.Spatial)
+		ReleaseExtPacket(keyEp)
+
+		tl2Ep := send(2, 11, 2, nil, []byte{0x01, 0x9a, 0x00, 0x00})
+		require.NotNil(t, tl2Ep.DependencyDescriptor)
+		require.False(t, tl2Ep.IsKeyFrame)
+		require.Equal(t, int32(2), tl2Ep.Temporal)
+		require.Equal(t, InvalidLayerSpatial, tl2Ep.Spatial)
+		ReleaseExtPacket(tl2Ep)
+
+		tl1Ep := send(3, 12, 1, nil, []byte{0x41, 0x9a, 0x00, 0x00})
+		require.NotNil(t, tl1Ep.DependencyDescriptor)
+		require.Equal(t, int32(1), tl1Ep.Temporal)
+		require.Equal(t, InvalidLayerSpatial, tl1Ep.Spatial)
+		ReleaseExtPacket(tl1Ep)
+	})
+
+	t.Run("disables dd parser when publisher sends no descriptor", func(t *testing.T) {
+		buff := NewBuffer(123, 100, 100)
+		require.NoError(t, buff.Bind(webrtc.RTPParameters{
+			HeaderExtensions: []webrtc.RTPHeaderExtensionParameter{{URI: dd.ExtensionURI, ID: ddExtID}},
+			Codecs:           []webrtc.RTPCodecParameters{h264Codec},
+		}, h264Codec.RTPCodecCapability, 0))
+		t.Cleanup(func() { buff.Close() })
+
+		p := rtp.Packet{
+			Header: rtp.Header{
+				Version:        2,
+				PayloadType:    uint8(h264Codec.PayloadType),
+				SequenceNumber: 1,
+				Timestamp:      3000,
+				SSRC:           123,
+				Marker:         true,
+			},
+			Payload: []byte{0x67, 0x42, 0x00, 0x1f},
+		}
+		raw, err := p.Marshal()
+		require.NoError(t, err)
+		_, err = buff.Write(raw)
+		require.NoError(t, err)
+
+		readBuf := make([]byte, 1500)
+		ep, err := buff.ReadExtended(readBuf)
+		require.NoError(t, err)
+		require.Nil(t, ep.DependencyDescriptor)
+		require.True(t, ep.IsKeyFrame)
+		require.Equal(t, int32(0), ep.Temporal)
+		require.Equal(t, InvalidLayerSpatial, ep.Spatial)
+		ReleaseExtPacket(ep)
+
+		buff.BufferBase.RLock()
+		require.Nil(t, buff.ddParser)
+		require.NotNil(t, buff.frameRateCalculator[0])
+		require.Nil(t, buff.frameRateCalculator[1])
+		buff.BufferBase.RUnlock()
+	})
+}
