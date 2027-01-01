@@ -123,7 +123,7 @@ func TestSubscriberFECAppliesToDownTrack(t *testing.T) {
 		{&livekit.FECProtection{Mode: livekit.FECProtectionMode_FEC_MODE_ADAPTIVE}, 100_000},
 	} {
 		sub.UpdateSubscriberSettings(&livekit.UpdateTrackSettings{Quality: livekit.VideoQuality_HIGH, Fec: tc.level}, true)
-		dt.AllocateOptimal(false, false)
+		dt.AllocateOptimal(false, false, 0)
 		require.Equal(t, tc.want, dt.BandwidthRequested(), "client settings must reach the negotiated encoder and allocator")
 	}
 }
@@ -146,11 +146,11 @@ func TestSubscriberFECSettingsSupersededDuringApply(t *testing.T) {
 		Fec:   fecFixed(livekit.FECProtectionLevel_FEC_LEVEL_MEDIUM),
 	}, true)
 	dt := sub.DownTrack()
-	dt.AllocateOptimal(false, false)
+	dt.AllocateOptimal(false, false, 0)
 	require.EqualValues(t, 100_000, dt.BandwidthRequested(), "superseded settings must not apply part of a newer update")
 	require.NotNil(t, pending)
 	pending()
-	dt.AllocateOptimal(false, false)
+	dt.AllocateOptimal(false, false, 0)
 	require.EqualValues(t, 135_000, dt.BandwidthRequested())
 }
 
