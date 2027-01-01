@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/auth/authfakes"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/rpc"
@@ -332,4 +333,95 @@ func TestDeleteAgentDispatchWaitsForPendingStore(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, dispatches)
 	require.Empty(t, store.dispatches)
+}
+
+type terminatingAgentClient struct {
+	completingAgentClient
+	terminated chan string
+}
+
+func (c terminatingAgentClient) TerminateJob(_ context.Context, jobID string, _ rpc.JobTerminateReason) (*livekit.JobState, error) {
+	c.terminated <- jobID
+	return &livekit.JobState{}, nil
+}
+
+// An agent whose connection stalls joins again with the same token, its job should keep running.
+func TestAgentRejoin(t *testing.T) {
+	defaultTimeout := agentRejoinTimeout
+	agentRejoinTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { agentRejoinTimeout = defaultTimeout })
+
+	const (
+		duplicate    = types.ParticipantCloseReasonDuplicateIdentity
+		disconnected = types.ParticipantCloseReasonPeerConnectionDisconnected
+	)
+	attempt, otherAttempt := agent.FormatJobAttempt("job", 1), agent.FormatJobAttempt("job", 2)
+
+	for _, tc := range []struct {
+		name       string
+		reason     types.ParticipantCloseReason
+		wasActive  bool
+		rejoin     string
+		terminated bool
+		newJob     bool
+	}{
+		{"replaced", duplicate, true, attempt, false, false},
+		{"replaced by another attempt", duplicate, true, otherAttempt, true, false},
+		{"replacement does not join", duplicate, true, "", true, false},
+		{"removed before it joins again", disconnected, false, attempt, false, false},
+		{"removed and does not join again", disconnected, false, "", true, false},
+		{"disconnected after it was active", disconnected, true, attempt, true, false},
+		{"another job takes the identity", duplicate, true, "", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := terminatingAgentClient{terminated: make(chan string, 2)}
+			room := newRoomWithParticipants(t, testRoomOpts{num: 1})
+			room.agentClient = client
+			room.agentParticpants["agent"] = newAgentJob(&livekit.Job{Id: "job", State: &livekit.JobState{StartedAt: 1}})
+			join := func(jobAttempt string) livekit.ParticipantID {
+				p := NewMockParticipant("agent", types.CurrentProtocol, false, true, room.LocalParticipantListener())
+				p.IsDependentReturns(true)
+				p.ClaimGrantsReturns(&auth.ClaimGrants{Attributes: map[string]string{agent.JobAttemptAttributeKey: jobAttempt}})
+				if tc.wasActive {
+					p.ActiveAtReturns(time.Now())
+				}
+				require.NoError(t, room.Join(p, nil, &ParticipantOptions{}, iceServersForRoom))
+				return p.ID()
+			}
+
+			pID := join(attempt)
+			room.RemoveParticipant("agent", pID, tc.reason)
+			if tc.rejoin != "" {
+				pID = join(tc.rejoin)
+			}
+			if tc.newJob {
+				room.lock.Lock()
+				room.agentParticpants["agent"] = newAgentJob(&livekit.Job{Id: "new"})
+				room.lock.Unlock()
+			}
+			time.Sleep(2 * agentRejoinTimeout)
+			if !tc.terminated {
+				require.Empty(t, client.terminated)
+				// the job still ends when the agent leaves
+				room.RemoveParticipant("agent", pID, types.ParticipantCloseReasonClientRequestLeave)
+			}
+			require.Eventually(t, func() bool { return len(client.terminated) == 1 }, time.Second, 10*time.Millisecond)
+			require.Equal(t, "job", <-client.terminated)
+			require.Equal(t, tc.newJob, room.agentParticpants["agent"] != nil)
+		})
+	}
+}
+
+func TestAgentRejoinRoomClosed(t *testing.T) {
+	client := terminatingAgentClient{terminated: make(chan string, 2)}
+	room := newRoomWithParticipants(t, testRoomOpts{num: 1})
+	room.agentClient = client
+	room.agentParticpants["agent"] = newAgentJob(&livekit.Job{Id: "job"})
+	p := NewMockParticipant("agent", types.CurrentProtocol, false, true, room.LocalParticipantListener())
+	require.NoError(t, room.Join(p, nil, &ParticipantOptions{}, iceServersForRoom))
+	room.RemoveParticipant("agent", p.ID(), types.ParticipantCloseReasonDuplicateIdentity)
+	require.Never(t, func() bool { return len(client.terminated) > 0 }, 100*time.Millisecond, 10*time.Millisecond)
+
+	room.Close(types.RoomCloseReasonAPIDelete)
+	require.Eventually(t, func() bool { return len(client.terminated) == 1 }, time.Second, 10*time.Millisecond)
 }
