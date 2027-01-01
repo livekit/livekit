@@ -1599,7 +1599,13 @@ func (r *Room) RemoveParticipant(
 func (r *Room) waitForAgentRejoinLocked(identity livekit.ParticipantIdentity, agentJob *agentJob) {
 	rejoinBy := time.Now().Add(agentRejoinTimeout)
 	agentJob.rejoinBy = rejoinBy
-	time.AfterFunc(agentRejoinTimeout, func() {
+	timeout := time.After(agentRejoinTimeout)
+	go func() {
+		select {
+		case <-timeout:
+		case <-r.closed:
+		}
+
 		r.lock.Lock()
 		p := r.participants[identity]
 		rejoined := p != nil && agentJob.belongsTo(p)
@@ -1615,7 +1621,7 @@ func (r *Room) waitForAgentRejoinLocked(identity livekit.ParticipantIdentity, ag
 		r.lock.Unlock()
 
 		r.terminateAgentJob(identity, agentJob)
-	})
+	}()
 }
 
 func (r *Room) terminateAgentJob(identity livekit.ParticipantIdentity, agentJob *agentJob) {

@@ -411,3 +411,17 @@ func TestAgentRejoin(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentRejoinRoomClosed(t *testing.T) {
+	client := terminatingAgentClient{terminated: make(chan string, 2)}
+	room := newRoomWithParticipants(t, testRoomOpts{num: 1})
+	room.agentClient = client
+	room.agentParticpants["agent"] = newAgentJob(&livekit.Job{Id: "job"})
+	p := NewMockParticipant("agent", types.CurrentProtocol, false, true, room.LocalParticipantListener())
+	require.NoError(t, room.Join(p, nil, &ParticipantOptions{}, iceServersForRoom))
+	room.RemoveParticipant("agent", p.ID(), types.ParticipantCloseReasonDuplicateIdentity)
+	require.Never(t, func() bool { return len(client.terminated) > 0 }, 100*time.Millisecond, 10*time.Millisecond)
+
+	room.Close(types.RoomCloseReasonAPIDelete)
+	require.Eventually(t, func() bool { return len(client.terminated) == 1 }, time.Second, 10*time.Millisecond)
+}
