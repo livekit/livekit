@@ -649,7 +649,7 @@ func (b *BufferBase) restartStreamLocked(reason string, isDetected bool) {
 }
 
 func (b *BufferBase) createDDParserAndFrameRateCalculator() {
-	if mime.IsMimeTypeSVCCapable(b.mime) || b.mime == mime.MimeTypeVP8 {
+	if mime.IsMimeTypeSVCCapable(b.mime) || b.mime == mime.MimeTypeVP8 || b.mime == mime.MimeTypeH264 {
 		frc := NewFrameRateCalculatorDD(b.clockRate, b.logger)
 		for i := range b.frameRateCalculator {
 			b.frameRateCalculator[i] = frc.GetFrameRateCalculatorForSpatial(int32(i))
@@ -666,6 +666,8 @@ func (b *BufferBase) createDDParserAndFrameRateCalculator() {
 }
 
 func (b *BufferBase) createFrameRateCalculator() {
+	b.frameRateCalculated = false
+	clear(b.frameRateCalculator[:])
 	switch b.mime {
 	case mime.MimeTypeVP8:
 		b.frameRateCalculator[0] = NewFrameRateCalculatorVP8(b.clockRate, b.logger)
@@ -676,7 +678,7 @@ func (b *BufferBase) createFrameRateCalculator() {
 			b.frameRateCalculator[i] = frc.GetFrameRateCalculatorForSpatial(int32(i))
 		}
 
-	case mime.MimeTypeH265:
+	case mime.MimeTypeH264, mime.MimeTypeH265:
 		b.frameRateCalculator[0] = NewFrameRateCalculatorH26x(b.clockRate, b.logger)
 	}
 }
@@ -1370,7 +1372,7 @@ func (b *BufferBase) processVideoPacket(ep *ExtPacket) error {
 		ddVal, videoLayer, err := b.ddParser.Parse(ep.Packet)
 		if err != nil {
 			if errors.Is(err, ErrDDExtentionNotFound) {
-				if b.mime == mime.MimeTypeVP8 || b.mime == mime.MimeTypeVP9 {
+				if b.mime == mime.MimeTypeVP8 || b.mime == mime.MimeTypeVP9 || b.mime == mime.MimeTypeH264 {
 					b.logger.Infow("dd extension not found, disable dd parser")
 					b.ddParser = nil
 					b.createFrameRateCalculator()
@@ -1448,7 +1450,7 @@ func (b *BufferBase) processVideoPacket(ep *ExtPacket) error {
 		ep.Spatial = InvalidLayerSpatial // h.264 don't have spatial scalability, reset to invalid
 
 		// Check H264 key frame video size
-		if ep.IsKeyFrame {
+		if ep.IsKeyFrame && len(videoSize) == 0 {
 			if sz := codec.ExtractH264VideoSize(ep.Packet.Payload); sz.Width > 0 && sz.Height > 0 {
 				videoSize = append(videoSize, sz)
 			}
