@@ -371,6 +371,46 @@ func TestTrackPublishing(t *testing.T) {
 		require.False(t, p.pendingTracks[pendingTrackCid].queued)
 	})
 
+	t.Run("a republish before the first publish received media is acknowledged right away", func(t *testing.T) {
+		p, _ := newParticipantWithPendingTrack(t, livekit.TrackType_AUDIO)
+		sink := p.params.Sink.(*routingfakes.FakeMessageSink)
+
+		// the client unpublished before sending media, which the server is not told about
+		written := sink.WriteMessageCallCount()
+		p.AddTrack(&livekit.AddTrackRequest{Cid: pendingTrackCid, Name: "republished", Type: livekit.TrackType_AUDIO})
+		require.Equal(t, written+1, sink.WriteMessageCallCount())
+		res := sink.WriteMessageArgsForCall(written).(*livekit.SignalResponse)
+		require.IsType(t, &livekit.SignalResponse_TrackPublished{}, res.Message)
+
+		mt := publishPendingTrack(p, livekit.TrackType_AUDIO)
+		require.Equal(t, res.GetTrackPublished().Track.Sid, string(mt.ID()))
+		require.Equal(t, "republished", mt.Name())
+	})
+
+	t.Run("a republish still has a pending track when media of the first publish arrives late", func(t *testing.T) {
+		p, _ := newParticipantWithPendingTrack(t, livekit.TrackType_AUDIO)
+		p.AddTrack(&livekit.AddTrackRequest{Cid: pendingTrackCid, Name: "track", Type: livekit.TrackType_AUDIO})
+
+		// the first publish was negotiated before it was cancelled, then its media section goes inactive
+		first := publishPendingTrack(p, livekit.TrackType_AUDIO)
+		first.Close(false)
+
+		second := publishPendingTrack(p, livekit.TrackType_AUDIO)
+		require.NotEqual(t, first, second)
+		require.True(t, second.IsOpen())
+	})
+
+	t.Run("cancelling publishes before media arrives does not use up the queue", func(t *testing.T) {
+		p, _ := newParticipantWithPendingTrack(t, livekit.TrackType_AUDIO)
+		sink := p.params.Sink.(*routingfakes.FakeMessageSink)
+		for range 2 * cMaxPendingQueuedTracks {
+			written := sink.WriteMessageCallCount()
+			p.AddTrack(&livekit.AddTrackRequest{Cid: pendingTrackCid, Name: "track", Type: livekit.TrackType_AUDIO})
+			res := sink.WriteMessageArgsForCall(written).(*livekit.SignalResponse)
+			require.IsType(t, &livekit.SignalResponse_TrackPublished{}, res.Message)
+		}
+	})
+
 	t.Run("a queued replacement matched only by SDP cid is released when that track closes", func(t *testing.T) {
 		p := newParticipantForTest("test")
 		sink := p.params.Sink.(*routingfakes.FakeMessageSink)

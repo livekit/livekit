@@ -3661,8 +3661,9 @@ func (p *ParticipantImpl) addPendingTrack(req *livekit.AddTrackRequest) *livekit
 	}
 
 	if p.getPublishedTrackBySignalCid(req.Cid) != nil || p.getPublishedTrackBySdpCid(req.Cid) != nil || p.pendingTracks[req.Cid] != nil {
-		if p.pendingTracks[req.Cid] == nil {
-			pti := &pendingTrackInfo{
+		acknowledge, replaced := false, false
+		if pti := p.pendingTracks[req.Cid]; pti == nil {
+			pti = &pendingTrackInfo{
 				trackInfos: []*livekit.TrackInfo{ti},
 				createdAt:  time.Now(),
 				queued:     true,
@@ -3671,6 +3672,17 @@ func (p *ParticipantImpl) addPendingTrack(req *livekit.AddTrackRequest) *livekit
 				pti.sdpRids = buffer.DefaultVideoLayersRid // could get updated from SDP
 			}
 			p.pendingTracks[req.Cid] = pti
+		} else if !pti.queued && !pti.migrated {
+			// The earlier publish was acknowledged, but its media never arrived. The client does not tell when
+			// it cancels a publish, so there may be no track whose close would acknowledge this one.
+			// Keep an entry for each of them, as media of the earlier publish could still be on its way.
+			acknowledge, replaced = true, len(pti.trackInfos) > 1
+			pti.trackInfos = pti.trackInfos[:1]
+			if len(pti.trackInfos[0].Codecs) == 0 || pti.trackInfos[0].Codecs[0].SdpCid == "" {
+				// not tied to a media section yet, next media should get the latest request
+				pti.trackInfos[0] = proto.CloneOf(ti)
+			}
+			pti.trackInfos = append(pti.trackInfos, ti)
 		} else {
 			if len(p.pendingTracks[req.Cid].trackInfos) >= cMaxPendingQueuedTracks {
 				p.pubLogger.Infow("too many pending queued tracks, rejecting new track", "trackID", ti.Sid, "numPendingTracksQueued", len(p.pendingTracks[req.Cid].trackInfos))
@@ -3692,16 +3704,23 @@ func (p *ParticipantImpl) addPendingTrack(req *livekit.AddTrackRequest) *livekit
 			"trackID", ti.Sid,
 			"request", logger.Proto(req),
 			"pendingTrack", p.pendingTracks[req.Cid],
+			"acknowledged", acknowledge,
 		)
-		p.sendRequestResponse(&livekit.RequestResponse{
-			Reason: livekit.RequestResponse_QUEUED,
-			Request: &livekit.RequestResponse_AddTrack{
-				AddTrack: proto.CloneOf(req),
-			},
-		})
+		if acknowledge {
+			p.sendTrackPublished(req.Cid, proto.CloneOf(ti))
+		} else {
+			p.sendRequestResponse(&livekit.RequestResponse{
+				Reason: livekit.RequestResponse_QUEUED,
+				Request: &livekit.RequestResponse_AddTrack{
+					AddTrack: proto.CloneOf(req),
+				},
+			})
+		}
 
 		if p.supervisor != nil {
-			p.supervisor.AddPublication(livekit.TrackID(ti.Sid))
+			if !replaced {
+				p.supervisor.AddPublication(livekit.TrackID(ti.Sid))
+			}
 			p.supervisor.SetPublicationMute(livekit.TrackID(ti.Sid), ti.Muted)
 		}
 		p.pendingTracksLock.Unlock()
