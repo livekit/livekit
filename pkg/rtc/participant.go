@@ -117,6 +117,13 @@ type pendingTrackInfo struct {
 	// before the previous track is unpublished(closed) because client is allowed to negotiate
 	// webrtc track before AddTrackRequest return to speed up the publishing process
 	queued bool
+
+	// indicates if the last entry of trackInfos repeats a request that is already acknowledged.
+	// It is kept for media of that request, in case media of an earlier, cancelled one arrives first.
+	spare bool
+
+	// the request that the first entry of trackInfos replaced, its media could still be on its way
+	cancelled *livekit.TrackInfo
 }
 
 func (p *pendingTrackInfo) MarshalLogObject(e zapcore.ObjectEncoder) error {
@@ -129,6 +136,7 @@ func (p *pendingTrackInfo) MarshalLogObject(e zapcore.ObjectEncoder) error {
 	e.AddBool("migrated", p.migrated)
 	e.AddTime("createdAt", p.createdAt)
 	e.AddBool("queued", p.queued)
+	e.AddBool("spare", p.spare)
 	return nil
 }
 
@@ -3349,6 +3357,20 @@ func (p *ParticipantImpl) releasePendingTrackLocked(trackID livekit.TrackID, ext
 	}
 }
 
+// matchCancelledRequestLocked returns the track info to use for media received in mimeType. That is ti, unless
+// only the cancelled request it replaced lists the codec. The spare entry then still waits for media of the
+// latest request. Must be called with pendingTracksLock held.
+func (p *ParticipantImpl) matchCancelledRequestLocked(signalCid string, ti *livekit.TrackInfo, mimeType string) *livekit.TrackInfo {
+	pti := p.pendingTracks[signalCid]
+	if pti == nil || pti.cancelled == nil || codecPriority(ti, mimeType) >= 0 || codecPriority(pti.cancelled, mimeType) < 0 {
+		return ti
+	}
+
+	pti.trackInfos[0] = pti.cancelled
+	pti.cancelled = nil
+	return proto.CloneOf(pti.trackInfos[0])
+}
+
 // releasePendingTrackOnUnknownCodecLocked releases a pending track whose media arrived in a codec that
 // its track info does not list, as it could never be forwarded. Must be called with pendingTracksLock held.
 func (p *ParticipantImpl) releasePendingTrackOnUnknownCodecLocked(signalCid string, ti *livekit.TrackInfo, webrtcTrackID string, mimeType string) bool {
@@ -3672,17 +3694,27 @@ func (p *ParticipantImpl) addPendingTrack(req *livekit.AddTrackRequest) *livekit
 				pti.sdpRids = buffer.DefaultVideoLayersRid // could get updated from SDP
 			}
 			p.pendingTracks[req.Cid] = pti
-		} else if !pti.queued && !pti.migrated {
+		} else if !pti.queued && !pti.migrated && (len(pti.trackInfos) == 1 || pti.spare) {
 			// The earlier publish was acknowledged, but its media never arrived. The client does not tell when
 			// it cancels a publish, so there may be no track whose close would acknowledge this one.
-			// Keep an entry for each of them, as media of the earlier publish could still be on its way.
+			// The latest request replaces the earlier one, as that is what the client publishes now.
 			acknowledge, replaced = true, len(pti.trackInfos) > 1
-			pti.trackInfos = pti.trackInfos[:1]
-			if len(pti.trackInfos[0].Codecs) == 0 || pti.trackInfos[0].Codecs[0].SdpCid == "" {
-				// not tied to a media section yet, next media should get the latest request
-				pti.trackInfos[0] = proto.CloneOf(ti)
+			pti = &pendingTrackInfo{
+				trackInfos: []*livekit.TrackInfo{proto.CloneOf(ti), ti},
+				createdAt:  time.Now(),
+				spare:      true,
+				cancelled:  pti.trackInfos[0],
 			}
-			pti.trackInfos = append(pti.trackInfos, ti)
+			if ti.Type == livekit.TrackType_VIDEO {
+				pti.sdpRids = buffer.DefaultVideoLayersRid // could get updated from SDP
+			}
+			p.pendingTracks[req.Cid] = pti
+		} else if pti.spare {
+			// the client publishes again while the track is open, so the spare entry is not needed any more
+			replaced = true
+			pti.trackInfos = []*livekit.TrackInfo{ti}
+			pti.spare = false
+			pti.cancelled = nil
 		} else {
 			if len(p.pendingTracks[req.Cid].trackInfos) >= cMaxPendingQueuedTracks {
 				p.pubLogger.Infow("too many pending queued tracks, rejecting new track", "trackID", ti.Sid, "numPendingTracksQueued", len(p.pendingTracks[req.Cid].trackInfos))
@@ -3944,6 +3976,7 @@ func (p *ParticipantImpl) mediaTrackReceived(
 			}
 		}
 
+		ti = p.matchCancelledRequestLocked(signalCid, ti, track.Codec().MimeType)
 		if !isMigrated && p.releasePendingTrackOnUnknownCodecLocked(signalCid, ti, track.ID(), track.Codec().MimeType) {
 			p.pendingTracksLock.Unlock()
 			ti.MimeType = track.Codec().MimeType
@@ -4214,7 +4247,11 @@ func (p *ParticipantImpl) addMediaTrack(signalCid string, ti *livekit.TrackInfo)
 		for cid, pti := range p.pendingTracks {
 			if pti.queued && (cid == signalCid || mt.HasSdpCid(cid)) &&
 				p.getPublishedTrackBySignalCid(cid) == nil && p.getPublishedTrackBySdpCid(cid) == nil {
-				p.sendTrackPublished(cid, pti.trackInfos[0])
+				// the spare entry is acknowledged already, unless the publisher was just told that the
+				// track is removed because its receiver could not bind
+				if !pti.spare || !mt.Published() {
+					p.sendTrackPublished(cid, pti.trackInfos[0])
+				}
 				pti.queued = false
 			}
 		}

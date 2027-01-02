@@ -400,6 +400,96 @@ func TestTrackPublishing(t *testing.T) {
 		require.True(t, second.IsOpen())
 	})
 
+	t.Run("a republish uses its own settings when the first publish was already negotiated", func(t *testing.T) {
+		p := newParticipantForTest("test")
+		addTrack := func(codec string) {
+			p.AddTrack(&livekit.AddTrackRequest{
+				Cid: pendingTrackCid, Name: codec, Type: livekit.TrackType_VIDEO, Width: 640, Height: 360,
+				SimulcastCodecs: []*livekit.SimulcastCodec{{Codec: codec, Cid: pendingTrackCid}},
+			})
+		}
+		addTrack("vp8")
+		// the offer of the first publish had another id for the track
+		p.pendingTracks[pendingTrackCid].trackInfos[0].Codecs[0].SdpCid = "sdpCid"
+
+		addTrack("h264")
+		mt := publishPendingTrack(p, livekit.TrackType_VIDEO)
+		require.Equal(t, "h264", mt.Name())
+		require.Equal(t, "video/h264", strings.ToLower(mt.ToProto().Codecs[0].MimeType))
+		require.Empty(t, mt.ToProto().Codecs[0].SdpCid)
+	})
+
+	t.Run("a republish is acknowledged only once", func(t *testing.T) {
+		p, _ := newParticipantWithPendingTrack(t, livekit.TrackType_AUDIO)
+		sink := p.params.Sink.(*routingfakes.FakeMessageSink)
+		var published []string
+		sink.WriteMessageStub = func(msg proto.Message) error {
+			if res, ok := msg.(*livekit.SignalResponse); ok && res.GetTrackPublished() != nil {
+				published = append(published, res.GetTrackPublished().Track.Name)
+			}
+			return nil
+		}
+		addTrack := func(name string) {
+			p.AddTrack(&livekit.AddTrackRequest{Cid: pendingTrackCid, Name: name, Type: livekit.TrackType_AUDIO})
+		}
+
+		addTrack("second")
+		second := publishPendingTrack(p, livekit.TrackType_AUDIO)
+		second.SetPublished(true)
+		second.Close(false)
+		require.Equal(t, []string{"second"}, published)
+
+		addTrack("third")
+		third := publishPendingTrack(p, livekit.TrackType_AUDIO)
+		third.SetPublished(true)
+		require.Equal(t, "third", third.Name())
+
+		// a request made while the track is open waits for it to close, and is then the one acknowledged
+		addTrack("fourth")
+		require.Equal(t, []string{"second", "third"}, published)
+		third.Close(false)
+		require.Equal(t, []string{"second", "third", "fourth"}, published)
+		require.Equal(t, "fourth", publishPendingTrack(p, livekit.TrackType_AUDIO).Name())
+		require.Empty(t, p.pendingTracks)
+	})
+
+	t.Run("late media of a cancelled publish with another codec keeps the republish pending", func(t *testing.T) {
+		p := newParticipantForTest("test")
+		for _, codec := range []string{"vp8", "h264"} {
+			p.AddTrack(&livekit.AddTrackRequest{
+				Cid: pendingTrackCid, Name: codec, Type: livekit.TrackType_VIDEO, Width: 640, Height: 360,
+				SimulcastCodecs: []*livekit.SimulcastCodec{{Codec: codec, Cid: pendingTrackCid}},
+			})
+		}
+
+		p.pendingTracksLock.Lock()
+		signalCid, ti, _, _, _ := p.getPendingTrack(pendingTrackCid, livekit.TrackType_VIDEO, true)
+		require.Equal(t, "h264", p.matchCancelledRequestLocked(signalCid, ti, "video/H264").Name)
+		ti = p.matchCancelledRequestLocked(signalCid, ti, "video/VP8")
+		require.Equal(t, "vp8", ti.Name)
+		late := p.addMediaTrack(signalCid, ti)
+		p.pendingTracksLock.Unlock()
+
+		late.Close(false)
+		require.Equal(t, "h264", publishPendingTrack(p, livekit.TrackType_VIDEO).Name())
+	})
+
+	t.Run("a republish does not replace other requests that are still queued", func(t *testing.T) {
+		p, _ := newParticipantWithPendingTrack(t, livekit.TrackType_AUDIO)
+		open := publishPendingTrack(p, livekit.TrackType_AUDIO)
+		for _, name := range []string{"second", "third"} {
+			p.AddTrack(&livekit.AddTrackRequest{Cid: pendingTrackCid, Name: name, Type: livekit.TrackType_AUDIO})
+		}
+		open.Close(false)
+
+		p.AddTrack(&livekit.AddTrackRequest{Cid: pendingTrackCid, Name: "fourth", Type: livekit.TrackType_AUDIO})
+		for _, name := range []string{"second", "third", "fourth"} {
+			mt := publishPendingTrack(p, livekit.TrackType_AUDIO)
+			require.Equal(t, name, mt.Name())
+			mt.Close(false)
+		}
+	})
+
 	t.Run("cancelling publishes before media arrives does not use up the queue", func(t *testing.T) {
 		p, _ := newParticipantWithPendingTrack(t, livekit.TrackType_AUDIO)
 		sink := p.params.Sink.(*routingfakes.FakeMessageSink)
