@@ -371,6 +371,172 @@ func TestTrackPublishing(t *testing.T) {
 		require.False(t, p.pendingTracks[pendingTrackCid].queued)
 	})
 
+	t.Run("a republish before the first publish received media is acknowledged right away", func(t *testing.T) {
+		p, _ := newParticipantWithPendingTrack(t, livekit.TrackType_AUDIO)
+		sink := p.params.Sink.(*routingfakes.FakeMessageSink)
+
+		// the client unpublished before sending media, which the server is not told about
+		written := sink.WriteMessageCallCount()
+		p.AddTrack(&livekit.AddTrackRequest{Cid: pendingTrackCid, Name: "republished", Type: livekit.TrackType_AUDIO})
+		require.Equal(t, written+1, sink.WriteMessageCallCount())
+		res := sink.WriteMessageArgsForCall(written).(*livekit.SignalResponse)
+		require.IsType(t, &livekit.SignalResponse_TrackPublished{}, res.Message)
+
+		mt := publishPendingTrack(p, livekit.TrackType_AUDIO)
+		require.Equal(t, res.GetTrackPublished().Track.Sid, string(mt.ID()))
+		require.Equal(t, "republished", mt.Name())
+	})
+
+	t.Run("a republish still has a pending track when media of the first publish arrives late", func(t *testing.T) {
+		p, _ := newParticipantWithPendingTrack(t, livekit.TrackType_AUDIO)
+		p.AddTrack(&livekit.AddTrackRequest{Cid: pendingTrackCid, Name: "track", Type: livekit.TrackType_AUDIO})
+
+		// the first publish was negotiated before it was cancelled, then its media section goes inactive
+		first := publishPendingTrack(p, livekit.TrackType_AUDIO)
+		first.Close(false)
+
+		second := publishPendingTrack(p, livekit.TrackType_AUDIO)
+		require.NotEqual(t, first, second)
+		require.True(t, second.IsOpen())
+	})
+
+	t.Run("a republish uses its own settings when the first publish was already negotiated", func(t *testing.T) {
+		p := newParticipantForTest("test")
+		addTrack := func(codec string) {
+			p.AddTrack(&livekit.AddTrackRequest{
+				Cid: pendingTrackCid, Name: codec, Type: livekit.TrackType_VIDEO, Width: 640, Height: 360,
+				SimulcastCodecs: []*livekit.SimulcastCodec{{Codec: codec, Cid: pendingTrackCid}},
+			})
+		}
+		addTrack("vp8")
+		// the offer of the first publish had another id for the track
+		p.pendingTracks[pendingTrackCid].trackInfos[0].Codecs[0].SdpCid = "sdpCid"
+
+		addTrack("h264")
+		mt := publishPendingTrack(p, livekit.TrackType_VIDEO)
+		require.Equal(t, "h264", mt.Name())
+		require.Equal(t, "video/h264", strings.ToLower(mt.ToProto().Codecs[0].MimeType))
+		require.Empty(t, mt.ToProto().Codecs[0].SdpCid)
+	})
+
+	t.Run("a republish is acknowledged only once", func(t *testing.T) {
+		p, _ := newParticipantWithPendingTrack(t, livekit.TrackType_AUDIO)
+		sink := p.params.Sink.(*routingfakes.FakeMessageSink)
+		var published []string
+		sink.WriteMessageStub = func(msg proto.Message) error {
+			if res, ok := msg.(*livekit.SignalResponse); ok && res.GetTrackPublished() != nil {
+				published = append(published, res.GetTrackPublished().Track.Name)
+			}
+			return nil
+		}
+		addTrack := func(name string) {
+			p.AddTrack(&livekit.AddTrackRequest{Cid: pendingTrackCid, Name: name, Type: livekit.TrackType_AUDIO})
+		}
+
+		addTrack("second")
+		second := publishPendingTrack(p, livekit.TrackType_AUDIO)
+		second.SetPublished(true)
+		second.Close(false)
+		require.Equal(t, []string{"second"}, published)
+
+		addTrack("third")
+		third := publishPendingTrack(p, livekit.TrackType_AUDIO)
+		third.SetPublished(true)
+		require.Equal(t, "third", third.Name())
+
+		// a request made while the track is open waits for it to close, and is then the one acknowledged
+		addTrack("fourth")
+		require.Equal(t, []string{"second", "third"}, published)
+		third.Close(false)
+		require.Equal(t, []string{"second", "third", "fourth"}, published)
+		require.Equal(t, "fourth", publishPendingTrack(p, livekit.TrackType_AUDIO).Name())
+		require.Empty(t, p.pendingTracks)
+	})
+
+	t.Run("a republish with the same codec keeps what was negotiated for it", func(t *testing.T) {
+		p := newParticipantForTest("test")
+		addTrack := func(name string, layers ...*livekit.VideoLayer) {
+			p.AddTrack(&livekit.AddTrackRequest{
+				Cid: pendingTrackCid, Name: name, Type: livekit.TrackType_VIDEO, Width: 1280, Height: 720,
+				SimulcastCodecs: []*livekit.SimulcastCodec{{Codec: "vp8", Cid: pendingTrackCid}},
+				Layers:          layers,
+			})
+		}
+		low := &livekit.VideoLayer{Quality: livekit.VideoQuality_LOW, Width: 320, Height: 180}
+		medium := &livekit.VideoLayer{Quality: livekit.VideoQuality_MEDIUM, Width: 640, Height: 360}
+		high := &livekit.VideoLayer{Quality: livekit.VideoQuality_HIGH, Width: 1280, Height: 720}
+		addTrack("first", low, medium, high)
+		// the offer had another id for the track and its own rids
+		rids := buffer.VideoLayersRid{"a", "b", "c"}
+		pti := p.pendingTracks[pendingTrackCid]
+		pti.sdpRids = rids
+		pti.trackInfos[0].Codecs[0].SdpCid = "sdpCid"
+
+		// the offer is not looked at again when the republish reuses the media section
+		addTrack("republished", low, high)
+		p.pendingTracksLock.Lock()
+		signalCid, ti, sdpRids, _, _ := p.getPendingTrack("sdpCid", livekit.TrackType_VIDEO, true)
+		mt := p.addMediaTrack(signalCid, ti)
+		p.pendingTracksLock.Unlock()
+
+		require.Equal(t, "republished", mt.Name())
+		require.Equal(t, rids, sdpRids)
+		layers := mt.ToProto().Codecs[0].Layers
+		require.Equal(t, "a", layers[0].Rid)
+		require.Equal(t, "b", layers[1].Rid)
+		require.EqualValues(t, 1, layers[1].SpatialLayer)
+		// the other simulcast layers find the open track by the id in the offer
+		require.Equal(t, types.MediaTrack(mt), p.getPublishedTrackBySdpCid("sdpCid"))
+	})
+
+	t.Run("late media of a cancelled publish with another codec keeps the republish pending", func(t *testing.T) {
+		p := newParticipantForTest("test")
+		for _, codec := range []string{"vp8", "h264"} {
+			p.AddTrack(&livekit.AddTrackRequest{
+				Cid: pendingTrackCid, Name: codec, Type: livekit.TrackType_VIDEO, Width: 640, Height: 360,
+				SimulcastCodecs: []*livekit.SimulcastCodec{{Codec: codec, Cid: pendingTrackCid}},
+			})
+		}
+
+		p.pendingTracksLock.Lock()
+		signalCid, ti, _, _, _ := p.getPendingTrack(pendingTrackCid, livekit.TrackType_VIDEO, true)
+		require.Equal(t, "h264", p.matchCancelledRequestLocked(signalCid, ti, "video/H264").Name)
+		ti = p.matchCancelledRequestLocked(signalCid, ti, "video/VP8")
+		require.Equal(t, "vp8", ti.Name)
+		late := p.addMediaTrack(signalCid, ti)
+		p.pendingTracksLock.Unlock()
+
+		late.Close(false)
+		require.Equal(t, "h264", publishPendingTrack(p, livekit.TrackType_VIDEO).Name())
+	})
+
+	t.Run("a republish does not replace other requests that are still queued", func(t *testing.T) {
+		p, _ := newParticipantWithPendingTrack(t, livekit.TrackType_AUDIO)
+		open := publishPendingTrack(p, livekit.TrackType_AUDIO)
+		for _, name := range []string{"second", "third"} {
+			p.AddTrack(&livekit.AddTrackRequest{Cid: pendingTrackCid, Name: name, Type: livekit.TrackType_AUDIO})
+		}
+		open.Close(false)
+
+		p.AddTrack(&livekit.AddTrackRequest{Cid: pendingTrackCid, Name: "fourth", Type: livekit.TrackType_AUDIO})
+		for _, name := range []string{"second", "third", "fourth"} {
+			mt := publishPendingTrack(p, livekit.TrackType_AUDIO)
+			require.Equal(t, name, mt.Name())
+			mt.Close(false)
+		}
+	})
+
+	t.Run("cancelling publishes before media arrives does not use up the queue", func(t *testing.T) {
+		p, _ := newParticipantWithPendingTrack(t, livekit.TrackType_AUDIO)
+		sink := p.params.Sink.(*routingfakes.FakeMessageSink)
+		for range 2 * cMaxPendingQueuedTracks {
+			written := sink.WriteMessageCallCount()
+			p.AddTrack(&livekit.AddTrackRequest{Cid: pendingTrackCid, Name: "track", Type: livekit.TrackType_AUDIO})
+			res := sink.WriteMessageArgsForCall(written).(*livekit.SignalResponse)
+			require.IsType(t, &livekit.SignalResponse_TrackPublished{}, res.Message)
+		}
+	})
+
 	t.Run("a queued replacement matched only by SDP cid is released when that track closes", func(t *testing.T) {
 		p := newParticipantForTest("test")
 		sink := p.params.Sink.(*routingfakes.FakeMessageSink)
