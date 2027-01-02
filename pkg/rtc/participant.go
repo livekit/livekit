@@ -3357,6 +3357,23 @@ func (p *ParticipantImpl) releasePendingTrackLocked(trackID livekit.TrackID, ext
 	}
 }
 
+// copyNegotiatedCodec sets what an offer set on the primary codec of from, if ti has the same primary codec.
+// An offer is read only for new media sections, so it is not set again when ti reuses the media section.
+// A new media section overwrites it, or keeps the signal cid as its id, which still matches.
+func copyNegotiatedCodec(ti *livekit.TrackInfo, from *livekit.TrackInfo, sdpRids buffer.VideoLayersRid) bool {
+	if len(ti.Codecs) == 0 || len(from.Codecs) == 0 || !mime.IsMimeTypeStringEqual(ti.Codecs[0].MimeType, from.Codecs[0].MimeType) {
+		return false
+	}
+
+	ti.Codecs[0].SdpCid = from.Codecs[0].SdpCid
+	mimeType := mime.NormalizeMimeType(ti.Codecs[0].MimeType)
+	for _, layer := range ti.Codecs[0].Layers {
+		layer.SpatialLayer = buffer.VideoQualityToSpatialLayer(mimeType, layer.Quality, ti)
+		layer.Rid = buffer.VideoQualityToRid(mimeType, layer.Quality, ti, sdpRids)
+	}
+	return true
+}
+
 // matchCancelledRequestLocked returns the track info to use for media received in mimeType. That is ti, unless
 // only the cancelled request it replaced lists the codec. The spare entry then still waits for media of the
 // latest request. Must be called with pendingTracksLock held.
@@ -3699,14 +3716,18 @@ func (p *ParticipantImpl) addPendingTrack(req *livekit.AddTrackRequest) *livekit
 			// it cancels a publish, so there may be no track whose close would acknowledge this one.
 			// The latest request replaces the earlier one, as that is what the client publishes now.
 			acknowledge, replaced = true, len(pti.trackInfos) > 1
+			cancelled, sdpRids := pti.trackInfos[0], buffer.VideoLayersRid{}
+			if copyNegotiatedCodec(ti, cancelled, pti.sdpRids) {
+				sdpRids = pti.sdpRids
+			} else if ti.Type == livekit.TrackType_VIDEO {
+				sdpRids = buffer.DefaultVideoLayersRid // could get updated from SDP
+			}
 			pti = &pendingTrackInfo{
 				trackInfos: []*livekit.TrackInfo{proto.CloneOf(ti), ti},
+				sdpRids:    sdpRids,
 				createdAt:  time.Now(),
 				spare:      true,
-				cancelled:  pti.trackInfos[0],
-			}
-			if ti.Type == livekit.TrackType_VIDEO {
-				pti.sdpRids = buffer.DefaultVideoLayersRid // could get updated from SDP
+				cancelled:  cancelled,
 			}
 			p.pendingTracks[req.Cid] = pti
 		} else if pti.spare {

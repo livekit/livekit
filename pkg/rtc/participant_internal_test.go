@@ -453,6 +453,42 @@ func TestTrackPublishing(t *testing.T) {
 		require.Empty(t, p.pendingTracks)
 	})
 
+	t.Run("a republish with the same codec keeps what was negotiated for it", func(t *testing.T) {
+		p := newParticipantForTest("test")
+		addTrack := func(name string, layers ...*livekit.VideoLayer) {
+			p.AddTrack(&livekit.AddTrackRequest{
+				Cid: pendingTrackCid, Name: name, Type: livekit.TrackType_VIDEO, Width: 1280, Height: 720,
+				SimulcastCodecs: []*livekit.SimulcastCodec{{Codec: "vp8", Cid: pendingTrackCid}},
+				Layers:          layers,
+			})
+		}
+		low := &livekit.VideoLayer{Quality: livekit.VideoQuality_LOW, Width: 320, Height: 180}
+		medium := &livekit.VideoLayer{Quality: livekit.VideoQuality_MEDIUM, Width: 640, Height: 360}
+		high := &livekit.VideoLayer{Quality: livekit.VideoQuality_HIGH, Width: 1280, Height: 720}
+		addTrack("first", low, medium, high)
+		// the offer had another id for the track and its own rids
+		rids := buffer.VideoLayersRid{"a", "b", "c"}
+		pti := p.pendingTracks[pendingTrackCid]
+		pti.sdpRids = rids
+		pti.trackInfos[0].Codecs[0].SdpCid = "sdpCid"
+
+		// the offer is not looked at again when the republish reuses the media section
+		addTrack("republished", low, high)
+		p.pendingTracksLock.Lock()
+		signalCid, ti, sdpRids, _, _ := p.getPendingTrack("sdpCid", livekit.TrackType_VIDEO, true)
+		mt := p.addMediaTrack(signalCid, ti)
+		p.pendingTracksLock.Unlock()
+
+		require.Equal(t, "republished", mt.Name())
+		require.Equal(t, rids, sdpRids)
+		layers := mt.ToProto().Codecs[0].Layers
+		require.Equal(t, "a", layers[0].Rid)
+		require.Equal(t, "b", layers[1].Rid)
+		require.EqualValues(t, 1, layers[1].SpatialLayer)
+		// the other simulcast layers find the open track by the id in the offer
+		require.Equal(t, types.MediaTrack(mt), p.getPublishedTrackBySdpCid("sdpCid"))
+	})
+
 	t.Run("late media of a cancelled publish with another codec keeps the republish pending", func(t *testing.T) {
 		p := newParticipantForTest("test")
 		for _, codec := range []string{"vp8", "h264"} {
